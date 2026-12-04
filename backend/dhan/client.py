@@ -319,6 +319,7 @@ def _is_retryable_payload(payload: Any) -> bool:
         "connection",
         "temporarily",
         "unavailable",
+        "expecting value",
     )
     return any(hint in blob for hint in hints)
 

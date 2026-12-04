@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from datetime import date
 
-from backend.services.trade_log_broker_sync import row_to_fill, sync_from_broker
+from backend.services.trade_log_broker_sync import dhan_rows_for_day, row_to_fill, sync_from_broker
 
 DAY = date(2026, 11, 9)
 
@@ -546,3 +546,62 @@ def test_broker_row_with_wrong_entry_is_updated_manual_row_is_kept():
     assert result["updated"] == 1
     assert result["inserted"] == 1
     assert updated[0][0] != 50
+
+
+def test_past_day_keeps_trade_book_rows_until_the_statement_is_posted():
+    day = date(2026, 12, 4)
+    book = [
+        _dhan(
+            "NSE_FNO",
+            "LAURUSLABS-Dec2026-FUT",
+            side="BUY",
+            qty=1700,
+            price=1000,
+            when="2026-12-04 10:31:52",
+            orderId="111",
+            exchangeTradeId="0",
+            customSymbol=None,
+            drvOptionType="NA",
+        ),
+        _dhan(
+            "NSE_FNO",
+            "LAURUSLABS-Dec2026-FUT",
+            side="SELL",
+            qty=1700,
+            price=1002,
+            when="2026-12-04 11:38:59",
+            orderId="112",
+            exchangeTradeId="0",
+        ),
+        _dhan(
+            "NSE_FNO",
+            "LODHA-Dec2026-FUT",
+            side="BUY",
+            qty=300,
+            price=1100,
+            when="2026-12-04 10:02:08",
+            orderId="221",
+        ),
+        _dhan("MCX_COMM", "CRUDEOIL-18Dec2026-FUT", when="2026-12-04 18:32:04", orderId="900"),
+        _dhan("NSE_EQ", "BHARTIARTL", when="2026-12-04 10:00:00", orderId="901"),
+        _dhan("NSE_FNO", "TCS-Dec2026-FUT", when="2026-12-05 09:20:00", orderId="902"),
+    ]
+    merged = dhan_rows_for_day([], book, day)
+    fills = [row_to_fill(row, day) for row in merged]
+    kept = [fill for fill in fills if fill]
+    assert sorted(fill.underlying for fill in kept) == ["LAURUSLABS", "LAURUSLABS", "LODHA"]
+
+    history = [
+        _dhan(
+            "NSE_FNO",
+            "LAURUSLABS-Dec2026-FUT",
+            side="BUY",
+            when="2026-12-04 10:31:52",
+            orderId="111",
+        )
+    ]
+    again = dhan_rows_for_day(history, book, day)
+    order_ids = [row["orderId"] for row in again]
+    assert order_ids.count("111") == 1
+    assert "112" in order_ids
+    assert "902" not in order_ids

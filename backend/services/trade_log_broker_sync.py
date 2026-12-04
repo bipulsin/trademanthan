@@ -858,6 +858,48 @@ def _dhan_browser_login_url() -> Optional[str]:
         return None
 
 
+def _dhan_exchange_day(row: Dict[str, Any]) -> str:
+    raw = str(
+        _first(
+            row,
+            "exchangeTime",
+            "updateTime",
+            "createTime",
+            "exchange_timestamp",
+            "order_timestamp",
+        )
+        or ""
+    )
+    return raw.replace("T", " ")[:10]
+
+
+def dhan_rows_for_day(
+    history: Sequence[Dict[str, Any]],
+    book: Sequence[Dict[str, Any]],
+    trade_day: date,
+) -> List[Dict[str, Any]]:
+    """Statement rows plus trade-book fills that are still dated this session.
+
+    Dhan posts ``GET /trades/{from}/{to}/{page}`` after the session. Until that
+    lands, the previous session stays on ``GET /trades``. A past-day sync that
+    reads only the statement then reports no futures.
+    """
+    merged = [row for row in history or [] if isinstance(row, dict)]
+    posted = {str(row.get("orderId") or "").strip() for row in merged}
+    posted.discard("")
+    day = trade_day.isoformat()
+    for row in book or []:
+        if not isinstance(row, dict):
+            continue
+        if _dhan_exchange_day(row) != day:
+            continue
+        order_id = str(row.get("orderId") or "").strip()
+        if order_id and order_id in posted:
+            continue
+        merged.append(row)
+    return merged
+
+
 def _fetch_dhan(trade_day: date) -> List[Fill]:
     """Stock and index futures via get_valid_token(). Auth failures retry once inside DhanClient."""
     from backend.dhan.auth import DhanAuthError
@@ -866,10 +908,19 @@ def _fetch_dhan(trade_day: date) -> List[Fill]:
     day = trade_day.isoformat()
     try:
         client = DhanClient()
-        if trade_day == datetime.now(IST).date():
+        today = datetime.now(IST).date()
+        if trade_day == today:
             rows = client.get_trade_book()
         else:
-            rows = client.get_trade_history(day, day)
+            history = client.get_trade_history(day, day) or []
+            try:
+                book = client.get_trade_book() or []
+            except (DhanAuthError, DhanApiError):
+                if not history:
+                    raise
+                logger.info("trade_log broker sync: Dhan trade book unavailable, using history only")
+                book = []
+            rows = dhan_rows_for_day(history, book, trade_day)
     except DhanAuthError as exc:
         login_url = getattr(exc, "login_url", None) or _dhan_browser_login_url()
         raise TradeLogBrokerSyncError(
