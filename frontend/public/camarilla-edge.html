@@ -1,0 +1,130 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate" />
+  <title>TWCTO Camarilla Edge - TradeWithCTO</title>
+  <link rel="icon" type="image/x-icon" href="favicon.ico?v=3" />
+  <script src="auth-check.js?v=1"></script>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Syne:wght@600;700;800&family=DM+Sans:ital,opsz,wght@0,9..40,400;0,9..40,500;0,9..40,600;0,9..40,700;1,9..40,400&family=IBM+Plex+Mono:wght@400;500;600&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.0.0/css/all.min.css" />
+  <link rel="stylesheet" href="settings.css?v=2" />
+  <link rel="stylesheet" href="left-menu.css?v=3.48" />
+  <link rel="stylesheet" href="theme.css?v=1.4" />
+  <link rel="stylesheet" href="camarilla-edge.css?v=1" />
+  <script src="https://cdn.jsdelivr.net/npm/lightweight-charts@4.2.0/dist/lightweight-charts.standalone.production.js"></script>
+</head>
+<body class="ce-page theme-page left-menu-web-hamburger" data-theme="dark">
+  <div class="mobile-title-bar">
+    <button class="mobile-menu-toggle" id="mobileMenuToggle" type="button" aria-label="Menu"><i class="fas fa-bars"></i></button>
+    <div class="mobile-title-content">
+      <img src="tradewithcto-logo.png" alt="TradeWithCTO" class="mobile-logo" />
+      <h1 class="mobile-title">TWCTO Camarilla Edge</h1>
+    </div>
+  </div>
+  <div class="app-container app-with-left-menu">
+    <div id="left-menu-container"></div>
+    <main class="right-panel main-content-area">
+      <div class="ce-wrap">
+        <header class="ce-header">
+          <div>
+            <h1 class="ce-title"><i class="fas fa-compass" aria-hidden="true"></i> TWCTO Camarilla Edge</h1>
+            <p class="ce-sub">Signal / monitoring only · futures 5m · Master Setup is the universe</p>
+          </div>
+          <div class="ce-header-actions">
+            <button type="button" class="ce-btn ce-btn-master" id="ceMasterBtn"><i class="fas fa-sliders"></i> MASTER SETUP</button>
+            <button type="button" class="ce-btn" id="ceRefreshBtn" title="Refresh"><i class="fas fa-sync-alt"></i></button>
+          </div>
+        </header>
+
+        <section class="ce-summary" id="ceSummary" aria-label="Summary">
+          <div class="ce-metric"><span class="ce-metric-label">Enabled</span><span class="ce-metric-val" id="ceEnabled">—</span></div>
+          <div class="ce-metric"><span class="ce-metric-label">Monitored</span><span class="ce-metric-val" id="ceMonitored">—</span></div>
+          <div class="ce-metric"><span class="ce-metric-label">Active</span><span class="ce-metric-val" id="ceActive">—</span></div>
+          <div class="ce-metric"><span class="ce-metric-label">Pending</span><span class="ce-metric-val" id="cePending">—</span></div>
+          <div class="ce-metric"><span class="ce-metric-label">BUY / SELL</span><span class="ce-metric-val" id="ceBuySell">—</span></div>
+          <div class="ce-metric"><span class="ce-metric-label">Closed today</span><span class="ce-metric-val" id="ceClosed">—</span></div>
+          <div class="ce-metric"><span class="ce-metric-label">Realised</span><span class="ce-metric-val" id="ceRealised">—</span></div>
+          <div class="ce-metric"><span class="ce-metric-label">Unrealised</span><span class="ce-metric-val" id="ceUnrealised">—</span></div>
+          <div class="ce-metric ce-metric-wide"><span class="ce-metric-label">Last scan</span><span class="ce-metric-val" id="ceLastScan">—</span></div>
+          <div class="ce-metric"><span class="ce-metric-label">Data</span><span class="ce-metric-val" id="ceDataHealth">—</span></div>
+        </section>
+
+        <div class="ce-toolbar">
+          <label class="ce-filter">Filter
+            <select id="ceFilter">
+              <option value="all">All</option>
+              <option value="ACTIVE">Active</option>
+              <option value="PENDING_TRIGGER">Pending</option>
+              <option value="NO_SETUP">Scanning</option>
+              <option value="BUY">BUY / LONG</option>
+              <option value="SELL">SELL / SHORT</option>
+            </select>
+          </label>
+          <span class="ce-pill" id="ceMasterVer">Master: —</span>
+          <label class="ce-toggle ce-admin-only" hidden id="ceEnableWrap">
+            <input type="checkbox" id="ceEnableToggle" />
+            <span>Enable strategy</span>
+          </label>
+        </div>
+
+        <div id="ceStatus" class="ce-status">Loading Camarilla Edge…</div>
+        <div id="ceError" class="ce-status ce-error" hidden></div>
+
+        <section class="ce-grid" id="ceGrid" aria-label="Symbol cards"></section>
+      </div>
+    </main>
+  </div>
+
+  <!-- Master Setup modal -->
+  <div class="ce-modal" id="ceMasterModal" hidden>
+    <div class="ce-modal-card ce-modal-wide" role="dialog" aria-modal="true" aria-labelledby="ceMasterTitle">
+      <header class="ce-modal-head">
+        <h2 id="ceMasterTitle">MASTER SETUP</h2>
+        <button type="button" class="ce-btn ce-btn-icon" id="ceMasterClose" aria-label="Close"><i class="fas fa-times"></i></button>
+      </header>
+      <p class="ce-modal-note">Authoritative universe once saved. Comma-separated, max 10 NSE symbols. Validated against arbitrage_master and resolved to current-month futures.</p>
+      <label class="ce-field">Symbols
+        <textarea id="ceMasterInput" rows="3" placeholder="TITAN,TRENT,HCLTECH,…"></textarea>
+      </label>
+      <div class="ce-modal-actions">
+        <button type="button" class="ce-btn ce-btn-primary" id="ceMasterSave">SAVE SETUP</button>
+      </div>
+      <h3 class="ce-modal-sub">Current symbols</h3>
+      <div class="ce-table-wrap">
+        <table class="ce-table" id="ceMasterTable">
+          <thead>
+            <tr><th>Symbol</th><th>Futures</th><th>Lot</th><th>Active from</th><th>Active</th></tr>
+          </thead>
+          <tbody></tbody>
+        </table>
+      </div>
+      <div class="ce-modal-actions">
+        <button type="button" class="ce-btn ce-btn-primary" id="ceMasterSaveChanges">SAVE CHANGES</button>
+      </div>
+      <p class="ce-error" id="ceMasterError" hidden></p>
+      <h3 class="ce-modal-sub">Audit history</h3>
+      <ul class="ce-audit" id="ceMasterAudit"></ul>
+    </div>
+  </div>
+
+  <!-- Chart modal -->
+  <div class="ce-modal" id="ceChartModal" hidden>
+    <div class="ce-modal-card ce-modal-chart" role="dialog" aria-modal="true" aria-labelledby="ceChartTitle">
+      <header class="ce-modal-head">
+        <h2 id="ceChartTitle">Chart</h2>
+        <button type="button" class="ce-btn ce-btn-icon" id="ceChartClose" aria-label="Close"><i class="fas fa-times"></i></button>
+      </header>
+      <div class="ce-chart-meta" id="ceChartMeta"></div>
+      <div id="ceChartHost" class="ce-chart-host"></div>
+      <div class="ce-chart-summary" id="ceChartSummary"></div>
+    </div>
+  </div>
+
+  <script src="left-menu.js?v=3.90"></script>
+  <script src="camarilla-edge.js?v=1"></script>
+</body>
+</html>
