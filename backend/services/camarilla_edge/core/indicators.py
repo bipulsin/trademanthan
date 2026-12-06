@@ -1,19 +1,21 @@
 """Session VWAP, EMA21 and ATR14 on futures bars.
 
-EMA and ATR come from OpenAlgo ta. VWAP is the session VWAP of hlc3,
-reset on each trading date (the first bar is 09:15). OpenAlgo's session
-VWAP is used when it returns one finite value per bar; the same hlc3
-formula is the fallback.
+Prefers OpenAlgo ta when installed. Falls back to pandas/numpy equivalents so
+production Docker (no openalgo) can still scan with the same formulas.
 """
 
 from __future__ import annotations
 
 import numpy as np
 import pandas as pd
-from openalgo import ta
 
 from backend.services.camarilla_edge.core.config import Config
 from backend.services.camarilla_edge.core.levels import attach_previous_day_levels
+
+try:
+    from openalgo import ta as _oa_ta
+except Exception:  # pragma: no cover - optional dependency
+    _oa_ta = None
 
 
 def filter_session(bars: pd.DataFrame, cfg: Config) -> pd.DataFrame:
@@ -84,28 +86,55 @@ def _as_series(values, index: pd.Index) -> pd.Series:
     return pd.Series(array, index=index)
 
 
+def _ema(series: pd.Series, length: int) -> pd.Series:
+    return series.astype(float).ewm(span=int(length), adjust=False).mean()
+
+
+def _atr(high: pd.Series, low: pd.Series, close: pd.Series, length: int) -> pd.Series:
+    prev_close = close.shift(1)
+    tr = pd.concat(
+        [
+            (high - low).abs(),
+            (high - prev_close).abs(),
+            (low - prev_close).abs(),
+        ],
+        axis=1,
+    ).max(axis=1)
+    return tr.ewm(alpha=1.0 / float(length), adjust=False).mean()
+
+
 def add_indicators(bars: pd.DataFrame, cfg: Config) -> pd.DataFrame:
     """Attach VWAP, EMA21, EMA slope, ATR14 and previous-day Camarilla levels."""
     out = bars.copy()
-    out["ema21"] = _as_series(ta.ema(out["close"], cfg.ema_len), out.index)
-    out["ema_slope"] = out["ema21"].diff()
-    out["atr14"] = _as_series(
-        ta.atr(out["high"], out["low"], out["close"], cfg.atr_len),
-        out.index,
-    )
-    try:
-        vwap_values = ta.vwap(
-            out["high"],
-            out["low"],
-            out["close"],
-            out["volume"],
-            anchor="Session",
-            source="hlc3",
-            timestamps=out.index,
-        )
-        out["vwap"] = _as_series(vwap_values, out.index)
-    except (TypeError, ValueError):
+    if _oa_ta is not None:
+        try:
+            out["ema21"] = _as_series(_oa_ta.ema(out["close"], cfg.ema_len), out.index)
+            out["atr14"] = _as_series(
+                _oa_ta.atr(out["high"], out["low"], out["close"], cfg.atr_len),
+                out.index,
+            )
+        except Exception:
+            out["ema21"] = _ema(out["close"], cfg.ema_len)
+            out["atr14"] = _atr(out["high"], out["low"], out["close"], cfg.atr_len)
+        try:
+            vwap_values = _oa_ta.vwap(
+                out["high"],
+                out["low"],
+                out["close"],
+                out["volume"],
+                anchor="Session",
+                source="hlc3",
+                timestamps=out.index,
+            )
+            out["vwap"] = _as_series(vwap_values, out.index)
+        except (TypeError, ValueError, Exception):
+            out["vwap"] = session_vwap(out)
+    else:
+        out["ema21"] = _ema(out["close"], cfg.ema_len)
+        out["atr14"] = _atr(out["high"], out["low"], out["close"], cfg.atr_len)
         out["vwap"] = session_vwap(out)
+
+    out["ema_slope"] = out["ema21"].diff()
     if not np.isfinite(out["vwap"].to_numpy(dtype=float)).any():
         out["vwap"] = session_vwap(out)
     return attach_previous_day_levels(out)
