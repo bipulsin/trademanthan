@@ -132,12 +132,25 @@ def get_config(_user: User = Depends(_auth_user)) -> Dict[str, Any]:
 
 
 @router.post("/config/enable")
-def set_enable(body: EnableBody, user: User = Depends(_require_admin)) -> Dict[str, Any]:
+def set_enable(
+    body: EnableBody,
+    background_tasks: BackgroundTasks,
+    user: User = Depends(_require_admin),
+) -> Dict[str, Any]:
     from backend.services.camarilla_edge.config import set_strategy_enabled
 
     enabled = set_strategy_enabled(bool(body.enabled))
     logger.info("camarilla_edge enabled=%s by user_id=%s", enabled, getattr(user, "id", None))
-    return {"ok": True, "enabled": enabled}
+    # Enabling with an empty state left every card on NO_SETUP until the next
+    # 5m cron tick — queue an immediate scan so Active/Pending update now.
+    if enabled:
+        def _run() -> None:
+            from backend.services.camarilla_edge.scanner import run_scan
+
+            run_scan(force=False)
+
+        background_tasks.add_task(_run)
+    return {"ok": True, "enabled": enabled, "scan_queued": bool(enabled)}
 
 
 @router.get("/master")

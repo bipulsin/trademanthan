@@ -103,6 +103,18 @@
     }
     var tog = document.getElementById("ceEnableToggle");
     if (tog) tog.checked = !!s.enabled;
+    var status = document.getElementById("ceStatus");
+    var neverScanned = !(scan.last_scan_at || scan.at);
+    if (!s.enabled && status) {
+      status.hidden = false;
+      status.textContent =
+        "Strategy is disabled — cards stay on NO_SETUP until an admin enables it (Enable strategy).";
+    } else if (s.enabled && neverScanned && status) {
+      status.hidden = false;
+      status.textContent = "Strategy enabled — waiting for first 5m scan…";
+    } else if (status && status.textContent && status.textContent.indexOf("Strategy") === 0) {
+      status.hidden = true;
+    }
     renderCards(s.cards || []);
   }
 
@@ -521,11 +533,19 @@
     if (enable) {
       enable.addEventListener("change", function () {
         if (!state.isAdmin) return;
+        var turningOn = !!enable.checked;
         api("/api/camarilla-edge/config/enable", {
           method: "POST",
-          body: JSON.stringify({ enabled: !!enable.checked }),
+          body: JSON.stringify({ enabled: turningOn }),
         })
-          .then(refresh)
+          .then(function () {
+            // Backend queues a scan on enable; refresh twice so Active/Pending appear.
+            return refresh().then(function () {
+              if (turningOn) {
+                setTimeout(refresh, 2500);
+              }
+            });
+          })
           .catch(function (e) {
             alert(e.message || String(e));
             refresh();
