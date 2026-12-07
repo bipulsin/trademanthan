@@ -34,13 +34,13 @@ IST = pytz.timezone("Asia/Kolkata")
 def _card_sort_key(card: Dict[str, Any]) -> tuple:
     """Active trade > new BUY/SELL > pending breakthrough > scanning > unavailable."""
     status = card.get("status") or ""
-    direction = (card.get("direction") or card.get("trade", {}) or {}).get("direction") if isinstance(card.get("trade"), dict) else card.get("direction")
-    trade = card.get("trade") or {}
-    pending = card.get("pending") or {}
+    trade = card.get("trade") if isinstance(card.get("trade"), dict) else {}
+    pending = card.get("pending") if isinstance(card.get("pending"), dict) else {}
+    direction = card.get("direction") or trade.get("direction") or pending.get("direction")
     if status == STATUS_ACTIVE or trade.get("status") == STATUS_ACTIVE:
         return (0, card.get("symbol") or "")
     if status in ("CLOSED",) and card.get("fresh_signal"):
-        side = 0 if (direction or "").upper() == "BUY" or (direction or "").upper() == "LONG" else 1
+        side = 0 if (direction or "").upper() in ("BUY", "LONG") else 1
         return (1, side, card.get("symbol") or "")
     if status == STATUS_PENDING or pending:
         return (2, card.get("symbol") or "")
