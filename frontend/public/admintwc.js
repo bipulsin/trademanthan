@@ -167,6 +167,123 @@
     let menuSectionExpanded = false;
     let menuSectionLoadedOnce = false;
     let menuVisibilityState = {};
+    let menuOrderState = [];
+    let menuItemsState = [];
+
+    function broadcastMenuConfig() {
+        try {
+            localStorage.setItem(
+                'tradentical_left_menu_visibility',
+                JSON.stringify(menuVisibilityState)
+            );
+        } catch (e) { /* ignore */ }
+        try {
+            if (menuOrderState.length) {
+                localStorage.setItem(
+                    'tradentical_left_menu_order',
+                    JSON.stringify(menuOrderState)
+                );
+            }
+        } catch (e) { /* ignore */ }
+        try {
+            window.dispatchEvent(
+                new CustomEvent('tradentical:left-menu-visibility', {
+                    detail: { enabled: menuVisibilityState, order: menuOrderState },
+                })
+            );
+        } catch (e) { /* ignore */ }
+        if (window.LeftMenuInstance) {
+            if (typeof window.LeftMenuInstance.applyMenuOrder === 'function' && menuOrderState.length) {
+                window.LeftMenuInstance.applyMenuOrder(menuOrderState);
+            }
+            if (typeof window.LeftMenuInstance.applyMenuVisibility === 'function') {
+                window.LeftMenuInstance.applyMenuVisibility(menuVisibilityState);
+            }
+        }
+    }
+
+    function syncMenuStateFromPayload(data) {
+        const items = Array.isArray(data && data.items) ? data.items : [];
+        menuItemsState = items.map((it) => ({
+            key: String(it.key || ''),
+            label: String(it.label || it.key || '-'),
+            enabled: it.enabled !== false,
+        })).filter((it) => it.key);
+        menuVisibilityState = {};
+        menuItemsState.forEach((it) => {
+            menuVisibilityState[it.key] = it.enabled !== false;
+        });
+        if (Array.isArray(data && data.order) && data.order.length) {
+            menuOrderState = data.order.map(String).filter(Boolean);
+        } else {
+            menuOrderState = menuItemsState.map((it) => it.key);
+        }
+        // Keep items array aligned to order for rendering.
+        const byKey = {};
+        menuItemsState.forEach((it) => { byKey[it.key] = it; });
+        menuItemsState = menuOrderState
+            .map((key) => byKey[key])
+            .filter(Boolean)
+            .concat(menuItemsState.filter((it) => menuOrderState.indexOf(it.key) === -1));
+        menuOrderState = menuItemsState.map((it) => it.key);
+    }
+
+    function renderMenuVisibilityList() {
+        const list = document.getElementById('menuVisibilityList');
+        if (!list) return;
+        if (!menuItemsState.length) {
+            list.innerHTML = `<div style="padding:8px 2px;">No menu items found.</div>`;
+            return;
+        }
+        const last = menuItemsState.length - 1;
+        list.innerHTML = menuItemsState
+            .map((it, idx) => {
+                const key = String(it.key || '').replace(/"/g, '&quot;');
+                const label = String(it.label || it.key || '-').replace(/</g, '&lt;');
+                const checked = it.enabled !== false ? 'checked' : '';
+                const upDisabled = idx === 0 ? 'disabled' : '';
+                const downDisabled = idx === last ? 'disabled' : '';
+                return `<div class="menu-visibility-row" data-menu-key="${key}" data-menu-index="${idx}">
+                    <div class="menu-visibility-meta">
+                        <strong>${label}</strong>
+                        <span>${key}</span>
+                    </div>
+                    <div class="menu-visibility-controls">
+                        <div class="menu-order-btns" role="group" aria-label="Reorder ${label}">
+                            <button type="button" class="menu-order-btn" data-dir="up" data-key="${key}" ${upDisabled} title="Move up" aria-label="Move ${label} up">
+                                <i class="fas fa-arrow-up" aria-hidden="true"></i>
+                            </button>
+                            <button type="button" class="menu-order-btn" data-dir="down" data-key="${key}" ${downDisabled} title="Move down" aria-label="Move ${label} down">
+                                <i class="fas fa-arrow-down" aria-hidden="true"></i>
+                            </button>
+                        </div>
+                        <div class="setting-toggle">
+                            <label class="switch">
+                                <input type="checkbox" class="menu-visibility-toggle" data-key="${key}" ${checked}>
+                                <span class="slider round"></span>
+                            </label>
+                        </div>
+                    </div>
+                </div>`;
+            })
+            .join('');
+        list.querySelectorAll('.menu-visibility-toggle').forEach((input) => {
+            input.addEventListener('change', () => {
+                const k = input.getAttribute('data-key');
+                if (!k) return;
+                saveMenuVisibilityItem(k, !!input.checked, input);
+            });
+        });
+        list.querySelectorAll('.menu-order-btn').forEach((btn) => {
+            btn.addEventListener('click', () => {
+                if (btn.disabled) return;
+                const key = btn.getAttribute('data-key');
+                const dir = btn.getAttribute('data-dir');
+                if (!key || !dir) return;
+                moveMenuItem(key, dir);
+            });
+        });
+    }
 
     async function loadMenuVisibility() {
         const list = document.getElementById('menuVisibilityList');
@@ -186,43 +303,8 @@
                 }
             );
             const data = await res.json();
-            const items = Array.isArray(data.items) ? data.items : [];
-            menuVisibilityState = {};
-            items.forEach((it) => {
-                menuVisibilityState[it.key] = it.enabled !== false;
-            });
-            if (!items.length) {
-                if (list) list.innerHTML = `<div style="padding:8px 2px;">No menu items found.</div>`;
-                return;
-            }
-            if (list) {
-                list.innerHTML = items
-                    .map((it) => {
-                        const key = String(it.key || '').replace(/"/g, '&quot;');
-                        const label = String(it.label || it.key || '-').replace(/</g, '&lt;');
-                        const checked = it.enabled !== false ? 'checked' : '';
-                        return `<div class="menu-visibility-row" data-menu-key="${key}">
-                            <div class="menu-visibility-meta">
-                                <strong>${label}</strong>
-                                <span>${key}</span>
-                            </div>
-                            <div class="setting-toggle">
-                                <label class="switch">
-                                    <input type="checkbox" class="menu-visibility-toggle" data-key="${key}" ${checked}>
-                                    <span class="slider round"></span>
-                                </label>
-                            </div>
-                        </div>`;
-                    })
-                    .join('');
-                list.querySelectorAll('.menu-visibility-toggle').forEach((input) => {
-                    input.addEventListener('change', () => {
-                        const k = input.getAttribute('data-key');
-                        if (!k) return;
-                        saveMenuVisibilityItem(k, !!input.checked, input);
-                    });
-                });
-            }
+            syncMenuStateFromPayload(data);
+            renderMenuVisibilityList();
             if (msg) msg.textContent = '';
         } catch (e) {
             console.error('Menu visibility load failed:', e);
@@ -236,6 +318,8 @@
         if (!token) return;
         const previous = menuVisibilityState[key] !== false;
         menuVisibilityState[key] = enabled;
+        const item = menuItemsState.find((it) => it.key === key);
+        if (item) item.enabled = enabled;
         try {
             const res = await apiFetch(
                 ['/api/left-menu/visibility', '/left-menu/visibility'],
@@ -249,25 +333,8 @@
                 }
             );
             const data = await res.json();
-            if (data && data.enabled && typeof data.enabled === 'object') {
-                menuVisibilityState = Object.assign({}, menuVisibilityState, data.enabled);
-            }
-            try {
-                localStorage.setItem(
-                    'tradentical_left_menu_visibility',
-                    JSON.stringify(menuVisibilityState)
-                );
-            } catch (e) { /* ignore */ }
-            try {
-                window.dispatchEvent(
-                    new CustomEvent('tradentical:left-menu-visibility', {
-                        detail: { enabled: menuVisibilityState },
-                    })
-                );
-            } catch (e) { /* ignore */ }
-            if (window.LeftMenuInstance && typeof window.LeftMenuInstance.applyMenuVisibility === 'function') {
-                window.LeftMenuInstance.applyMenuVisibility(menuVisibilityState);
-            }
+            syncMenuStateFromPayload(data);
+            broadcastMenuConfig();
             if (msg) {
                 msg.textContent = enabled ? 'Enabled.' : 'Disabled.';
                 setTimeout(() => {
@@ -277,8 +344,61 @@
         } catch (e) {
             console.error(e);
             menuVisibilityState[key] = previous;
+            if (item) item.enabled = previous;
             if (inputEl) inputEl.checked = previous;
             if (msg) msg.textContent = 'Save failed';
+        }
+    }
+
+    async function moveMenuItem(key, dir) {
+        const msg = document.getElementById('menuVisibilityMsg');
+        const token = getToken();
+        if (!token) return;
+        const idx = menuOrderState.indexOf(key);
+        if (idx < 0) return;
+        const swapWith = dir === 'up' ? idx - 1 : idx + 1;
+        if (swapWith < 0 || swapWith >= menuOrderState.length) return;
+        const previousOrder = menuOrderState.slice();
+        const previousItems = menuItemsState.map((it) => Object.assign({}, it));
+        const next = menuOrderState.slice();
+        const tmp = next[idx];
+        next[idx] = next[swapWith];
+        next[swapWith] = tmp;
+        menuOrderState = next;
+        const byKey = {};
+        menuItemsState.forEach((it) => { byKey[it.key] = it; });
+        menuItemsState = menuOrderState.map((k) => byKey[k]).filter(Boolean);
+        renderMenuVisibilityList();
+        broadcastMenuConfig();
+        try {
+            const res = await apiFetch(
+                ['/api/left-menu/visibility', '/left-menu/visibility'],
+                {
+                    method: 'PUT',
+                    headers: {
+                        'Content-Type': 'application/json',
+                        Authorization: `Bearer ${token}`,
+                    },
+                    body: JSON.stringify({ order: menuOrderState }),
+                }
+            );
+            const data = await res.json();
+            syncMenuStateFromPayload(data);
+            renderMenuVisibilityList();
+            broadcastMenuConfig();
+            if (msg) {
+                msg.textContent = 'Order saved for all users.';
+                setTimeout(() => {
+                    if (msg) msg.textContent = '';
+                }, 2000);
+            }
+        } catch (e) {
+            console.error(e);
+            menuOrderState = previousOrder;
+            menuItemsState = previousItems;
+            renderMenuVisibilityList();
+            broadcastMenuConfig();
+            if (msg) msg.textContent = 'Reorder failed';
         }
     }
 

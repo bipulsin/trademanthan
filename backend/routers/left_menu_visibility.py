@@ -1,11 +1,14 @@
 """
-Left-menu visibility: admin enable/disable of shared nav items (DB-backed).
+Left-menu visibility + order: admin enable/disable and reorder of shared nav items.
 
 Mounted at /api/left-menu and /left-menu for admintwc.js and left-menu.js.
 
 Persistence: PostgreSQL ``app_settings`` key ``left_menu_visibility`` (survives
 container rebuilds). Legacy file ``data/left_menu_visibility.json`` is read once
 for migration if the DB row is missing.
+
+JSON shape: ``{"items": {key: bool}, "order": [key, ...]}``. Older payloads with
+only ``items`` remain valid (order falls back to MENU_ITEMS).
 """
 from __future__ import annotations
 
@@ -13,7 +16,7 @@ import json
 import logging
 import threading
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
@@ -32,7 +35,7 @@ _CONFIG_LOCK = threading.Lock()
 _SETTINGS_KEY = "left_menu_visibility"
 _LEGACY_PATH = Path(__file__).resolve().parents[2] / "data" / "left_menu_visibility.json"
 
-# Canonical menu inventory (order matches left-menu.html / left-menu.js).
+# Canonical menu inventory (default order matches left-menu.html / left-menu.js).
 # Keys are data-page values. Default: all enabled (only when no saved config).
 MENU_ITEMS: List[Dict[str, str]] = [
     {"key": "desktop.html", "label": "Dashboard"},
@@ -66,6 +69,7 @@ MENU_ITEMS: List[Dict[str, str]] = [
 ]
 
 _DEFAULT_ENABLED: Dict[str, bool] = {item["key"]: True for item in MENU_ITEMS}
+_MENU_BY_KEY: Dict[str, Dict[str, str]] = {item["key"]: item for item in MENU_ITEMS}
 
 
 def _require_user(token: str = Depends(oauth2_scheme), db: Session = Depends(get_db)) -> User:
@@ -82,6 +86,10 @@ def _defaults() -> Dict[str, bool]:
     return dict(_DEFAULT_ENABLED)
 
 
+def _default_order() -> List[str]:
+    return [item["key"] for item in MENU_ITEMS]
+
+
 def _merge_items(raw_items: Any) -> Dict[str, bool]:
     out = _defaults()
     if isinstance(raw_items, dict):
@@ -91,15 +99,32 @@ def _merge_items(raw_items: Any) -> Dict[str, bool]:
     return out
 
 
-def _load_legacy_file() -> Optional[Dict[str, bool]]:
+def _merge_order(raw_order: Any) -> List[str]:
+    """Keep known keys, prefer saved sequence, append any new MENU_ITEMS at end."""
+    default = _default_order()
+    known = set(default)
+    out: List[str] = []
+    if isinstance(raw_order, list):
+        for key in raw_order:
+            if isinstance(key, str) and key in known and key not in out:
+                out.append(key)
+    for key in default:
+        if key not in out:
+            out.append(key)
+    return out
+
+
+def _load_legacy_file() -> Optional[Tuple[Dict[str, bool], List[str]]]:
     try:
         if not _LEGACY_PATH.is_file():
             return None
         raw = json.loads(_LEGACY_PATH.read_text(encoding="utf-8"))
-        items = raw.get("items") if isinstance(raw, dict) else None
+        if not isinstance(raw, dict):
+            return None
+        items = raw.get("items")
         if not isinstance(items, dict):
             return None
-        return _merge_items(items)
+        return _merge_items(items), _merge_order(raw.get("order"))
     except Exception as e:
         logger.warning("left_menu_visibility: legacy file read failed: %s", e)
         return None
@@ -119,8 +144,8 @@ def _db_get_raw(db: Session) -> Optional[str]:
         return None
 
 
-def _db_upsert(db: Session, enabled: Dict[str, bool]) -> None:
-    payload = json.dumps({"items": enabled})
+def _db_upsert(db: Session, enabled: Dict[str, bool], order: List[str]) -> None:
+    payload = json.dumps({"items": enabled, "order": order})
     db.execute(
         text(
             """
@@ -135,24 +160,31 @@ def _db_upsert(db: Session, enabled: Dict[str, bool]) -> None:
     db.commit()
 
 
-def _read_config() -> Dict[str, bool]:
-    """Return enabled map. Defaults only when no saved config exists yet."""
+def _parse_config(raw: str) -> Tuple[Dict[str, bool], List[str]]:
+    parsed = json.loads(raw)
+    if not isinstance(parsed, dict):
+        return _defaults(), _default_order()
+    items = parsed.get("items") if isinstance(parsed.get("items"), dict) else None
+    return _merge_items(items), _merge_order(parsed.get("order"))
+
+
+def _read_config() -> Tuple[Dict[str, bool], List[str]]:
+    """Return (enabled map, order). Defaults only when no saved config exists yet."""
     with _CONFIG_LOCK:
         db = SessionLocal()
         try:
             raw = _db_get_raw(db)
             if raw is not None:
                 try:
-                    parsed = json.loads(raw)
-                    items = parsed.get("items") if isinstance(parsed, dict) else None
-                    return _merge_items(items)
+                    return _parse_config(raw)
                 except (json.JSONDecodeError, TypeError) as e:
                     logger.warning("left_menu_visibility: bad DB JSON: %s", e)
 
             legacy = _load_legacy_file()
             if legacy is not None:
+                enabled, order = legacy
                 try:
-                    _db_upsert(db, legacy)
+                    _db_upsert(db, enabled, order)
                     logger.info(
                         "left_menu_visibility: migrated legacy file -> app_settings"
                     )
@@ -165,28 +197,30 @@ def _read_config() -> Dict[str, bool]:
                         db.rollback()
                     except Exception:
                         pass
-                return legacy
+                return enabled, order
 
-            return _defaults()
+            return _defaults(), _default_order()
         finally:
             db.close()
 
 
-def _write_config(enabled: Dict[str, bool]) -> Dict[str, bool]:
+def _write_config(enabled: Dict[str, bool], order: List[str]) -> Tuple[Dict[str, bool], List[str]]:
+    enabled = _merge_items(enabled)
+    order = _merge_order(order)
     with _CONFIG_LOCK:
         db = SessionLocal()
         try:
-            _db_upsert(db, enabled)
+            _db_upsert(db, enabled, order)
             # Best-effort dual-write for operators inspecting the data dir.
             try:
                 _LEGACY_PATH.parent.mkdir(parents=True, exist_ok=True)
                 _LEGACY_PATH.write_text(
-                    json.dumps({"items": enabled}, indent=2),
+                    json.dumps({"items": enabled, "order": order}, indent=2),
                     encoding="utf-8",
                 )
             except Exception as e:
                 logger.debug("left_menu_visibility: dual-write file skipped: %s", e)
-            return dict(enabled)
+            return dict(enabled), list(order)
         except Exception as e:
             try:
                 db.rollback()
@@ -198,17 +232,20 @@ def _write_config(enabled: Dict[str, bool]) -> Dict[str, bool]:
             db.close()
 
 
-def _payload(enabled: Dict[str, bool]) -> Dict[str, Any]:
+def _payload(enabled: Dict[str, bool], order: List[str]) -> Dict[str, Any]:
+    order = _merge_order(order)
     return {
         "items": [
             {
-                "key": meta["key"],
-                "label": meta["label"],
-                "enabled": bool(enabled.get(meta["key"], True)),
+                "key": key,
+                "label": _MENU_BY_KEY[key]["label"],
+                "enabled": bool(enabled.get(key, True)),
             }
-            for meta in MENU_ITEMS
+            for key in order
+            if key in _MENU_BY_KEY
         ],
         "enabled": {k: bool(enabled.get(k, True)) for k in _DEFAULT_ENABLED},
+        "order": order,
     }
 
 
@@ -217,12 +254,17 @@ class LeftMenuVisibilityUpdate(BaseModel):
         default=None,
         description="Map of data-page key -> enabled. Missing keys keep current/default.",
     )
+    order: Optional[List[str]] = Field(
+        default=None,
+        description="Full ordered list of data-page keys for the shared left menu.",
+    )
 
 
 @router.get("/visibility")
 def get_left_menu_visibility(user: User = Depends(_require_user)):
-    """Any authenticated user: enabled map for filtering the shared left menu."""
-    return _payload(_read_config())
+    """Any authenticated user: enabled map + order for the shared left menu."""
+    enabled, order = _read_config()
+    return _payload(enabled, order)
 
 
 @router.put("/visibility")
@@ -230,16 +272,18 @@ def put_left_menu_visibility(
     body: LeftMenuVisibilityUpdate,
     admin: User = Depends(_require_admin),
 ):
-    """Admin only: persist enable/disable preferences for left-menu items."""
+    """Admin only: persist enable/disable and/or order for left-menu items."""
+    cur_enabled, cur_order = _read_config()
     patch = body.enabled or {}
-    cur = _read_config()
     for key, val in patch.items():
-        if key in cur:
-            cur[key] = bool(val)
-    saved = _write_config(cur)
+        if key in cur_enabled:
+            cur_enabled[key] = bool(val)
+    next_order = _merge_order(body.order) if body.order is not None else cur_order
+    saved_enabled, saved_order = _write_config(cur_enabled, next_order)
     logger.info(
-        "left_menu_visibility: saved by admin id=%s keys=%s",
+        "left_menu_visibility: saved by admin id=%s keys=%s order_changed=%s",
         getattr(admin, "id", None),
         list(patch.keys()),
+        body.order is not None,
     )
-    return _payload(saved)
+    return _payload(saved_enabled, saved_order)

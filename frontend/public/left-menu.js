@@ -17,6 +17,7 @@ const MENU_HTML_PATH = 'left-menu.html?v=3.58';
 const DISCLAIMER_SCRIPT_PATH = 'disclaimer.js?v=1.1';
 const NOTIFY_TRADE_CHANNEL_SCRIPT = 'notify-trade-channel.js?v=3';
 const LEFT_MENU_VISIBILITY_STORAGE_KEY = 'tradentical_left_menu_visibility';
+const LEFT_MENU_ORDER_STORAGE_KEY = 'tradentical_left_menu_order';
 
 class LeftMenu {
     constructor() {
@@ -270,6 +271,24 @@ class LeftMenu {
         this.applyAdminNavVisibility();
     }
 
+    /** Reorder .nav-list items to match the shared admin-defined sequence. */
+    applyMenuOrder(order) {
+        const list = document.querySelector('.nav-list');
+        if (!list || !Array.isArray(order) || !order.length) return;
+        const byKey = {};
+        list.querySelectorAll('.nav-item[data-page]').forEach((el) => {
+            const key = el.getAttribute('data-page');
+            if (key) byKey[key] = el;
+        });
+        order.forEach((key) => {
+            if (byKey[key]) list.appendChild(byKey[key]);
+        });
+        // Any unknown / new items not in order remain at their relative end position.
+        Object.keys(byKey).forEach((key) => {
+            if (order.indexOf(key) === -1) list.appendChild(byKey[key]);
+        });
+    }
+
     applyCachedMenuVisibility() {
         try {
             const raw = localStorage.getItem(LEFT_MENU_VISIBILITY_STORAGE_KEY);
@@ -277,6 +296,25 @@ class LeftMenu {
             const parsed = JSON.parse(raw);
             if (parsed && typeof parsed === 'object') {
                 this.applyMenuVisibility(parsed);
+            }
+        } catch (e) { /* ignore */ }
+        try {
+            const rawOrder = localStorage.getItem(LEFT_MENU_ORDER_STORAGE_KEY);
+            if (!rawOrder) return;
+            const order = JSON.parse(rawOrder);
+            if (Array.isArray(order) && order.length) this.applyMenuOrder(order);
+        } catch (e) { /* ignore */ }
+    }
+
+    _cacheMenuConfig(enabled, order) {
+        try {
+            if (enabled && typeof enabled === 'object') {
+                localStorage.setItem(LEFT_MENU_VISIBILITY_STORAGE_KEY, JSON.stringify(enabled));
+            }
+        } catch (e) { /* ignore */ }
+        try {
+            if (Array.isArray(order) && order.length) {
+                localStorage.setItem(LEFT_MENU_ORDER_STORAGE_KEY, JSON.stringify(order));
             }
         } catch (e) { /* ignore */ }
     }
@@ -305,9 +343,13 @@ class LeftMenu {
                     this.applyCachedMenuVisibility();
                     return;
                 }
-                try {
-                    localStorage.setItem(LEFT_MENU_VISIBILITY_STORAGE_KEY, JSON.stringify(enabled));
-                } catch (e) { /* ignore */ }
+                const order = Array.isArray(data.order) && data.order.length
+                    ? data.order
+                    : (Array.isArray(data.items)
+                        ? data.items.map((it) => it && it.key).filter(Boolean)
+                        : null);
+                this._cacheMenuConfig(enabled, order);
+                this.applyMenuOrder(order);
                 this.applyMenuVisibility(enabled);
                 return;
             } catch (err) {
@@ -322,19 +364,33 @@ class LeftMenu {
         if (this._menuVisibilityListenerBound) return;
         this._menuVisibilityListenerBound = true;
         window.addEventListener('tradentical:left-menu-visibility', (ev) => {
-            const enabled = ev && ev.detail && ev.detail.enabled;
+            const detail = ev && ev.detail ? ev.detail : {};
+            const enabled = detail.enabled;
+            const order = detail.order;
+            if (Array.isArray(order) && order.length) {
+                this.applyMenuOrder(order);
+                this._cacheMenuConfig(null, order);
+            }
             if (enabled && typeof enabled === 'object') {
                 this.applyMenuVisibility(enabled);
+                this._cacheMenuConfig(enabled, null);
             }
         });
         window.addEventListener('storage', (ev) => {
-            if (ev.key !== LEFT_MENU_VISIBILITY_STORAGE_KEY || !ev.newValue) return;
-            try {
-                const parsed = JSON.parse(ev.newValue);
-                if (parsed && typeof parsed === 'object') {
-                    this.applyMenuVisibility(parsed);
-                }
-            } catch (e) { /* ignore */ }
+            if (ev.key === LEFT_MENU_VISIBILITY_STORAGE_KEY && ev.newValue) {
+                try {
+                    const parsed = JSON.parse(ev.newValue);
+                    if (parsed && typeof parsed === 'object') {
+                        this.applyMenuVisibility(parsed);
+                    }
+                } catch (e) { /* ignore */ }
+            }
+            if (ev.key === LEFT_MENU_ORDER_STORAGE_KEY && ev.newValue) {
+                try {
+                    const order = JSON.parse(ev.newValue);
+                    if (Array.isArray(order) && order.length) this.applyMenuOrder(order);
+                } catch (e) { /* ignore */ }
+            }
         });
     }
 
