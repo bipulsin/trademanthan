@@ -329,20 +329,17 @@ body.ce-page .right-panel {
 .ce-chg.pos { color: #86efac; }
 .ce-chg.neg { color: #f3c1c1; }
 
-.ce-levels {
-  display: grid;
-  grid-template-columns: repeat(3, 1fr);
-  gap: 0.2rem 0.4rem;
-  font-family: var(--ce-font-mono);
-  font-size: 0.68rem;
-  color: var(--ce-muted);
-  margin-top: 0.4rem;
-}
-
 .ce-trade-line {
   margin-top: 0.45rem;
   font-size: 0.78rem;
   color: var(--ce-text);
+}
+
+.ce-entry-time {
+  font-family: var(--ce-font-mono);
+  font-weight: 700;
+  color: var(--ce-text);
+  letter-spacing: 0.02em;
 }
 
 .ce-modal {

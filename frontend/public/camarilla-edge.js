@@ -6,8 +6,6 @@
     summary: null,
     master: null,
     filter: "all",
-    chart: null,
-    chartApi: null,
     isAdmin: false,
   };
 
@@ -42,12 +40,75 @@
     return v.toLocaleString("en-IN", { maximumFractionDigits: d == null ? 2 : d });
   }
 
+  /** Format ISO / DB timestamps as HH:MM in Asia/Kolkata (never raw UTC slice). */
+  function formatIstHm(iso) {
+    if (!iso) return "—";
+    var d = new Date(iso);
+    if (isNaN(d.getTime())) return "—";
+    return d.toLocaleTimeString("en-GB", {
+      timeZone: "Asia/Kolkata",
+      hour: "2-digit",
+      minute: "2-digit",
+      hour12: false,
+    });
+  }
+
   function esc(s) {
     return String(s == null ? "" : s)
       .replace(/&/g, "&amp;")
       .replace(/</g, "&lt;")
       .replace(/>/g, "&gt;")
       .replace(/"/g, "&quot;");
+  }
+
+  var CHART_ENGINE_SRC = "security-chart/security-chart-engine.js?v=20";
+  var _chartEnginePromise = null;
+
+  function ensureChartEngine() {
+    if (window.SecurityChartEngine) return Promise.resolve(window.SecurityChartEngine);
+    if (_chartEnginePromise) return _chartEnginePromise;
+    _chartEnginePromise = new Promise(function (resolve, reject) {
+      var existing = document.querySelector('script[data-uscm-engine="1"]');
+      if (existing) {
+        existing.addEventListener("load", function () {
+          if (window.SecurityChartEngine) resolve(window.SecurityChartEngine);
+          else reject(new Error("Chart module unavailable"));
+        });
+        existing.addEventListener("error", function () {
+          reject(new Error("Failed to load chart module"));
+        });
+        return;
+      }
+      var s = document.createElement("script");
+      s.src = CHART_ENGINE_SRC;
+      s.async = true;
+      s.setAttribute("data-uscm-engine", "1");
+      s.onload = function () {
+        if (window.SecurityChartEngine) resolve(window.SecurityChartEngine);
+        else reject(new Error("Chart module unavailable"));
+      };
+      s.onerror = function () {
+        reject(new Error("Failed to load chart module"));
+      };
+      document.head.appendChild(s);
+    });
+    return _chartEnginePromise;
+  }
+
+  function buildPriceLines(card) {
+    var lines = [];
+    var trade = card && card.trade;
+    if (!trade || typeof trade !== "object") return lines;
+    if (trade.entry_price != null && isFinite(Number(trade.entry_price))) {
+      lines.push({ price: Number(trade.entry_price), title: "Entry", color: "#3dba7a", lineWidth: 2 });
+    }
+    if (trade.stop != null && isFinite(Number(trade.stop))) {
+      lines.push({ price: Number(trade.stop), title: "SL", color: "#e06b6b", lineWidth: 2 });
+    }
+    if (trade.target != null && isFinite(Number(trade.target))) {
+      lines.push({ price: Number(trade.target), title: "TP", color: "#d4a017", lineWidth: 1, dashed: true });
+    }
+    return lines;
   }
 
   function detectAdmin() {
@@ -157,7 +218,6 @@
       el.dataset.symbol = card.symbol || "";
       var chg = card.change_pct;
       var chgCls = Number(chg) > 0 ? "pos" : Number(chg) < 0 ? "neg" : "";
-      var levels = card.levels || {};
       var trade = card.trade || {};
       var pending = card.pending || {};
       var tradeHtml = "";
@@ -169,7 +229,11 @@
           esc(trade.setup || "") +
           " · entry " +
           num(trade.entry_price) +
-          " · SL " +
+          "</div>" +
+          "<div class='ce-trade-line'><strong class='ce-entry-time'>Entry " +
+          esc(formatIstHm(trade.entry_time)) +
+          "</strong></div>" +
+          "<div class='ce-trade-line'>SL " +
           num(trade.stop) +
           " · TP " +
           num(trade.target) +
@@ -206,30 +270,15 @@
         (chg == null ? "" : (Number(chg) > 0 ? "+" : "") + num(chg, 2) + "%") +
         "</span></div>" +
         "<div class='ce-fut'>5m " +
-        esc((card.last_bar_time || "").slice(11, 16) || "—") +
+        esc(formatIstHm(card.last_bar_time)) +
         " · VWAP " +
         num(card.vwap) +
         " · EMA21 " +
         num(card.ema21) +
         "</div>" +
-        "<div class='ce-levels'>" +
-        "<span>H3 " +
-        num(levels.h3) +
-        "</span><span>H4 " +
-        num(levels.h4) +
-        "</span><span>H5 " +
-        num(levels.h5) +
-        "</span>" +
-        "<span>L3 " +
-        num(levels.l3) +
-        "</span><span>L4 " +
-        num(levels.l4) +
-        "</span><span>L5 " +
-        num(levels.l5) +
-        "</span></div>" +
         tradeHtml;
       el.addEventListener("click", function () {
-        openChart(card.symbol);
+        openChart(card);
       });
       grid.appendChild(el);
     });
@@ -362,150 +411,59 @@
     }
   }
 
-  function closeChart() {
-    var modal = document.getElementById("ceChartModal");
-    if (modal) modal.hidden = true;
-    if (state.chartApi) {
-      try {
-        state.chartApi.remove();
-      } catch (e) {}
-      state.chartApi = null;
-    }
-  }
-
-  async function openChart(symbol) {
-    if (!symbol) return;
-    var modal = document.getElementById("ceChartModal");
-    var title = document.getElementById("ceChartTitle");
-    var meta = document.getElementById("ceChartMeta");
-    var summary = document.getElementById("ceChartSummary");
-    var host = document.getElementById("ceChartHost");
-    if (title) title.textContent = symbol + " · 5m futures";
-    if (modal) modal.hidden = false;
-    if (host) host.innerHTML = "";
-    try {
-      var data = await api("/api/camarilla-edge/chart/" + encodeURIComponent(symbol));
-      if (!data.ok) throw new Error(data.error || "chart failed");
-      if (meta) {
-        meta.textContent =
-          (data.future_symbol || "") +
-          " · lot " +
-          (data.lot_size || "—") +
-          " · status " +
-          ((data.summary && data.summary.status) || "—");
-      }
-      if (summary) {
-        var shade = data.shade || {};
-        summary.textContent = shade.entry_price
-          ? (shade.direction || "") +
-            " entry " +
-            shade.entry_price +
-            " SL " +
-            shade.stop +
-            " TP " +
-            shade.target +
-            (shade.exit_reason ? " · " + shade.exit_reason : shade.open ? " · OPEN" : "")
-          : "No trade shade";
-      }
-      drawChart(host, data);
-    } catch (e) {
-      if (summary) summary.textContent = e.message || String(e);
-    }
-  }
-
-  function drawChart(host, data) {
-    if (!host || !window.LightweightCharts) {
-      host.textContent = "Chart library unavailable";
+  function openChart(card) {
+    if (!card || !card.symbol) return;
+    var ik = String(card.future_instrument_key || "").trim();
+    if (!ik) {
+      window.alert("No futures instrument key for chart");
       return;
     }
-    if (state.chartApi) {
-      try {
-        state.chartApi.remove();
-      } catch (e) {}
-    }
-    var chart = window.LightweightCharts.createChart(host, {
-      layout: { background: { color: "#0a100e" }, textColor: "#8fa398" },
-      grid: { vertLines: { color: "rgba(180,210,190,0.08)" }, horzLines: { color: "rgba(180,210,190,0.08)" } },
-      rightPriceScale: { borderColor: "rgba(180,210,190,0.2)" },
-      timeScale: { borderColor: "rgba(180,210,190,0.2)", timeVisible: true, secondsVisible: false },
-      width: host.clientWidth,
-      height: host.clientHeight || 420,
-    });
-    state.chartApi = chart;
-    var candleSeries = chart.addCandlestickSeries({
-      upColor: "#3dba7a",
-      downColor: "#e06b6b",
-      borderVisible: false,
-      wickUpColor: "#3dba7a",
-      wickDownColor: "#e06b6b",
-    });
-    var vwap = chart.addLineSeries({ color: "#86efac", lineWidth: 2, title: "VWAP" });
-    var ema = chart.addLineSeries({ color: "#d4a017", lineWidth: 2, title: "EMA21" });
-
-    function toUnix(iso) {
-      return Math.floor(new Date(iso).getTime() / 1000);
-    }
-
-    var candles = (data.candles || []).map(function (c) {
-      return {
-        time: toUnix(c.time),
-        open: c.open,
-        high: c.high,
-        low: c.low,
-        close: c.close,
-      };
-    });
-    candleSeries.setData(candles);
-    vwap.setData(
-      (data.candles || [])
-        .filter(function (c) { return c.vwap != null; })
-        .map(function (c) { return { time: toUnix(c.time), value: c.vwap }; })
-    );
-    ema.setData(
-      (data.candles || [])
-        .filter(function (c) { return c.ema21 != null; })
-        .map(function (c) { return { time: toUnix(c.time), value: c.ema21 }; })
-    );
-
-    var levels = data.levels || {};
-    ["h3", "h4", "h5", "l3", "l4", "l5"].forEach(function (k) {
-      if (levels[k] == null) return;
-      candleSeries.createPriceLine({
-        price: Number(levels[k]),
-        color: k.charAt(0) === "h" ? "rgba(224,107,107,0.55)" : "rgba(61,186,122,0.55)",
-        lineWidth: 1,
-        lineStyle: 2,
-        axisLabelVisible: true,
-        title: k.toUpperCase(),
-      });
-    });
-
-    var shade = data.shade || {};
-    if (shade.entry_price != null) {
-      candleSeries.createPriceLine({
-        price: Number(shade.entry_price),
-        color: "#4fd48c",
-        lineWidth: 2,
-        title: "Entry",
-      });
-      if (shade.stop != null) {
-        candleSeries.createPriceLine({
-          price: Number(shade.stop),
-          color: "#e06b6b",
-          lineWidth: 1,
-          title: "SL",
+    var sym = String(card.symbol || "").toUpperCase();
+    var direction = String(card.direction || (card.trade && card.trade.direction) || "").toUpperCase();
+    if (direction === "BUY") direction = "LONG";
+    if (direction === "SELL") direction = "SHORT";
+    ensureChartEngine()
+      .then(function (eng) {
+        if (!eng || typeof eng.openSecurityChart !== "function") {
+          throw new Error("Chart module unavailable");
+        }
+        return eng.openSecurityChart({
+          symbol: sym,
+          instrumentType: "FUT",
+          instrumentKey: ik,
+          displaySymbol: card.future_symbol || sym,
+          exchange: "NSE",
+          timeframe: "5m",
+          direction: direction,
+          skipSavedPrefs: true,
+          emaEnabled: true,
+          emaPeriod: 21,
+          ema2Enabled: false,
+          ema3Enabled: false,
+          vwapEnabled: true,
+          vwapColor: "#9ca3af",
+          vwapLineWidth: 1,
+          volumeEnabled: true,
+          rsiEnabled: false,
+          williamsEnabled: false,
+          hmEnabled: false,
+          macdDivergenceEnabled: false,
+          priceLines: buildPriceLines(card),
+          screenerData: {
+            direction: direction,
+            ltp: card.ltp,
+            setup: (card.trade && card.trade.setup) || (card.pending && card.pending.setup) || null,
+            entry: card.trade && card.trade.entry_price,
+            stopLoss: card.trade && card.trade.stop,
+            target: card.trade && card.trade.target,
+          },
+          metadata: { algo: "camarilla_edge" },
         });
-      }
-      if (shade.target != null) {
-        candleSeries.createPriceLine({
-          price: Number(shade.target),
-          color: "#3dba7a",
-          lineWidth: 1,
-          title: "TP",
-        });
-      }
-    }
-    chart.timeScale().fitContent();
+      })
+      .catch(function (err) {
+        if (window.console && window.console.warn) window.console.warn("Camarilla Edge chart:", err);
+        window.alert((err && err.message) || "Failed to open chart");
+      });
   }
 
   function bind() {
@@ -527,8 +485,6 @@
     if (masterSave) masterSave.addEventListener("click", saveSetup);
     var masterChanges = document.getElementById("ceMasterSaveChanges");
     if (masterChanges) masterChanges.addEventListener("click", saveChanges);
-    var chartClose = document.getElementById("ceChartClose");
-    if (chartClose) chartClose.addEventListener("click", closeChart);
     var enable = document.getElementById("ceEnableToggle");
     if (enable) {
       enable.addEventListener("change", function () {
@@ -555,7 +511,6 @@
     document.addEventListener("keydown", function (ev) {
       if (ev.key === "Escape") {
         closeMaster();
-        closeChart();
       }
     });
     refresh();
