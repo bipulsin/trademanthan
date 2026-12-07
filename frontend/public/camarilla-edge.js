@@ -412,23 +412,23 @@
       } catch (e) {}
     }
     var chart = window.LightweightCharts.createChart(host, {
-      layout: { background: { color: "#020617" }, textColor: "#94a3b8" },
-      grid: { vertLines: { color: "rgba(148,163,184,0.08)" }, horzLines: { color: "rgba(148,163,184,0.08)" } },
-      rightPriceScale: { borderColor: "rgba(148,163,184,0.2)" },
-      timeScale: { borderColor: "rgba(148,163,184,0.2)", timeVisible: true, secondsVisible: false },
+      layout: { background: { color: "#0a100e" }, textColor: "#8fa398" },
+      grid: { vertLines: { color: "rgba(180,210,190,0.08)" }, horzLines: { color: "rgba(180,210,190,0.08)" } },
+      rightPriceScale: { borderColor: "rgba(180,210,190,0.2)" },
+      timeScale: { borderColor: "rgba(180,210,190,0.2)", timeVisible: true, secondsVisible: false },
       width: host.clientWidth,
       height: host.clientHeight || 420,
     });
     state.chartApi = chart;
     var candleSeries = chart.addCandlestickSeries({
-      upColor: "#34d399",
-      downColor: "#f87171",
+      upColor: "#3dba7a",
+      downColor: "#e06b6b",
       borderVisible: false,
-      wickUpColor: "#34d399",
-      wickDownColor: "#f87171",
+      wickUpColor: "#3dba7a",
+      wickDownColor: "#e06b6b",
     });
-    var vwap = chart.addLineSeries({ color: "#38bdf8", lineWidth: 2, title: "VWAP" });
-    var ema = chart.addLineSeries({ color: "#fbbf24", lineWidth: 2, title: "EMA21" });
+    var vwap = chart.addLineSeries({ color: "#86efac", lineWidth: 2, title: "VWAP" });
+    var ema = chart.addLineSeries({ color: "#d4a017", lineWidth: 2, title: "EMA21" });
 
     function toUnix(iso) {
       return Math.floor(new Date(iso).getTime() / 1000);
@@ -460,7 +460,7 @@
       if (levels[k] == null) return;
       candleSeries.createPriceLine({
         price: Number(levels[k]),
-        color: k.charAt(0) === "h" ? "rgba(248,113,113,0.55)" : "rgba(52,211,153,0.55)",
+        color: k.charAt(0) === "h" ? "rgba(224,107,107,0.55)" : "rgba(61,186,122,0.55)",
         lineWidth: 1,
         lineStyle: 2,
         axisLabelVisible: true,
@@ -472,14 +472,14 @@
     if (shade.entry_price != null) {
       candleSeries.createPriceLine({
         price: Number(shade.entry_price),
-        color: "#a78bfa",
+        color: "#4fd48c",
         lineWidth: 2,
         title: "Entry",
       });
       if (shade.stop != null) {
         candleSeries.createPriceLine({
           price: Number(shade.stop),
-          color: "#f87171",
+          color: "#e06b6b",
           lineWidth: 1,
           title: "SL",
         });
@@ -487,7 +487,7 @@
       if (shade.target != null) {
         candleSeries.createPriceLine({
           price: Number(shade.target),
-          color: "#34d399",
+          color: "#3dba7a",
           lineWidth: 1,
           title: "TP",
         });

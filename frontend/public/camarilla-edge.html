@@ -4,6 +4,8 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate" />
+  <meta http-equiv="Pragma" content="no-cache" />
+  <meta http-equiv="Expires" content="0" />
   <title>TWCTO Camarilla Edge - TradeWithCTO</title>
   <link rel="icon" type="image/x-icon" href="favicon.ico?v=3" />
   <script src="auth-check.js?v=1"></script>
@@ -14,10 +16,11 @@
   <link rel="stylesheet" href="settings.css?v=2" />
   <link rel="stylesheet" href="left-menu.css?v=3.48" />
   <link rel="stylesheet" href="theme.css?v=1.4" />
-  <link rel="stylesheet" href="camarilla-edge.css?v=1" />
+  <link rel="stylesheet" href="stockOptions.css?v=28" />
+  <link rel="stylesheet" href="camarilla-edge.css?v=2" />
   <script src="https://cdn.jsdelivr.net/npm/lightweight-charts@4.2.0/dist/lightweight-charts.standalone.production.js"></script>
 </head>
-<body class="ce-page theme-page left-menu-web-hamburger" data-theme="dark">
+<body class="ce-page stock-options-page theme-page left-menu-web-hamburger stock-options-body" data-theme="dark">
   <div class="mobile-title-bar">
     <button class="mobile-menu-toggle" id="mobileMenuToggle" type="button" aria-label="Menu"><i class="fas fa-bars"></i></button>
     <div class="mobile-title-content">
@@ -28,15 +31,17 @@
   <div class="app-container app-with-left-menu">
     <div id="left-menu-container"></div>
     <main class="right-panel main-content-area">
-      <div class="ce-wrap">
-        <header class="ce-header">
-          <div>
-            <h1 class="ce-title"><i class="fas fa-compass" aria-hidden="true"></i> TWCTO Camarilla Edge</h1>
-            <p class="ce-sub">Signal / monitoring only · futures 5m · Master Setup is the universe</p>
+      <div class="so-page ce-wrap">
+        <header class="settings-header so-page-header ce-header">
+          <div class="settings-title-section">
+            <h1 class="settings-title so-page-title ce-title">
+              <i class="fas fa-compass" aria-hidden="true"></i> TWCTO Camarilla Edge
+            </h1>
+            <p class="settings-subtitle so-subtitle-oneline ce-sub">Signal / monitoring only · futures 5m · Master Setup is the universe</p>
           </div>
-          <div class="ce-header-actions">
-            <button type="button" class="ce-btn ce-btn-master" id="ceMasterBtn"><i class="fas fa-sliders"></i> MASTER SETUP</button>
-            <button type="button" class="ce-btn" id="ceRefreshBtn" title="Refresh"><i class="fas fa-sync-alt"></i></button>
+          <div class="so-header-aside ce-header-actions">
+            <button type="button" class="button-41 ce-btn-master" id="ceMasterBtn"><span class="text"><i class="fas fa-sliders"></i> MASTER SETUP</span></button>
+            <button type="button" class="ce-btn ce-btn-icon" id="ceRefreshBtn" title="Refresh"><i class="fas fa-sync-alt"></i></button>
           </div>
         </header>
 
@@ -125,6 +130,6 @@
   </div>
 
   <script src="left-menu.js?v=3.90"></script>
-  <script src="camarilla-edge.js?v=1"></script>
+  <script src="camarilla-edge.js?v=2"></script>
 </body>
 </html>
