@@ -107,7 +107,7 @@ export OLH_RAW_RECORD_DIR=/home/ubuntu/twcto/data/olh_raw_recordings   # persist
 | `OLH_DAILY_RECONCILE_ENABLED` | true | 15:45 WS vs REST |
 | `OLH_REHEARSAL_MODE` | false | Marker only |
 | `OLH_DEPLOY_GUARD_FORCE` | false | Override 08:45–09:35 deploy guard |
-| `OLH_ALERTS_ENABLED` | true | Telegram alerts |
+| `OLH_ALERTS_ENABLED` | false | Telegram alerts (off by default; set true only if needed) |
 | `OLH_PHASE_A_RL_PER_SEC` / `_PER_MIN` / `_SEMAPHORE` | 5 / 120 / 6 | Dedicated Phase A candle budget |
 | `OLH_PHASE_B_RL_*` | 4 / 80 / 4 | Dedicated Phase B budget |
 | `OLH_CANARY_RL_*` | 1 / 20 / 1 | Dedicated canary budget |

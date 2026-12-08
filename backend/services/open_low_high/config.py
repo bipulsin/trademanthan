@@ -91,7 +91,8 @@ PDC_EOD_HOUR = _env_int("OLH_PDC_EOD_HOUR", 16)
 PDC_EOD_MINUTE = _env_int("OLH_PDC_EOD_MINUTE", 5)
 
 # Alerts (Telegram via TradeWithCTO channel when configured).
-OLH_ALERTS_ENABLED = _env_bool("OLH_ALERTS_ENABLED", True)
+# Default off: readiness/watchdog/degraded/coverage noise was flooding Telegram.
+OLH_ALERTS_ENABLED = _env_bool("OLH_ALERTS_ENABLED", False)
 
 # Deploy / restart forbidden window (IST).
 DEPLOY_GUARD_START = time(8, 45, 0)
