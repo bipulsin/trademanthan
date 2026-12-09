@@ -180,7 +180,7 @@ def _aggregate_1m_to_n_minute(candles: List[Dict[str, Any]], n: int) -> List[Dic
 
 # V3 intraday endpoint has today's session; historical minute/hour bars lag for F&O.
 _INTRADAY_MERGE_INTERVALS = frozenset(
-    {"minutes/5", "minutes/10", "minutes/15", "minutes/30", "hours/1", "hours/2"}
+    {"minutes/1", "minutes/5", "minutes/10", "minutes/15", "minutes/30", "hours/1", "hours/2"}
 )
 
 
