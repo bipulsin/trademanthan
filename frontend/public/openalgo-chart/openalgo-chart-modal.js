@@ -49,16 +49,23 @@ function mapIntervalToApi(interval) {
   return "1m";
 }
 
-function createTradeWithCTOFeed(instrumentKey) {
+function createTradeWithCTOFeed(symbol, exchange, instrumentKey) {
   return {
     async getBars(req) {
+      const reqSym = String((req && req.symbol) || symbol || "").toUpperCase();
+      const reqExch = String((req && req.exchange) || exchange || "NSE").toUpperCase();
       const tf = mapIntervalToApi(req && req.interval);
-      const url =
-        apiBase() +
-        "/api/chart/candles?instrument_key=" +
-        encodeURIComponent(instrumentKey) +
-        "&timeframe=" +
-        encodeURIComponent(tf);
+      if (_badgeEl) _badgeEl.textContent = tf;
+      const qs = new URLSearchParams({
+        symbol: reqSym,
+        instrument_type: "EQ",
+        exchange: reqExch,
+        timeframe: tf,
+      });
+      if (instrumentKey && reqSym === symbol) {
+        qs.set("instrument_key", instrumentKey);
+      }
+      const url = apiBase() + "/api/chart/candles?" + qs.toString();
       const res = await fetch(url, {
         cache: "no-store",
         headers: { Authorization: "Bearer " + authToken() },
@@ -161,7 +168,7 @@ export async function openOpenAlgoChart(opts) {
   _backdrop.hidden = false;
 
   try {
-    const feed = createTradeWithCTOFeed(instrumentKey);
+    const feed = createTradeWithCTOFeed(symbol, exchange, instrumentKey);
     const widget = createWidget(_mount, {
       feed,
       symbol,
