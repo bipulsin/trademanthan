@@ -2,7 +2,7 @@
 (function () {
   "use strict";
 
-  var OPENALGO_MODAL_SRC = "./openalgo-chart/openalgo-chart-modal.js?v=3";
+  var OPENALGO_MODAL_SRC = "./openalgo-chart/openalgo-chart-modal.js?v=4";
   var _openAlgoModalPromise = null;
 
   var state = {
@@ -104,11 +104,6 @@
 
   function openSymbolChart(row) {
     if (!row || !row.symbol) return;
-    var ik = String(row.instrument_key || "").trim();
-    if (!ik) {
-      window.alert("No Upstox instrument key resolved for " + row.symbol);
-      return;
-    }
     ensureOpenAlgoModal()
       .then(function (mod) {
         if (!mod || typeof mod.openOpenAlgoChart !== "function") {
@@ -116,7 +111,7 @@
         }
         return mod.openOpenAlgoChart({
           symbol: String(row.symbol).toUpperCase(),
-          instrumentKey: ik,
+          instrumentType: "FUT",
           exchange: "NSE",
           timeframe: "1m",
         });
