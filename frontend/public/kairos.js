@@ -2,7 +2,7 @@
 (function () {
   "use strict";
 
-  var OPENALGO_MODAL_SRC = "./openalgo-chart/openalgo-chart-modal.js?v=4";
+  var OPENALGO_MODAL_SRC = "./openalgo-chart/openalgo-chart-modal.js?v=5";
   var _openAlgoModalPromise = null;
 
   var state = {
@@ -112,6 +112,7 @@
         return mod.openOpenAlgoChart({
           symbol: String(row.symbol).toUpperCase(),
           instrumentType: "FUT",
+          instrumentKey: String(row.instrument_key || "").trim(),
           exchange: "NSE",
           timeframe: "1m",
         });

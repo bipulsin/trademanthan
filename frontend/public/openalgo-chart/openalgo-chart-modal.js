@@ -107,30 +107,51 @@ function mapIntervalToApi(interval) {
 }
 
 function createTradeWithCTOFeed(initialSymbol, initialExchange, initialType, initialKey) {
+  let activeType = initialType || "FUT";
   return {
     async getBars(req) {
       const reqSym = String((req && req.symbol) || initialSymbol || "").toUpperCase();
       const reqExch = String((req && req.exchange) || initialExchange || "NSE").toUpperCase();
       const tf = mapIntervalToApi(req && req.interval);
-      if (_badgeEl) _badgeEl.textContent = initialType + " · " + tf;
-      const qs = new URLSearchParams({
-        symbol: reqSym,
-        instrument_type: initialType || "FUT",
-        exchange: reqExch,
-        timeframe: tf,
-      });
-      if (initialKey && reqSym === initialSymbol) {
-        qs.set("instrument_key", initialKey);
+      const tryFetch = async (itype, ikOverride) => {
+        const qs = new URLSearchParams({
+          symbol: reqSym,
+          instrument_type: itype,
+          exchange: reqExch,
+          timeframe: tf,
+        });
+        if (ikOverride) qs.set("instrument_key", ikOverride);
+        const url = apiBase() + "/api/chart/candles?" + qs.toString();
+        return fetch(url, {
+          cache: "no-store",
+          headers: { Authorization: "Bearer " + authToken() },
+        });
+      };
+
+      // Reset to requested type if user typed a new symbol in symbol search.
+      const useType = reqSym === initialSymbol ? activeType : initialType || "FUT";
+      let res = await tryFetch(useType, useType === "EQ" && reqSym === initialSymbol ? initialKey : "");
+
+      // Non-F&O symbols (e.g. PIDILITIND) have no current-month FUT contract -> fallback to EQ.
+      if (res.status === 400 && useType === "FUT") {
+        const fallbackRes = await tryFetch("EQ", reqSym === initialSymbol ? initialKey : "");
+        if (fallbackRes.ok) {
+          res = fallbackRes;
+          if (reqSym === initialSymbol) activeType = "EQ";
+          _ctx.instrumentType = "EQ";
+        }
       }
-      const url = apiBase() + "/api/chart/candles?" + qs.toString();
-      const res = await fetch(url, {
-        cache: "no-store",
-        headers: { Authorization: "Bearer " + authToken() },
-      });
+
       if (!res.ok) {
         throw new Error("Failed to load candles (" + res.status + ")");
       }
       const data = await res.json();
+      const resolvedType =
+        String((data && data.instrument_type) || _ctx.instrumentType || useType).toUpperCase() === "EQUITY"
+          ? "EQ"
+          : String((data && data.instrument_type) || useType).toUpperCase();
+      _ctx.instrumentType = resolvedType;
+      if (_badgeEl) _badgeEl.textContent = resolvedType + " · " + tf;
       if (data && data.instrument_key) {
         _ctx.instrumentKey = data.instrument_key;
         _ctx.displaySymbol = data.display_symbol || reqSym;
