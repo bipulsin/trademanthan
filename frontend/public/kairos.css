@@ -27,11 +27,12 @@ body.kr-page .right-panel {
 }
 
 .kr-wrap {
-  max-width: 1580px;
+  max-width: 1680px;
 }
 
 .kr-header {
   display: flex;
+  flex-direction: row;
   flex-wrap: nowrap;
   align-items: center;
   justify-content: space-between;
@@ -65,10 +66,12 @@ body.kr-page .right-panel {
   font-family: var(--kr-font-body);
 }
 
+.so-header-aside.kr-header-actions,
 .kr-header-actions {
-  display: flex;
-  gap: 0.5rem;
-  align-items: center;
+  display: flex !important;
+  flex-direction: row !important;
+  gap: 0.55rem;
+  align-items: center !important;
   flex-wrap: nowrap;
   flex-shrink: 0;
   justify-content: flex-end;
@@ -342,16 +345,16 @@ body.kr-page .right-panel {
 .kr-table {
   width: 100%;
   border-collapse: collapse;
-  font-size: 0.8rem;
+  font-size: 0.77rem;
 }
 
 .kr-table thead th {
   text-align: left;
-  padding: 0.58rem 0.55rem;
+  padding: 0.52rem 0.4rem;
   font-family: var(--kr-font-mono);
-  font-size: 0.67rem;
+  font-size: 0.64rem;
   font-weight: 600;
-  letter-spacing: 0.04em;
+  letter-spacing: 0.03em;
   color: var(--kr-muted);
   border-bottom: 1px solid var(--kr-line);
   white-space: nowrap;
@@ -359,7 +362,7 @@ body.kr-page .right-panel {
 }
 
 .kr-table tbody td {
-  padding: 0.56rem 0.55rem;
+  padding: 0.5rem 0.4rem;
   border-bottom: 1px solid rgba(180, 210, 190, 0.08);
   white-space: nowrap;
   font-family: var(--kr-font-mono);
