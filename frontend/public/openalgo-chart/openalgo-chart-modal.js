@@ -2,8 +2,8 @@
  * Independent OpenAlgo Charts Modal (powered by openalgo-charts v2.7.5)
  * Self-hosted under /openalgo-chart/vendor/ — does not touch SecurityChartEngine.
  */
-import { createWidget } from "./vendor/openalgo-charts.widget.mjs";
-import "./vendor/openalgo-charts.indicators.mjs";
+import { createWidget } from "./vendor/openalgo-charts.widget.js";
+import "./vendor/openalgo-charts.indicators.js";
 
 const CSS_HREF = "openalgo-chart/openalgo-chart-modal.css?v=1";
 
