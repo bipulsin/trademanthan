@@ -46,6 +46,10 @@ _LAST_KEYS_SIG: Optional[Tuple[str, ...]] = None
 _BASE_KEYS_SIG: Optional[Tuple[str, ...]] = None
 # Named sidecar key sets (e.g. stock_option_executed) merged into every subscribe.
 _PROVIDER_KEYS: Dict[str, Tuple[str, ...]] = {}
+# Highest-priority WS providers (always placed at index 0 of chunk 0 ahead of all other algos).
+_PRIORITY_PROVIDERS: Tuple[str, ...] = ("kairos",)
+_PRIORITY_LOCK_PROVIDER: Optional[str] = None
+_PRIORITY_LOCK_UNTIL_MONO: float = 0.0
 _FEED_LAST_ERROR: Optional[str] = None
 
 _CHUNK = 100
@@ -1178,16 +1182,26 @@ def _recover_token_after_auth_failure(ux: Any) -> bool:
 
 
 def _prioritize_subscribe_keys(combined: List[str]) -> List[str]:
-    """Put NSE_INDEX (+ a head of NSE_EQ) first so they land in chunk 0.
+    """Order subscribe keys so priority algos (Kairos) always land first in chunk 0,
+    followed by NSE_INDEX, NSE_EQ, and FO/other.
 
-    Upstox WS accepts ~100 keys/sub message (``_CHUNK``). Sorted merge put
-    INDEX near the end; if later chunks failed, INDEX never subscribed →
-    ticks=0 all morning (2026-11-23).
+    Upstox WS accepts ~100 keys/sub message (``_CHUNK``). Placing priority providers
+    at index 0 guarantees their symbols subscribe first with zero starvation.
     """
+    combined_set = set(combined)
+    priority: List[str] = []
+    for pname in _PRIORITY_PROVIDERS:
+        for k in _PROVIDER_KEYS.get(pname, ()):
+            if k in combined_set:
+                priority.append(k)
+    priority_set = set(priority)
+
     index: List[str] = []
     equity: List[str] = []
     other: List[str] = []
     for k in combined:
+        if k in priority_set:
+            continue
         u = (k or "").upper()
         if u.startswith("NSE_INDEX|") or u.startswith("NSE_INDEX:"):
             index.append(k)
@@ -1195,8 +1209,8 @@ def _prioritize_subscribe_keys(combined: List[str]) -> List[str]:
             equity.append(k)
         else:
             other.append(k)
-    # INDEX first, then EQ, then FO/other — still unique.
-    return list(dict.fromkeys(index + equity + other))
+    # Priority providers (Kairos) first, then INDEX, EQ, FO/other — unique.
+    return list(dict.fromkeys(priority + index + equity + other))
 
 
 async def _subscribe_and_listen(ws_url: str, batches: List[List[str]]) -> None:
@@ -1383,6 +1397,93 @@ def _start_feed_thread(combined: List[str]) -> None:
     )
 
 
+def is_priority_ws_locked(*, caller_provider: Optional[str] = None) -> bool:
+    """True when a priority algo (e.g. Kairos) holds an uninterrupted WS window."""
+    if not _PRIORITY_LOCK_PROVIDER:
+        return False
+    if time.monotonic() >= _PRIORITY_LOCK_UNTIL_MONO:
+        return False
+    if caller_provider and caller_provider == _PRIORITY_LOCK_PROVIDER:
+        return False
+    return _FEED_THREAD is not None and _FEED_THREAD.is_alive()
+
+
+def release_priority_ws_lock(name: str) -> None:
+    """Release priority uninterrupted-WS hold and flush any queued non-priority keys."""
+    global _PRIORITY_LOCK_PROVIDER, _PRIORITY_LOCK_UNTIL_MONO
+    pname = (name or "").strip()
+    if _PRIORITY_LOCK_PROVIDER and (not pname or _PRIORITY_LOCK_PROVIDER == pname):
+        _PRIORITY_LOCK_PROVIDER = None
+        _PRIORITY_LOCK_UNTIL_MONO = 0.0
+        combined = _combined_subscribe_keys(list(_BASE_KEYS_SIG or ()))
+        if combined and (_LAST_KEYS_SIG != tuple(combined) or _FEED_THREAD is None or not _FEED_THREAD.is_alive()):
+            _start_feed_thread(combined)
+
+
+def set_priority_feed_provider_keys(
+    name: str,
+    instrument_keys: List[str],
+    *,
+    lock_sec: float = 0.0,
+) -> Dict[str, Any]:
+    """Register a top-priority WS provider (e.g. Kairos) at the head of chunk 0.
+
+    When ``lock_sec > 0``, prevents non-priority algos from restarting/churning the
+    WS thread during the priority window while still keeping Kairos updates immediate.
+    """
+    global _PROVIDER_KEYS, _PRIORITY_PROVIDERS, _PRIORITY_LOCK_PROVIDER, _PRIORITY_LOCK_UNTIL_MONO
+
+    pname = (name or "").strip()
+    if not pname:
+        return {"ok": False, "reason": "empty provider name"}
+    if not getattr(settings, "UPSTOX_MARKET_FEED_ENABLED", True):
+        return {"ok": False, "reason": "ws disabled"}
+
+    if pname not in _PRIORITY_PROVIDERS:
+        _PRIORITY_PROVIDERS = (pname,) + _PRIORITY_PROVIDERS
+
+    keys = tuple(
+        sorted(
+            {
+                _normalize_ik(k)
+                for k in (instrument_keys or [])
+                if (k or "").strip()
+            }
+        )
+    )
+    if keys:
+        _PROVIDER_KEYS[pname] = keys
+    else:
+        _PROVIDER_KEYS.pop(pname, None)
+
+    if lock_sec > 0 and keys:
+        _PRIORITY_LOCK_PROVIDER = pname
+        _PRIORITY_LOCK_UNTIL_MONO = time.monotonic() + float(lock_sec)
+    elif not keys and _PRIORITY_LOCK_PROVIDER == pname:
+        _PRIORITY_LOCK_PROVIDER = None
+        _PRIORITY_LOCK_UNTIL_MONO = 0.0
+
+    combined = _combined_subscribe_keys(list(_BASE_KEYS_SIG or ()))
+    if not combined:
+        return {"ok": True, "provider": pname, "keys": 0, "priority_lock": False}
+
+    _start_feed_thread(combined)
+    logger.info(
+        "upstox_market_feed: priority provider %s armed keys=%s total=%s lock_sec=%s",
+        pname,
+        len(keys),
+        len(combined),
+        round(lock_sec, 1),
+    )
+    return {
+        "ok": True,
+        "provider": pname,
+        "keys": len(keys),
+        "total_subscribed": len(combined),
+        "priority_lock": bool(lock_sec > 0 and keys),
+    }
+
+
 def set_feed_provider_keys(name: str, instrument_keys: List[str]) -> None:
     """
     Register or replace a named sidecar subscribe set merged into the shared WS.
@@ -1425,6 +1526,13 @@ def set_feed_provider_keys(name: str, instrument_keys: List[str]) -> None:
         # Nothing left to stream; leave any running thread (base may return later).
         logger.info("upstox_market_feed: provider %s cleared; no keys to subscribe", pname)
         return
+    if is_priority_ws_locked(caller_provider=pname):
+        logger.info(
+            "upstox_market_feed: deferring WS restart for provider %s while priority=%s holds lock",
+            pname,
+            _PRIORITY_LOCK_PROVIDER,
+        )
+        return
     _start_feed_thread(combined)
 
 
@@ -1464,7 +1572,46 @@ def ensure_market_feed_running(
 
     _BASE_KEYS_SIG = tuple(base)
     combined = _combined_subscribe_keys(base)
+    if is_priority_ws_locked():
+        logger.info(
+            "upstox_market_feed: deferring base WS restart while priority=%s holds lock",
+            _PRIORITY_LOCK_PROVIDER,
+        )
+        return
     _start_feed_thread(combined)
+
+
+def get_ws_1m_candles_in_memory(instrument_key: str, session_date=None) -> List[Dict[str, Any]]:
+    """Return 1m candles built in memory for ``instrument_key`` on ``session_date``."""
+    ik = _normalize_ik(instrument_key)
+    if not ik:
+        return []
+    out: List[Dict[str, Any]] = []
+    try:
+        builder = _builder()
+        builder.flush_closed()
+        with builder._lock:
+            for (k_ik, ms), c in list(builder._state.items()):
+                if _normalize_ik(k_ik) != ik:
+                    continue
+                if session_date is not None and ms.astimezone(IST).date() != session_date:
+                    continue
+                out.append(
+                    {
+                        "timestamp": ms.astimezone(IST),
+                        "open": float(c.open),
+                        "high": float(c.high),
+                        "low": float(c.low),
+                        "close": float(c.close),
+                        "volume": c.volume,
+                        "state": c.state,
+                        "source": "ws_mem",
+                    }
+                )
+    except Exception:
+        logger.debug("get_ws_1m_candles_in_memory failed %s", ik, exc_info=True)
+    out.sort(key=lambda r: r["timestamp"])
+    return out
 
 
 def get_ws_feed_row(instrument_key: str) -> Optional[Dict[str, Any]]:
@@ -1528,6 +1675,8 @@ def feed_status() -> Dict[str, Any]:
         "universe_keys": len(_LAST_KEYS_SIG or ()),
         "base_keys": len(_BASE_KEYS_SIG or ()),
         "provider_keys": {n: len(k) for n, k in _PROVIDER_KEYS.items()},
+        "priority_providers": list(_PRIORITY_PROVIDERS),
+        "priority_lock_provider": _PRIORITY_LOCK_PROVIDER if is_priority_ws_locked() else None,
         "concurrent_feed_threads": 1 if alive else 0,
         "upstox_ws_connection_limit_per_user": 2,
         "upstox_ws_connection_limit_plus": 5,

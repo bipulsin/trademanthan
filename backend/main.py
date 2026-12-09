@@ -49,6 +49,7 @@ import backend.routers.momentx as momentx
 import backend.routers.mtf_swing as mtf_swing
 import backend.routers.open_low_high as open_low_high
 import backend.routers.camarilla_edge as camarilla_edge
+import backend.routers.kairos as kairos
 import backend.routers.nk_vm_bull_backtest as nk_vm_bull_backtest
 import backend.routers.security_chart as security_chart
 import backend.routers.relative_strength as relative_strength
@@ -130,6 +131,10 @@ from backend.services.open_low_high.scheduler import (
 from backend.services.camarilla_edge.scheduler import (
     start_camarilla_edge_scheduler,
     stop_camarilla_edge_scheduler,
+)
+from backend.services.kairos.scheduler import (
+    start_kairos_scheduler,
+    stop_kairos_scheduler,
 )
 # Configure logging with file handler - MUST be done before any loggers are created
 log_dir = os.path.join(os.path.dirname(os.path.dirname(__file__)), 'logs')
@@ -344,6 +349,14 @@ async def lifespan(app: FastAPI):
             logger.error(f"❌ Camarilla Edge scheduler: FAILED - {e}", exc_info=True)
             logger.warning("⚠️ Continuing without Camarilla Edge scheduler")
 
+        try:
+            logger.info("Starting TWCTO Kairos scheduler (09:14 priority WS arm, 1m momentum ticks)...")
+            start_kairos_scheduler()
+            logger.info("✅ TWCTO Kairos scheduler: STARTED")
+        except Exception as e:
+            logger.error(f"❌ TWCTO Kairos scheduler: FAILED - {e}", exc_info=True)
+            logger.warning("⚠️ Continuing without TWCTO Kairos scheduler")
+
         # Iron Condor: run DDL + instrument-key warm once per worker before traffic (avoids ~minute first picker load)
         try:
             from backend.services import iron_condor_service as _ic_warm
@@ -501,6 +514,12 @@ async def lifespan(app: FastAPI):
     except Exception as e:
         logger.error(f"⚠️ Error stopping Camarilla Edge scheduler: {e}", exc_info=True)
 
+    try:
+        stop_kairos_scheduler()
+        logger.info("✅ TWCTO Kairos scheduler stopped")
+    except Exception as e:
+        logger.error(f"⚠️ Error stopping TWCTO Kairos scheduler: {e}", exc_info=True)
+
     logger.info("✅ Shutdown complete")
 
 app = FastAPI(
@@ -591,6 +610,8 @@ app.include_router(open_low_high.router, prefix="/api")
 app.include_router(open_low_high.router, prefix="")
 app.include_router(camarilla_edge.router, prefix="/api")
 app.include_router(camarilla_edge.router, prefix="")
+app.include_router(kairos.router, prefix="/api")
+app.include_router(kairos.router, prefix="")
 app.include_router(nk_vm_bull_backtest.router, prefix="/api")
 app.include_router(nk_vm_bull_backtest.router, prefix="")
 app.include_router(security_chart.router, prefix="/api")
@@ -629,12 +650,17 @@ def _create_tables_background() -> None:
         create_tables()
         from backend.services.ticker_live import ensure_ticker_tables
         from backend.services.open_low_high.persistence import ensure_tables as ensure_olh_tables
+        from backend.services.kairos.persistence import ensure_tables as ensure_kairos_tables
 
         ensure_ticker_tables()
         try:
             ensure_olh_tables()
         except Exception as olh_exc:
             logger.warning("Open Low High tables ensure skipped: %s", olh_exc)
+        try:
+            ensure_kairos_tables()
+        except Exception as kairos_exc:
+            logger.warning("Kairos tables ensure skipped: %s", kairos_exc)
         logger.info("✅ Database tables created successfully (background)")
     except Exception as e:
         logger.warning(f"⚠️ Could not create database tables: {e}")

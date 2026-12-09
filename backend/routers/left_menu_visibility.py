@@ -61,6 +61,7 @@ MENU_ITEMS: List[Dict[str, str]] = [
     {"key": "mtf-swing.html", "label": "MTF Swing"},
     {"key": "bowarrow.html", "label": "BowArrow"},
     {"key": "camarilla-edge.html", "label": "TWCTO Camarilla Edge"},
+    {"key": "kairos.html", "label": "TWCTO Kairos"},
     {"key": "havwap.html", "label": "HA-VWAP Backtest"},
     {"key": "analysis.html", "label": "Analysis"},
     {"key": "settings.html", "label": "Settings"},

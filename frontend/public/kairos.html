@@ -1,0 +1,183 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate" />
+  <meta http-equiv="Pragma" content="no-cache" />
+  <meta http-equiv="Expires" content="0" />
+  <title>TWCTO KAIROS - TradeWithCTO</title>
+  <link rel="icon" type="image/x-icon" href="favicon.ico?v=3" />
+  <script src="auth-check.js?v=1"></script>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Syne:wght@600;700;800&family=DM+Sans:ital,opsz,wght@0,9..40,400;0,9..40,500;0,9..40,600;0,9..40,700;1,9..40,400&family=IBM+Plex+Mono:wght@400;500;600;700&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.0.0/css/all.min.css" />
+  <link rel="stylesheet" href="settings.css?v=2" />
+  <link rel="stylesheet" href="left-menu.css?v=3.48" />
+  <link rel="stylesheet" href="theme.css?v=1.4" />
+  <link rel="stylesheet" href="stockOptions.css?v=28" />
+  <link rel="stylesheet" href="kairos.css?v=1" />
+</head>
+<body class="kr-page stock-options-page theme-page left-menu-web-hamburger stock-options-body" data-theme="dark">
+  <div class="mobile-title-bar">
+    <button class="mobile-menu-toggle" id="mobileMenuToggle" type="button" aria-label="Menu"><i class="fas fa-bars"></i></button>
+    <div class="mobile-title-content">
+      <img src="tradewithcto-logo.png" alt="TradeWithCTO" class="mobile-logo" />
+      <h1 class="mobile-title">TWCTO KAIROS</h1>
+    </div>
+  </div>
+  <div class="app-container app-with-left-menu">
+    <div id="left-menu-container"></div>
+    <main class="right-panel main-content-area">
+      <div class="so-page kr-wrap">
+        <header class="settings-header so-page-header kr-header">
+          <div class="settings-title-section">
+            <h1 class="settings-title so-page-title kr-title">
+              <i class="fas fa-hourglass-half" aria-hidden="true"></i> TWCTO KAIROS
+            </h1>
+            <p class="settings-subtitle so-subtitle-oneline kr-sub">The Opening Momentum Strategy</p>
+          </div>
+          <div class="so-header-aside kr-header-actions">
+            <span class="kr-pill" id="krWsPill" title="Upstox WebSocket priority status">WS: —</span>
+            <span class="kr-pill kr-pill-muted" id="krDatePill">—</span>
+            <button type="button" class="button-41 kr-btn-setup" id="krMorningSetupBtn">
+              <span class="text"><i class="fas fa-cloud-upload-alt"></i> Morning Setup</span>
+            </button>
+            <button type="button" class="kr-btn kr-btn-icon" id="krRefreshBtn" title="Refresh 1m momentum &amp; prices">
+              <i class="fas fa-sync-alt"></i>
+            </button>
+          </div>
+        </header>
+
+        <section class="kr-summary" aria-label="Kairos Summary">
+          <div class="kr-metric"><span class="kr-metric-label">Bullish</span><span class="kr-metric-val pos" id="krCountBull">0</span></div>
+          <div class="kr-metric"><span class="kr-metric-label">Bearish</span><span class="kr-metric-val neg" id="krCountBear">0</span></div>
+          <div class="kr-metric"><span class="kr-metric-label">Armed</span><span class="kr-metric-val warn" id="krCountArmed">0</span></div>
+          <div class="kr-metric"><span class="kr-metric-label">Ready Buy</span><span class="kr-metric-val pos" id="krCountReadyBuy">0</span></div>
+          <div class="kr-metric"><span class="kr-metric-label">Ready Sell</span><span class="kr-metric-val neg" id="krCountReadySell">0</span></div>
+          <div class="kr-metric kr-metric-wide"><span class="kr-metric-label">CSV Upload</span><span class="kr-metric-val" id="krUploadInfo">Not uploaded today</span></div>
+        </section>
+
+        <nav class="kr-tabs" role="tablist" aria-label="Kairos sections">
+          <button type="button" class="kr-tab active" role="tab" aria-selected="true" id="krTabLive" data-kr-tab="live">
+            <i class="fas fa-bolt" aria-hidden="true"></i> Live Trade
+          </button>
+        </nav>
+
+        <div id="krBanner" class="kr-banner" hidden></div>
+
+        <section class="kr-panel" id="krPanelLive" role="tabpanel" aria-labelledby="krTabLive">
+          <div class="kr-split">
+            <!-- Left subsection: BULLISH -->
+            <div class="kr-subsection kr-sub-bull">
+              <div class="kr-sub-head">
+                <h2 class="kr-sub-title kr-bull">
+                  <i class="fas fa-arrow-trend-up" aria-hidden="true"></i>
+                  Bullish
+                  <span class="kr-count" id="krBullBadgeCount">0</span>
+                </h2>
+                <span class="kr-sub-hint">%Chg &gt; 0 · Bid Qty &gt; 1,000 · Ratio &gt; 20 (desc)</span>
+              </div>
+              <div class="kr-table-wrap">
+                <table class="kr-table" id="krBullTable">
+                  <thead>
+                    <tr>
+                      <th>SYMBOL</th>
+                      <th class="num">PREV. CLOSE</th>
+                      <th class="num">BEST BID QTY</th>
+                      <th class="num">BEST ASK QTY</th>
+                      <th class="num">%CHANGE</th>
+                      <th class="num">QTY RATIO</th>
+                      <th class="num">LTP</th>
+                      <th>STAGE</th>
+                      <th class="num">READY TIME</th>
+                    </tr>
+                  </thead>
+                  <tbody id="krBullBody">
+                    <tr class="kr-empty-row"><td colspan="9">Upload pre-open CSV via Morning Setup to screen Bullish stocks.</td></tr>
+                  </tbody>
+                </table>
+              </div>
+            </div>
+
+            <!-- Right subsection: BEARISH -->
+            <div class="kr-subsection kr-sub-bear">
+              <div class="kr-sub-head">
+                <h2 class="kr-sub-title kr-bear">
+                  <i class="fas fa-arrow-trend-down" aria-hidden="true"></i>
+                  Bearish
+                  <span class="kr-count" id="krBearBadgeCount">0</span>
+                </h2>
+                <span class="kr-sub-hint">%Chg &lt; 0 · Ask Qty &gt; 1,000 · Ratio &gt; 20 (desc)</span>
+              </div>
+              <div class="kr-table-wrap">
+                <table class="kr-table" id="krBearTable">
+                  <thead>
+                    <tr>
+                      <th>SYMBOL</th>
+                      <th class="num">PREV. CLOSE</th>
+                      <th class="num">BEST BID QTY</th>
+                      <th class="num">BEST ASK QTY</th>
+                      <th class="num">%CHANGE</th>
+                      <th class="num">QTY RATIO</th>
+                      <th class="num">LTP</th>
+                      <th>STAGE</th>
+                      <th class="num">READY TIME</th>
+                    </tr>
+                  </thead>
+                  <tbody id="krBearBody">
+                    <tr class="kr-empty-row"><td colspan="9">Upload pre-open CSV via Morning Setup to screen Bearish stocks.</td></tr>
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          </div>
+        </section>
+      </div>
+    </main>
+  </div>
+
+  <!-- Morning Setup Modal -->
+  <div class="kr-modal" id="krSetupModal" hidden>
+    <div class="kr-modal-card" role="dialog" aria-modal="true" aria-labelledby="krSetupTitle">
+      <header class="kr-modal-head">
+        <div>
+          <h2 id="krSetupTitle"><i class="fas fa-cloud-upload-alt" aria-hidden="true"></i> Morning Setup</h2>
+          <p class="kr-modal-sub">Upload NSE pre-open market data CSV. Processing, filtering, and priority Upstox WS arming begin immediately.</p>
+        </div>
+        <button type="button" class="kr-btn kr-btn-icon" id="krSetupClose" aria-label="Close">
+          <i class="fas fa-times"></i>
+        </button>
+      </header>
+
+      <div class="kr-dropzone" id="krDropzone" tabindex="0" role="button" aria-label="Choose or drop CSV file">
+        <i class="fas fa-file-csv kr-drop-icon" aria-hidden="true"></i>
+        <div class="kr-drop-title">Drop pre-open CSV here or click to browse</div>
+        <div class="kr-drop-note" id="krFileLabel">Required columns: SYMBOL, PREV. CLOSE, BEST BID QTY, BEST ASK QTY, %CHANGE</div>
+        <input type="file" id="krCsvInput" accept=".csv,text/csv" hidden />
+      </div>
+
+      <div class="kr-rules-box">
+        <div><strong class="pos">BULLISH:</strong> %CHANGE &gt; 0, BEST BID QTY &gt; 1,000, QTY RATIO (Bid/Ask) &gt; 20</div>
+        <div><strong class="neg">BEARISH:</strong> %CHANGE &lt; 0, BEST ASK QTY &gt; 1,000, QTY RATIO (Ask/Bid) &gt; 20</div>
+        <div><strong class="warn">1M ENGINE:</strong> WS armed at 09:14 IST (priority #1). 1st 1m green/red → ARMED; break &amp; close beyond 1st 1m H/L → READY BUY / READY SELL.</div>
+      </div>
+
+      <div class="kr-modal-status" id="krUploadStatus" hidden></div>
+      <div class="kr-modal-error" id="krUploadError" hidden></div>
+
+      <div class="kr-modal-actions">
+        <button type="button" class="kr-btn" id="krSetupCancel">Close</button>
+        <button type="button" class="kr-btn kr-btn-primary" id="krUploadBtn" disabled>
+          <i class="fas fa-play" aria-hidden="true"></i> Upload &amp; Process
+        </button>
+      </div>
+    </div>
+  </div>
+
+  <script src="theme.js?v=1.4"></script>
+  <script src="left-menu.js?v=3.92"></script>
+  <script src="kairos.js?v=1"></script>
+</body>
+</html>

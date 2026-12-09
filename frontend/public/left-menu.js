@@ -13,7 +13,7 @@ let isAuthenticating = false;
 let hasRedirected = false;
 let isAuthenticated = false;
 
-const MENU_HTML_PATH = 'left-menu.html?v=3.58';
+const MENU_HTML_PATH = 'left-menu.html?v=3.59';
 const DISCLAIMER_SCRIPT_PATH = 'disclaimer.js?v=1.1';
 const NOTIFY_TRADE_CHANNEL_SCRIPT = 'notify-trade-channel.js?v=3';
 const LEFT_MENU_VISIBILITY_STORAGE_KEY = 'tradentical_left_menu_visibility';
@@ -36,7 +36,7 @@ class LeftMenu {
 
     isThemePage() {
         const path = window.location.pathname;
-        return /desktop|dashboard|cargpt|broker|strategy|reports|settings|carsetup|arbitrage|pivot-breakout|intraoption|stockOptions|stockoptions|multiLegOptions|multilegoptions|smartfuture|vajrafutures|dailyfutures|volumemismatchfutures|admintwc|kavachIgnitionDiag|rs-journey|future_screener|future-screener|momentx|mxback|tradelog|kavach-bt-checkpoint|commDiv|commdiv|havwap|divtest|analysis|iron-condor|dailyRSchecklist|tarang|mtf-swing|mtfswing|open-low-high|openlowhigh|camarilla-edge|camarillaedge/.test(path);
+        return /desktop|dashboard|cargpt|broker|strategy|reports|settings|carsetup|arbitrage|pivot-breakout|intraoption|stockOptions|stockoptions|multiLegOptions|multilegoptions|smartfuture|vajrafutures|dailyfutures|volumemismatchfutures|admintwc|kavachIgnitionDiag|rs-journey|future_screener|future-screener|momentx|mxback|tradelog|kavach-bt-checkpoint|commDiv|commdiv|havwap|divtest|analysis|iron-condor|dailyRSchecklist|tarang|mtf-swing|mtfswing|open-low-high|openlowhigh|camarilla-edge|camarillaedge|kairos/.test(path);
     }
 
     getCurrentPage() {
@@ -67,6 +67,7 @@ class LeftMenu {
         if (path.includes('open-low-high') || path.includes('openlowhigh')) return 'open-low-high';
         if (path.includes('mtf-swing') || path.includes('mtfswing')) return 'mtf-swing';
         if (path.includes('camarilla-edge') || path.includes('camarillaedge')) return 'camarilla-edge';
+        if (path.includes('kairos')) return 'kairos';
         if (path.includes('momentxlog')) return 'momentx';
         if (path.includes('mxback') || path.includes('mXback')) return 'momentx';
         if (path.includes('momentx')) return 'momentx';
@@ -134,6 +135,7 @@ class LeftMenu {
                     currentPath.includes('mtf-swing') ||
                     currentPath.includes('open-low-high') ||
                     currentPath.includes('camarilla-edge') ||
+                    currentPath.includes('kairos') ||
                     currentPath.includes('admintwc');
                 if (!hasRedirected && isProtectedPage) {
                     hasRedirected = true;
@@ -554,6 +556,10 @@ class LeftMenu {
                 <li class="nav-item" data-page="camarilla-edge.html">
                     <a class="nav-item-link" href="camarilla-edge.html"><i class="fas fa-compass" style="color:#38bdf8;"></i>
                     <span>TWCTO Camarilla Edge</span></a>
+                </li>
+                <li class="nav-item" data-page="kairos.html">
+                    <a class="nav-item-link" href="kairos.html"><i class="fas fa-hourglass-half" style="color:#3dba7a;"></i>
+                    <span>TWCTO Kairos</span></a>
                 </li>
                 <li class="nav-item" data-page="havwap.html">
                     <a class="nav-item-link" href="havwap.html"><i class="fas fa-chart-area" style="color:#34d399;"></i>
@@ -1113,6 +1119,7 @@ class LeftMenu {
             'open-low-high': 'Open Low High',
             'mtf-swing': 'MTF Swing',
             'camarilla-edge': 'TWCTO Camarilla Edge',
+            kairos: 'TWCTO KAIROS',
             commdiv: 'Commodities Div',
             dailyRSchecklist: 'TWCTO Kavach',
             settings: 'Settings',
@@ -1237,6 +1244,7 @@ class LeftMenu {
             case 'mtf-swing': return 'mtf-swing.html';
             case 'bowarrow': return 'bowarrow.html';
             case 'camarilla-edge': return 'camarilla-edge.html';
+            case 'kairos': return 'kairos.html';
             case 'commdiv': return 'commDiv.html';
             case 'multilegoptions': return 'multiLegOptions.html';
             case 'havwap': return 'havwap.html';
