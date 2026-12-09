@@ -2,8 +2,8 @@
 (function () {
   "use strict";
 
-  var CHART_ENGINE_SRC = "security-chart/security-chart-engine.js?v=21";
-  var _chartEnginePromise = null;
+  var OPENALGO_MODAL_SRC = "./openalgo-chart/openalgo-chart-modal.js?v=1";
+  var _openAlgoModalPromise = null;
 
   var state = {
     payload: null,
@@ -95,35 +95,11 @@
     el.classList.toggle("is-error", !!isError);
   }
 
-  function ensureChartEngine() {
-    if (window.SecurityChartEngine) return Promise.resolve(window.SecurityChartEngine);
-    if (_chartEnginePromise) return _chartEnginePromise;
-    _chartEnginePromise = new Promise(function (resolve, reject) {
-      var existing = document.querySelector('script[data-uscm-engine="1"]');
-      if (existing) {
-        existing.addEventListener("load", function () {
-          if (window.SecurityChartEngine) resolve(window.SecurityChartEngine);
-          else reject(new Error("Chart module unavailable"));
-        });
-        existing.addEventListener("error", function () {
-          reject(new Error("Failed to load chart module"));
-        });
-        return;
-      }
-      var s = document.createElement("script");
-      s.src = CHART_ENGINE_SRC;
-      s.async = true;
-      s.setAttribute("data-uscm-engine", "1");
-      s.onload = function () {
-        if (window.SecurityChartEngine) resolve(window.SecurityChartEngine);
-        else reject(new Error("Chart module unavailable"));
-      };
-      s.onerror = function () {
-        reject(new Error("Failed to load chart module"));
-      };
-      document.head.appendChild(s);
-    });
-    return _chartEnginePromise;
+  function ensureOpenAlgoModal() {
+    if (!_openAlgoModalPromise) {
+      _openAlgoModalPromise = import(OPENALGO_MODAL_SRC);
+    }
+    return _openAlgoModalPromise;
   }
 
   function openSymbolChart(row) {
@@ -133,36 +109,20 @@
       window.alert("No Upstox instrument key resolved for " + row.symbol);
       return;
     }
-    var direction = row.bias === "BEARISH" ? "SHORT" : "LONG";
-    var lines = [];
-    if (row.first_1m_high != null && row.bias === "BULLISH") {
-      lines.push({ price: Number(row.first_1m_high), title: "1m High", color: "#34d399", lineWidth: 2 });
-    }
-    if (row.first_1m_low != null && row.bias === "BEARISH") {
-      lines.push({ price: Number(row.first_1m_low), title: "1m Low", color: "#f43f5e", lineWidth: 2 });
-    }
-    ensureChartEngine()
-      .then(function (eng) {
-        if (!eng || typeof eng.openSecurityChart !== "function") {
-          throw new Error("Chart module unavailable");
+    ensureOpenAlgoModal()
+      .then(function (mod) {
+        if (!mod || typeof mod.openOpenAlgoChart !== "function") {
+          throw new Error("OpenAlgo chart module unavailable");
         }
-        return eng.openSecurityChart({
+        return mod.openOpenAlgoChart({
           symbol: String(row.symbol).toUpperCase(),
-          instrumentType: "EQ",
           instrumentKey: ik,
-          displaySymbol: String(row.symbol).toUpperCase(),
           exchange: "NSE",
           timeframe: "1m",
-          direction: direction,
-          skipSavedPrefs: true,
-          vwapEnabled: true,
-          volumeEnabled: true,
-          priceLines: lines,
-          metadata: { algo: "kairos" },
         });
       })
       .catch(function (err) {
-        if (window.console && window.console.warn) window.console.warn("Kairos chart:", err);
+        if (window.console && window.console.warn) window.console.warn("Kairos OpenAlgo chart:", err);
       });
   }
 

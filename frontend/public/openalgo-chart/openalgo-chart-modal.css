@@ -1,0 +1,137 @@
+/* Independent OpenAlgo Charts Modal — used by TWCTO Kairos */
+
+.oac-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 1450;
+  background: rgba(4, 10, 8, 0.78);
+  backdrop-filter: blur(4px);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 14px;
+}
+
+.oac-backdrop[hidden] {
+  display: none !important;
+}
+
+.oac-dialog {
+  width: min(1380px, 96vw);
+  height: min(860px, 90vh);
+  background: #0d1411;
+  border: 1px solid rgba(61, 186, 122, 0.3);
+  border-radius: 14px;
+  box-shadow: 0 24px 64px rgba(0, 0, 0, 0.65);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.oac-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  padding: 0.55rem 0.9rem;
+  background: #101916;
+  border-bottom: 1px solid rgba(180, 210, 190, 0.14);
+  flex-shrink: 0;
+}
+
+.oac-title-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.55rem;
+  min-width: 0;
+}
+
+.oac-symbol {
+  font-family: "IBM Plex Mono", monospace;
+  font-weight: 700;
+  font-size: 0.96rem;
+  color: #e7f0ea;
+  letter-spacing: 0.03em;
+}
+
+.oac-badge {
+  font-family: "IBM Plex Mono", monospace;
+  font-size: 0.68rem;
+  font-weight: 700;
+  padding: 0.16rem 0.48rem;
+  border-radius: 999px;
+  background: rgba(61, 186, 122, 0.16);
+  border: 1px solid rgba(61, 186, 122, 0.36);
+  color: #86efac;
+}
+
+.oac-powered {
+  font-family: "DM Sans", sans-serif;
+  font-size: 0.72rem;
+  color: #8fa398;
+}
+
+.oac-close {
+  border: 1px solid rgba(180, 210, 190, 0.18);
+  background: rgba(22, 34, 29, 0.75);
+  color: #e7f0ea;
+  width: 30px;
+  height: 30px;
+  border-radius: 8px;
+  font-size: 1rem;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.oac-close:hover {
+  background: rgba(224, 107, 107, 0.18);
+  border-color: rgba(224, 107, 107, 0.45);
+  color: #fecaca;
+}
+
+.oac-body {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  width: 100%;
+  background: #0b110f;
+}
+
+.oac-mount {
+  width: 100%;
+  height: 100%;
+}
+
+.oac-status {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: rgba(11, 17, 15, 0.85);
+  color: #9fb3a8;
+  font-family: "DM Sans", sans-serif;
+  font-size: 0.9rem;
+  z-index: 5;
+  pointer-events: none;
+}
+
+.oac-status[hidden] {
+  display: none !important;
+}
+
+@media (max-width: 768px) {
+  .oac-backdrop {
+    padding: 0;
+  }
+  .oac-dialog {
+    width: 100vw;
+    height: 94vh;
+    border-radius: 12px 12px 0 0;
+  }
+  .oac-powered {
+    display: none;
+  }
+}
