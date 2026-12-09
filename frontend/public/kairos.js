@@ -2,7 +2,7 @@
 (function () {
   "use strict";
 
-  var OPENALGO_MODAL_SRC = "./openalgo-chart/openalgo-chart-modal.js?v=1";
+  var OPENALGO_MODAL_SRC = "./openalgo-chart/openalgo-chart-modal.js?v=2";
   var _openAlgoModalPromise = null;
 
   var state = {

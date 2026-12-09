@@ -55,7 +55,7 @@ function createTradeWithCTOFeed(instrumentKey) {
       const tf = mapIntervalToApi(req && req.interval);
       const url =
         apiBase() +
-        "/api/security-chart/candles?instrument_key=" +
+        "/api/chart/candles?instrument_key=" +
         encodeURIComponent(instrumentKey) +
         "&timeframe=" +
         encodeURIComponent(tf);
