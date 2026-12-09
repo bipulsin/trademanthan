@@ -10,7 +10,7 @@
             ? 'http://localhost:8000'
             : global.location.origin;
 
-    const TF_OPTIONS = ['5m', '10m', '15m', '30m', '1hr', '2h', '1d'];
+    const TF_OPTIONS = ['1m', '5m', '10m', '15m', '30m', '1hr', '2h', '1d'];
     const LWC_URL =
         'https://unpkg.com/lightweight-charts@4.2.0/dist/lightweight-charts.standalone.production.js';
     const CSS_HREF = 'security-chart/security-chart-modal.css?v=15';

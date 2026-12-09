@@ -11,6 +11,7 @@ DEFAULT_SCAN_TF = "30m"
 DEFAULT_HTF = "1d"
 
 _TF_MINUTES: Dict[str, int] = {
+    "1m": 1,
     "5m": 5,
     "10m": 10,
     "15m": 15,
@@ -23,6 +24,7 @@ _TF_MINUTES: Dict[str, int] = {
 
 # Upstox interval + history depth for stable indicators (~80+ bars)
 _TF_FETCH: Dict[str, Dict[str, object]] = {
+    "1m": {"interval": "minutes/1", "days_back": 3},
     "5m": {"interval": "minutes/5", "days_back": 8},
     "10m": {"interval": "minutes/10", "days_back": 10},
     "15m": {"interval": "minutes/15", "days_back": 12},

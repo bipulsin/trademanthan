@@ -2,7 +2,7 @@
 (function () {
   "use strict";
 
-  var CHART_ENGINE_SRC = "security-chart/security-chart-engine.js?v=20";
+  var CHART_ENGINE_SRC = "security-chart/security-chart-engine.js?v=21";
   var _chartEnginePromise = null;
 
   var state = {

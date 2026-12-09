@@ -16,7 +16,7 @@ logger = logging.getLogger(__name__)
 
 IST = pytz.timezone("Asia/Kolkata")
 
-CHART_TIMEFRAMES = ("5m", "10m", "15m", "30m", "1hr", "2h", "1d")
+CHART_TIMEFRAMES = ("1m", "5m", "10m", "15m", "30m", "1hr", "2h", "1d")
 DEFAULT_CHART_TF = "5m"
 
 
