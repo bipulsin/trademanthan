@@ -186,6 +186,9 @@
     if (stage === "ARMED") {
       return '<span class="kr-stage armed">ARMED</span>';
     }
+    if (stage === "INVALID") {
+      return '<span class="kr-stage invalid">INVALID</span>';
+    }
     return '<span class="kr-stage watching">WATCHING</span>';
   }
 
@@ -205,8 +208,9 @@
           ? "One-sided order book (opposite side qty = 0)"
           : "QTY RATIO = " + num(r.qty_ratio, 2);
         var readyTime = r.ready_time_hhmm ? esc(r.ready_time_hhmm) : "—";
+        var isInvalid = String(r.signal_stage || "").toUpperCase() === "INVALID";
         return (
-          "<tr>" +
+          '<tr' + (isInvalid ? ' class="kr-row-invalid"' : "") + ">" +
           '<td><div class="kr-sym-cell">' +
           '<button type="button" class="kr-sym-btn" data-kr-side="' +
           esc(r.bias) +

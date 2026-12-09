@@ -18,6 +18,7 @@ from backend.services.kairos.config import (
     PRIORITY_LOCK_END_HHMM,
     PRIORITY_PROVIDER_NAME,
     STAGE_ARMED,
+    STAGE_INVALID,
     STAGE_READY_BUY,
     STAGE_READY_SELL,
 )
@@ -165,14 +166,22 @@ def arm_kairos_ws(
     """Arm Upstox WS with top priority (index 0 of chunk 0) for Kairos filtered symbols."""
     ensure_tables()
     td = trade_date or _today_ist()
-    rows = list_stocks_for_date(td, filtered_only=True)
+    all_rows = list_stocks_for_date(td, filtered_only=True)
+    # Exclude INVALID symbols from WS data pull.
+    rows = [r for r in all_rows if r.get("signal_stage") != STAGE_INVALID]
     if not rows:
+        try:
+            from backend.services.upstox_market_feed import clear_feed_provider_keys
+
+            clear_feed_provider_keys(PRIORITY_PROVIDER_NAME)
+        except Exception:
+            pass
         info = {
             "ok": True,
             "trade_date": td.isoformat(),
             "keys": 0,
             "priority_lock": False,
-            "reason": "no filtered bullish/bearish symbols for date",
+            "reason": "no active (non-invalid) bullish/bearish symbols for date",
             "at": _now_ist().isoformat(),
         }
         _last_ws_arm.update(info)
@@ -341,7 +350,9 @@ def run_1m_cycle(
     now = _now_ist()
     td = trade_date or _today_ist()
     try:
-        rows = list_stocks_for_date(td, filtered_only=True)
+        all_rows = list_stocks_for_date(td, filtered_only=True)
+        # Skip INVALID symbols — no further data pull or computation.
+        rows = [r for r in all_rows if r.get("signal_stage") != STAGE_INVALID]
         if not rows:
             info = {"ok": True, "trade_date": td.isoformat(), "evaluated": 0, "at": now.isoformat()}
             _last_cycle.update(info)
@@ -453,10 +464,17 @@ def run_1m_cycle(
             )
 
         update_stock_live_states(td, updates)
+        newly_invalid = sum(1 for u in updates if u.get("signal_stage") == STAGE_INVALID)
+        if newly_invalid:
+            try:
+                arm_kairos_ws(trade_date=td)
+            except Exception:
+                logger.debug("kairos WS re-arm after invalidation failed", exc_info=True)
         info = {
             "ok": True,
             "trade_date": td.isoformat(),
             "evaluated": len(updates),
+            "newly_invalid": newly_invalid,
             "rest_fallbacks": rest_fetches,
             "at": now.isoformat(),
             "error": None,
@@ -546,7 +564,7 @@ def get_live_payload(*, trade_date: Optional[date] = None) -> Dict[str, Any]:
     for r in rows:
         item = dict(r)
         ik = item.get("instrument_key")
-        if ik:
+        if ik and item.get("signal_stage") != STAGE_INVALID:
             ws_row = get_ws_feed_row(ik)
             if ws_row and ws_row.get("ltp") is not None and float(ws_row["ltp"]) > 0:
                 item["ltp"] = float(ws_row["ltp"])
@@ -560,9 +578,14 @@ def get_live_payload(*, trade_date: Optional[date] = None) -> Dict[str, Any]:
         elif item.get("bias") == BIAS_BEARISH:
             bearish.append(item)
 
-    # Guarantee descending QTY RATIO order (infinite ratios first, then higher numeric ratio).
-    def _sort_key(x: Dict[str, Any]) -> Tuple[int, float, str]:
-        return (0 if x.get("qty_ratio_infinite") else 1, -float(x.get("qty_ratio") or 0.0), str(x.get("symbol") or ""))
+    # Active rows on top (QTY RATIO desc); INVALID rows moved to the bottom (also QTY RATIO desc).
+    def _sort_key(x: Dict[str, Any]) -> Tuple[int, int, float, str]:
+        return (
+            1 if x.get("signal_stage") == STAGE_INVALID else 0,
+            0 if x.get("qty_ratio_infinite") else 1,
+            -float(x.get("qty_ratio") or 0.0),
+            str(x.get("symbol") or ""),
+        )
 
     bullish.sort(key=_sort_key)
     bearish.sort(key=_sort_key)

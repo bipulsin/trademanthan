@@ -23,6 +23,7 @@ from backend.services.kairos.config import (
     BIAS_BEARISH,
     BIAS_BULLISH,
     STAGE_ARMED,
+    STAGE_INVALID,
     STAGE_READY_BUY,
     STAGE_READY_SELL,
     STAGE_WATCHING,
@@ -105,6 +106,22 @@ def evaluate_1m_momentum(
         now = now.astimezone(IST)
 
     prev = existing_state or {}
+    # Once invalidated by the 1st 1m candle, never recompute.
+    if prev.get("signal_stage") == STAGE_INVALID:
+        return {
+            "first_1m_open": prev.get("first_1m_open"),
+            "first_1m_high": prev.get("first_1m_high"),
+            "first_1m_low": prev.get("first_1m_low"),
+            "first_1m_close": prev.get("first_1m_close"),
+            "first_1m_color": prev.get("first_1m_color"),
+            "signal_stage": STAGE_INVALID,
+            "armed_at": None,
+            "ready_at": None,
+            "ready_time_hhmm": None,
+            "ready_trigger_close": None,
+            "last_bar_time": _to_ist(prev.get("last_bar_time")),
+        }
+
     bars = _normalize_closed_1m_bars(candles_1m, session_date=session_date, now_ist=now)
 
     first_bar = next(
@@ -190,6 +207,13 @@ def evaluate_1m_momentum(
                     ready_hhmm = bar["bar_end"].strftime("%H:%M")
                     ready_close = float(bar["close"])
                     break
+    else:
+        # 1st 1m candle did not match bias (not green for BULLISH, not red for BEARISH) -> INVALID.
+        stage = STAGE_INVALID
+        armed_at = None
+        ready_at = None
+        ready_hhmm = None
+        ready_close = None
 
     return {
         "first_1m_open": f_open,

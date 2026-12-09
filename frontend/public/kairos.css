@@ -466,6 +466,16 @@ body.kr-page .right-panel {
   color: var(--kr-muted);
 }
 
+.kr-stage.invalid {
+  background: rgba(100, 116, 139, 0.14);
+  border: 1px solid rgba(148, 163, 184, 0.28);
+  color: #94a3b8;
+}
+
+.kr-table tbody tr.kr-row-invalid {
+  opacity: 0.5;
+}
+
 .kr-stage.armed {
   background: rgba(212, 160, 23, 0.18);
   border: 1px solid rgba(250, 204, 21, 0.55);

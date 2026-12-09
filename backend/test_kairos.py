@@ -12,6 +12,7 @@ from backend.services.kairos.config import (
     BIAS_BULLISH,
     BIAS_NONE,
     STAGE_ARMED,
+    STAGE_INVALID,
     STAGE_READY_BUY,
     STAGE_READY_SELL,
     STAGE_WATCHING,
@@ -127,8 +128,9 @@ def test_evaluate_1m_momentum_bullish_armed_and_ready_buy():
     assert res4["ready_time_hhmm"] == "09:18"
 
 
-def test_evaluate_1m_momentum_bullish_red_first_candle_stays_watching():
+def test_evaluate_1m_momentum_invalid_first_candle_marks_invalid():
     d = date(2026, 4, 15)
+    # Bullish with red 1st 1m candle -> INVALID
     c1 = _candle(9, 15, 105.0, 106.0, 100.0, 101.0, d)  # red
     c2 = _candle(9, 16, 101.0, 108.0, 101.0, 107.0, d)  # closes above 106, but 1st bar was red
     res = evaluate_1m_momentum(
@@ -137,8 +139,20 @@ def test_evaluate_1m_momentum_bullish_red_first_candle_stays_watching():
         session_date=d,
         now_ist=datetime(2026, 4, 15, 9, 17, 5, tzinfo=IST),
     )
-    assert res["signal_stage"] == STAGE_WATCHING
+    assert res["signal_stage"] == STAGE_INVALID
     assert res["ready_time_hhmm"] is None
+
+    # Bearish with green 1st 1m candle -> INVALID
+    b1 = _candle(9, 15, 100.0, 106.0, 99.0, 104.0, d)  # green
+    b2 = _candle(9, 16, 104.0, 104.5, 95.0, 96.0, d)
+    res_bear = evaluate_1m_momentum(
+        BIAS_BEARISH,
+        [b1, b2],
+        session_date=d,
+        now_ist=datetime(2026, 4, 15, 9, 17, 5, tzinfo=IST),
+    )
+    assert res_bear["signal_stage"] == STAGE_INVALID
+    assert res_bear["ready_time_hhmm"] is None
 
 
 def test_evaluate_1m_momentum_bearish_armed_and_ready_sell():
