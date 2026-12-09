@@ -25,6 +25,7 @@ _lot_index: Dict[str, Any] = {
     "complete_mtime": None,
     "by_key": {},
     "by_symbol": {},
+    "by_underlying_fut": {},
 }
 
 
@@ -90,6 +91,7 @@ def _ingest_future_rows(
     rows: list,
     by_key: Dict[str, int],
     by_symbol: Dict[str, Set[int]],
+    by_underlying_fut: Dict[str, list],
 ) -> None:
     for row in rows:
         if not isinstance(row, dict):
@@ -103,11 +105,32 @@ def _ingest_future_rows(
             symbol = str(row.get(field) or "").strip().upper()
             if symbol:
                 by_symbol.setdefault(symbol, set()).add(lot)
+        seg = str(row.get("segment") or "").strip().upper()
+        itype = str(row.get("instrument_type") or "").strip().upper()
+        ik = str(row.get("instrument_key") or "").strip()
+        if seg == "NSE_FO" and itype == "FUT" and ik:
+            und = str(row.get("underlying_symbol") or row.get("asset_symbol") or "").strip().upper()
+            tsym = str(row.get("trading_symbol") or row.get("tradingsymbol") or "").strip()
+            exp_raw = row.get("expiry")
+            try:
+                exp_ms = int(float(exp_raw)) if exp_raw is not None else 0
+            except (TypeError, ValueError):
+                exp_ms = 0
+            if und:
+                by_underlying_fut.setdefault(und, []).append(
+                    {
+                        "instrument_key": ik.replace(":", "|"),
+                        "trading_symbol": tsym or und,
+                        "expiry": exp_ms,
+                        "lot_size": lot,
+                    }
+                )
 
 
 def _rebuild_future_lot_index() -> None:
     by_key: Dict[str, int] = {}
     by_symbol: Dict[str, Set[int]] = {}
+    by_underlying_fut: Dict[str, list] = {}
     nse_path = _nse_instruments_path()
     complete_path = _complete_master_path()
     nse_mtime = _file_mtime(nse_path)
@@ -120,7 +143,7 @@ def _rebuild_future_lot_index() -> None:
         sources.append(nse_path)
     for path in sources:
         try:
-            _ingest_future_rows(_read_json_rows(path), by_key, by_symbol)
+            _ingest_future_rows(_read_json_rows(path), by_key, by_symbol, by_underlying_fut)
         except Exception as exc:
             logger.warning("future lot index skipped %s: %s", path, exc)
     symbols = {
@@ -128,11 +151,20 @@ def _rebuild_future_lot_index() -> None:
         for symbol, lots in by_symbol.items()
         if len(lots) == 1
     }
+    # Deduplicate by instrument_key per underlying and sort ascending by expiry.
+    dedup_futs: Dict[str, list] = {}
+    for und, items in by_underlying_fut.items():
+        seen_ik: Dict[str, Dict[str, Any]] = {}
+        for item in items:
+            seen_ik[item["instrument_key"]] = item
+        dedup_futs[und] = sorted(seen_ik.values(), key=lambda x: (x["expiry"] or 0, x["instrument_key"]))
+
     _lot_index["nse_mtime"] = nse_mtime
     _lot_index["complete_mtime"] = complete_mtime
     _lot_index["by_key"] = by_key
     _lot_index["by_symbol"] = symbols
-    logger.info("future lot index: %s instrument keys", len(by_key))
+    _lot_index["by_underlying_fut"] = dedup_futs
+    logger.info("future lot index: %s instrument keys, %s NSE_FO FUT underlyings", len(by_key), len(dedup_futs))
 
 
 def _future_lot_index() -> Dict[str, Any]:
@@ -195,6 +227,45 @@ def normalize_instrument_type(value: Optional[str]) -> str:
     if v in ("OPT",):
         return "OPTION"
     return v
+
+
+def _fut_from_instruments_master(stock: str) -> Optional[Dict[str, Any]]:
+    """Fallback to Upstox NSE_FO FUT master when a valid F&O stock isn't in arbitrage_master."""
+    sym_u = str(stock or "").strip().upper()
+    if not sym_u:
+        return None
+    base_u = sym_u.split(" FUT")[0].strip() or sym_u
+    try:
+        index = _future_lot_index()
+    except Exception as exc:
+        logger.warning("instruments master FUT lookup failed: %s", exc)
+        return None
+    contracts = (index.get("by_underlying_fut") or {}).get(base_u) or []
+    if not contracts:
+        return None
+    from datetime import datetime
+    import pytz
+
+    ist = pytz.timezone("Asia/Kolkata")
+    now_ist = datetime.now(ist)
+    day_start_ms = int(now_ist.replace(hour=0, minute=0, second=0, microsecond=0).timestamp() * 1000)
+
+    # Match exact trading symbol first if user passed e.g. "LICHSGFIN FUT 29 DEC 26".
+    chosen = next(
+        (c for c in contracts if str(c.get("trading_symbol") or "").strip().upper() == sym_u),
+        None,
+    )
+    if chosen is None:
+        chosen = next((c for c in contracts if (c.get("expiry") or 0) >= day_start_ms), None)
+    if chosen is None:
+        chosen = contracts[0]
+    return {
+        "instrument_key": chosen["instrument_key"],
+        "symbol": base_u,
+        "display_symbol": chosen["trading_symbol"],
+        "exchange": "NSE",
+        "instrument_type": "FUT",
+    }
 
 
 def _fut_from_arbitrage_master(stock: str) -> Optional[Dict[str, Any]]:
@@ -306,6 +377,9 @@ def _resolve_chart_instrument(
 
     if it == "FUT":
         hit = _fut_from_arbitrage_master(sym)
+        if hit:
+            return hit
+        hit = _fut_from_instruments_master(sym)
         if hit:
             return hit
         raise ValueError(f"No current-month future instrument_key for {sym}")
