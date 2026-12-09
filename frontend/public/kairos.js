@@ -193,7 +193,7 @@
     var tbody = document.getElementById(tbodyId);
     if (!tbody) return;
     if (!rows || !rows.length) {
-      tbody.innerHTML = '<tr class="kr-empty-row"><td colspan="9">' + esc(emptyMsg) + "</td></tr>";
+      tbody.innerHTML = '<tr class="kr-empty-row"><td colspan="7">' + esc(emptyMsg) + "</td></tr>";
       return;
     }
     tbody.innerHTML = rows
@@ -217,14 +217,12 @@
           "</button>" +
           sectorBadgeHtml(r) +
           "</div></td>" +
-          '<td class="num">' + num(r.prev_close, 2) + "</td>" +
-          '<td class="num">' + intNum(r.best_bid_qty) + "</td>" +
-          '<td class="num">' + intNum(r.best_ask_qty) + "</td>" +
-          '<td class="num ' + pctCls + '">' + (pct > 0 ? "+" : "") + num(pct, 2) + "%</td>" +
           '<td class="num kr-ratio" title="' + esc(ratioTitle) + '">' + ratioText + "</td>" +
-          '<td class="num">' + num(r.ltp, 2) + "</td>" +
+          '<td class="num ' + pctCls + '">' + (pct > 0 ? "+" : "") + num(pct, 2) + "%</td>" +
           "<td>" + stageBadgeHtml(r) + "</td>" +
           '<td class="num kr-ready-time">' + readyTime + "</td>" +
+          '<td class="num">' + intNum(r.best_bid_qty) + "</td>" +
+          '<td class="num">' + intNum(r.best_ask_qty) + "</td>" +
           "</tr>"
         );
       })
@@ -238,12 +236,17 @@
     });
   }
 
+  function formatShortDdMm(isoDate) {
+    if (!isoDate) return "—";
+    var m = String(isoDate).match(/^(\d{4})-(\d{2})-(\d{2})/);
+    if (m) return m[3] + "/" + m[2];
+    return String(isoDate);
+  }
+
   function renderPayload(data) {
     state.payload = data;
-    var counts = (data && data.counts) || {};
     var bull = (data && data.bullish) || [];
     var bear = (data && data.bearish) || [];
-    var ws = (data && data.ws) || {};
     var upload = data && data.upload;
 
     var setText = function (id, txt) {
@@ -251,42 +254,11 @@
       if (el) el.textContent = txt;
     };
 
-    setText("krCountBull", String(counts.bullish != null ? counts.bullish : bull.length));
-    setText("krCountBear", String(counts.bearish != null ? counts.bearish : bear.length));
-    setText("krCountArmed", String(counts.armed || 0));
-    setText("krCountReadyBuy", String(counts.ready_buy || 0));
-    setText("krCountReadySell", String(counts.ready_sell || 0));
     setText("krBullBadgeCount", String(bull.length));
     setText("krBearBadgeCount", String(bear.length));
-    setText("krDatePill", data && data.trade_date ? data.trade_date : "—");
-
-    var wsPill = document.getElementById("krWsPill");
-    if (wsPill) {
-      var armed = ws.kairos_keys > 0 && ws.thread_alive;
-      wsPill.classList.toggle("is-idle", !armed);
-      if (armed) {
-        wsPill.textContent =
-          "WS P1 ARMED · " + ws.kairos_keys + (ws.priority_lock_active ? " (LOCK)" : "");
-      } else if (ws.kairos_keys > 0) {
-        wsPill.textContent = "WS P1 QUEUED · " + ws.kairos_keys;
-      } else {
-        wsPill.textContent = "WS P1 · Standby (09:14)";
-      }
-    }
-
-    if (upload) {
-      setText(
-        "krUploadInfo",
-        (upload.filename || "CSV") +
-          " · " +
-          (upload.total_rows || 0) +
-          " rows · " +
-          formatIstTime(upload.uploaded_at) +
-          " IST"
-      );
-    } else {
-      setText("krUploadInfo", "Not uploaded today");
-    }
+    var td = data && data.trade_date ? data.trade_date : "";
+    setText("krDateFull", td || "—");
+    setText("krDateShort", formatShortDdMm(td));
 
     renderSideTable(
       "krBullBody",

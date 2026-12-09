@@ -17,7 +17,7 @@
   <link rel="stylesheet" href="left-menu.css?v=3.48" />
   <link rel="stylesheet" href="theme.css?v=1.4" />
   <link rel="stylesheet" href="stockOptions.css?v=28" />
-  <link rel="stylesheet" href="kairos.css?v=1" />
+  <link rel="stylesheet" href="kairos.css?v=2" />
 </head>
 <body class="kr-page stock-options-page theme-page left-menu-web-hamburger stock-options-body" data-theme="dark">
   <div class="mobile-title-bar">
@@ -32,32 +32,25 @@
     <main class="right-panel main-content-area">
       <div class="so-page kr-wrap">
         <header class="settings-header so-page-header kr-header">
-          <div class="settings-title-section">
+          <div class="settings-title-section kr-title-col">
             <h1 class="settings-title so-page-title kr-title">
               <i class="fas fa-hourglass-half" aria-hidden="true"></i> TWCTO KAIROS
             </h1>
             <p class="settings-subtitle so-subtitle-oneline kr-sub">The Opening Momentum Strategy</p>
           </div>
           <div class="so-header-aside kr-header-actions">
-            <span class="kr-pill" id="krWsPill" title="Upstox WebSocket priority status">WS: —</span>
-            <span class="kr-pill kr-pill-muted" id="krDatePill">—</span>
-            <button type="button" class="button-41 kr-btn-setup" id="krMorningSetupBtn">
-              <span class="text"><i class="fas fa-cloud-upload-alt"></i> Morning Setup</span>
+            <span class="kr-pill kr-pill-muted" id="krDatePill" title="Trade Date">
+              <span class="kr-date-full" id="krDateFull">—</span>
+              <span class="kr-date-short" id="krDateShort">—</span>
+            </span>
+            <button type="button" class="button-41 kr-btn-setup" id="krMorningSetupBtn" title="Morning Setup (Upload CSV)">
+              <span class="text"><i class="fas fa-cloud-upload-alt"></i><span class="kr-btn-label"> Morning Setup</span></span>
             </button>
-            <button type="button" class="kr-btn kr-btn-icon" id="krRefreshBtn" title="Refresh 1m momentum &amp; prices">
+            <button type="button" class="kr-btn kr-btn-icon" id="krRefreshBtn" title="Refresh 1m momentum &amp; prices" aria-label="Refresh">
               <i class="fas fa-sync-alt"></i>
             </button>
           </div>
         </header>
-
-        <section class="kr-summary" aria-label="Kairos Summary">
-          <div class="kr-metric"><span class="kr-metric-label">Bullish</span><span class="kr-metric-val pos" id="krCountBull">0</span></div>
-          <div class="kr-metric"><span class="kr-metric-label">Bearish</span><span class="kr-metric-val neg" id="krCountBear">0</span></div>
-          <div class="kr-metric"><span class="kr-metric-label">Armed</span><span class="kr-metric-val warn" id="krCountArmed">0</span></div>
-          <div class="kr-metric"><span class="kr-metric-label">Ready Buy</span><span class="kr-metric-val pos" id="krCountReadyBuy">0</span></div>
-          <div class="kr-metric"><span class="kr-metric-label">Ready Sell</span><span class="kr-metric-val neg" id="krCountReadySell">0</span></div>
-          <div class="kr-metric kr-metric-wide"><span class="kr-metric-label">CSV Upload</span><span class="kr-metric-val" id="krUploadInfo">Not uploaded today</span></div>
-        </section>
 
         <nav class="kr-tabs" role="tablist" aria-label="Kairos sections">
           <button type="button" class="kr-tab active" role="tab" aria-selected="true" id="krTabLive" data-kr-tab="live">
@@ -84,18 +77,16 @@
                   <thead>
                     <tr>
                       <th>SYMBOL</th>
-                      <th class="num">PREV. CLOSE</th>
-                      <th class="num">BEST BID QTY</th>
-                      <th class="num">BEST ASK QTY</th>
-                      <th class="num">%CHANGE</th>
                       <th class="num">QTY RATIO</th>
-                      <th class="num">LTP</th>
+                      <th class="num">%CHANGE</th>
                       <th>STAGE</th>
                       <th class="num">READY TIME</th>
+                      <th class="num">BEST BID QTY</th>
+                      <th class="num">BEST ASK QTY</th>
                     </tr>
                   </thead>
                   <tbody id="krBullBody">
-                    <tr class="kr-empty-row"><td colspan="9">Upload pre-open CSV via Morning Setup to screen Bullish stocks.</td></tr>
+                    <tr class="kr-empty-row"><td colspan="7">Upload pre-open CSV via Morning Setup to screen Bullish stocks.</td></tr>
                   </tbody>
                 </table>
               </div>
@@ -116,18 +107,16 @@
                   <thead>
                     <tr>
                       <th>SYMBOL</th>
-                      <th class="num">PREV. CLOSE</th>
-                      <th class="num">BEST BID QTY</th>
-                      <th class="num">BEST ASK QTY</th>
-                      <th class="num">%CHANGE</th>
                       <th class="num">QTY RATIO</th>
-                      <th class="num">LTP</th>
+                      <th class="num">%CHANGE</th>
                       <th>STAGE</th>
                       <th class="num">READY TIME</th>
+                      <th class="num">BEST BID QTY</th>
+                      <th class="num">BEST ASK QTY</th>
                     </tr>
                   </thead>
                   <tbody id="krBearBody">
-                    <tr class="kr-empty-row"><td colspan="9">Upload pre-open CSV via Morning Setup to screen Bearish stocks.</td></tr>
+                    <tr class="kr-empty-row"><td colspan="7">Upload pre-open CSV via Morning Setup to screen Bearish stocks.</td></tr>
                   </tbody>
                 </table>
               </div>
@@ -178,6 +167,6 @@
 
   <script src="theme.js?v=1.4"></script>
   <script src="left-menu.js?v=3.92"></script>
-  <script src="kairos.js?v=1"></script>
+  <script src="kairos.js?v=2"></script>
 </body>
 </html>
