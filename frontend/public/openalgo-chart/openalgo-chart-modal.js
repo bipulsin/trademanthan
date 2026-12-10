@@ -130,11 +130,12 @@ function createTradeWithCTOFeed(initialSymbol, initialExchange, initialType, ini
 
       // Reset to requested type if user typed a new symbol in symbol search.
       const useType = reqSym === initialSymbol ? activeType : initialType || "FUT";
-      let res = await tryFetch(useType, useType === "EQ" && reqSym === initialSymbol ? initialKey : "");
+      const passKey = reqSym === initialSymbol && useType === initialType ? initialKey : "";
+      let res = await tryFetch(useType, passKey);
 
       // Non-F&O symbols (e.g. PIDILITIND) have no current-month FUT contract -> fallback to EQ.
       if (res.status === 400 && useType === "FUT") {
-        const fallbackRes = await tryFetch("EQ", reqSym === initialSymbol ? initialKey : "");
+        const fallbackRes = await tryFetch("EQ", "");
         if (fallbackRes.ok) {
           res = fallbackRes;
           if (reqSym === initialSymbol) activeType = "EQ";
@@ -509,6 +510,9 @@ export async function openOpenAlgoChart(opts) {
   const instrumentType = String(cfg.instrumentType || "FUT").toUpperCase();
   const instrumentKey = String(cfg.instrumentKey || "").trim();
   const interval = String(cfg.timeframe || "1m").toLowerCase();
+  const defaultIndicators = Array.isArray(cfg.defaultIndicators) ? cfg.defaultIndicators : [];
+  const priceLines = Array.isArray(cfg.priceLines) ? cfg.priceLines : [];
+  const persistKey = cfg.persistKey === false ? false : String(cfg.persistKey || "twcto-openalgo-chart");
 
   if (!symbol) {
     window.alert("Missing symbol for OpenAlgo Chart");
@@ -524,8 +528,8 @@ export async function openOpenAlgoChart(opts) {
     exchange,
     instrumentType,
     instrumentKey,
-    displaySymbol: symbol + (instrumentType === "FUT" ? " FUT" : ""),
-    lotSize: 1,
+    displaySymbol: cfg.displaySymbol || (symbol + (instrumentType === "FUT" ? " FUT" : "")),
+    lotSize: Number(cfg.lotSize || 1) || 1,
     lastPrice: null,
   };
 
@@ -547,7 +551,6 @@ export async function openOpenAlgoChart(opts) {
       timezone: "Asia/Kolkata",
       branding: false,
       mobile: "auto",
-      persist: "twcto-openalgo-chart",
       drawingScope: "instrument",
       drawingToolbar: true,
       panels: true,
@@ -557,11 +560,57 @@ export async function openOpenAlgoChart(opts) {
         openOrderTicket(order || {});
       },
     };
+    if (persistKey) widgetOpts.persist = persistKey;
     if (_workspaces) widgetOpts.workspaces = _workspaces;
     if (_drawingTemplates) widgetOpts.drawingTemplates = _drawingTemplates;
 
     const widget = createWidget(_mount, widgetOpts);
     _activeWidget = widget;
+
+    // Apply requested default indicators (e.g. VWAP, EMA 9, EMA 21) if not already present.
+    if (defaultIndicators.length && widget && widget.chart && typeof widget.chart.addIndicator === "function") {
+      const existing = typeof widget.chart.indicators === "function" ? widget.chart.indicators() : [];
+      const existingIds = new Set(existing.map((ind) => ind && ind.id).filter(Boolean));
+      for (const spec of defaultIndicators) {
+        if (!spec || !spec.id) continue;
+        const instId = spec.instanceId ? String(spec.instanceId) : undefined;
+        if (instId && existingIds.has(instId)) continue;
+        try {
+          const addOpts = instId ? { instanceId: instId } : {};
+          widget.chart.addIndicator(spec.id, spec.params || {}, addOpts);
+          if (instId) existingIds.add(instId);
+        } catch (indErr) {
+          if (window.console && window.console.warn) {
+            window.console.warn("OpenAlgoChartModal default indicator:", spec.id, indErr);
+          }
+        }
+      }
+    }
+
+    // Plot horizontal price lines (e.g. Camarilla R3/R4/R5, S3/S4/S5, Entry/SL/TP).
+    if (priceLines.length && widget && widget.chart && typeof widget.chart.addPriceLine === "function") {
+      for (let i = 0; i < priceLines.length; i++) {
+        const pl = priceLines[i];
+        const price = Number(pl && pl.price);
+        if (!Number.isFinite(price)) continue;
+        try {
+          widget.chart.addPriceLine({
+            id: pl.id || ("twcto_pl_" + i),
+            price,
+            color: pl.color || "#94a3b8",
+            lineWidth: pl.lineWidth != null ? pl.lineWidth : 1.5,
+            lineStyle: pl.lineStyle || (pl.dashed ? "dashed" : "solid"),
+            badge: pl.badge || pl.title || undefined,
+            leftLabel: pl.leftLabel || undefined,
+            label: pl.label || undefined,
+          });
+        } catch (plErr) {
+          if (window.console && window.console.warn) {
+            window.console.warn("OpenAlgoChartModal price line:", pl, plErr);
+          }
+        }
+      }
+    }
 
     setTimeout(() => {
       if (_statusEl) _statusEl.hidden = true;

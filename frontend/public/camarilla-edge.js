@@ -61,52 +61,58 @@
       .replace(/"/g, "&quot;");
   }
 
-  var CHART_ENGINE_SRC = "security-chart/security-chart-engine.js?v=20";
-  var _chartEnginePromise = null;
+  var OPENALGO_MODAL_SRC = "./openalgo-chart/openalgo-chart-modal.js?v=6";
+  var _openAlgoModalPromise = null;
 
-  function ensureChartEngine() {
-    if (window.SecurityChartEngine) return Promise.resolve(window.SecurityChartEngine);
-    if (_chartEnginePromise) return _chartEnginePromise;
-    _chartEnginePromise = new Promise(function (resolve, reject) {
-      var existing = document.querySelector('script[data-uscm-engine="1"]');
-      if (existing) {
-        existing.addEventListener("load", function () {
-          if (window.SecurityChartEngine) resolve(window.SecurityChartEngine);
-          else reject(new Error("Chart module unavailable"));
-        });
-        existing.addEventListener("error", function () {
-          reject(new Error("Failed to load chart module"));
-        });
-        return;
-      }
-      var s = document.createElement("script");
-      s.src = CHART_ENGINE_SRC;
-      s.async = true;
-      s.setAttribute("data-uscm-engine", "1");
-      s.onload = function () {
-        if (window.SecurityChartEngine) resolve(window.SecurityChartEngine);
-        else reject(new Error("Chart module unavailable"));
-      };
-      s.onerror = function () {
-        reject(new Error("Failed to load chart module"));
-      };
-      document.head.appendChild(s);
+  function loadOpenAlgoChartModal() {
+    if (_openAlgoModalPromise) return _openAlgoModalPromise;
+    _openAlgoModalPromise = import(OPENALGO_MODAL_SRC).catch(function (err) {
+      _openAlgoModalPromise = null;
+      throw err;
     });
-    return _chartEnginePromise;
+    return _openAlgoModalPromise;
   }
 
-  function buildPriceLines(card) {
+  function buildPriceLines(card, levelsOverride) {
     var lines = [];
+    var lv = levelsOverride || (card && card.levels) || null;
+    if (lv && typeof lv === "object") {
+      var camDefs = [
+        { keys: ["h5", "r5"], badge: "R5", color: "#ef4444", lineWidth: 1.5, lineStyle: "dashed" },
+        { keys: ["h4", "r4"], badge: "R4", color: "#f97316", lineWidth: 1.5, lineStyle: "solid" },
+        { keys: ["h3", "r3"], badge: "R3", color: "#fbbf24", lineWidth: 1.5, lineStyle: "dashed" },
+        { keys: ["l3", "s3"], badge: "S3", color: "#34d399", lineWidth: 1.5, lineStyle: "dashed" },
+        { keys: ["l4", "s4"], badge: "S4", color: "#22c55e", lineWidth: 1.5, lineStyle: "solid" },
+        { keys: ["l5", "s5"], badge: "S5", color: "#10b981", lineWidth: 1.5, lineStyle: "dashed" },
+      ];
+      for (var i = 0; i < camDefs.length; i++) {
+        var def = camDefs[i];
+        var raw = lv[def.keys[0]] != null ? lv[def.keys[0]] : lv[def.keys[1]];
+        var price = Number(raw);
+        if (raw != null && raw !== "" && isFinite(price) && price > 0) {
+          lines.push({
+            id: "ce_cam_" + def.badge.toLowerCase(),
+            price: price,
+            badge: def.badge,
+            color: def.color,
+            lineWidth: def.lineWidth,
+            lineStyle: def.lineStyle,
+          });
+        }
+      }
+    }
+
     var trade = card && card.trade;
-    if (!trade || typeof trade !== "object") return lines;
-    if (trade.entry_price != null && isFinite(Number(trade.entry_price))) {
-      lines.push({ price: Number(trade.entry_price), title: "Entry", color: "#3dba7a", lineWidth: 2 });
-    }
-    if (trade.stop != null && isFinite(Number(trade.stop))) {
-      lines.push({ price: Number(trade.stop), title: "SL", color: "#e06b6b", lineWidth: 2 });
-    }
-    if (trade.target != null && isFinite(Number(trade.target))) {
-      lines.push({ price: Number(trade.target), title: "TP", color: "#d4a017", lineWidth: 1, dashed: true });
+    if (trade && typeof trade === "object") {
+      if (trade.entry_price != null && isFinite(Number(trade.entry_price))) {
+        lines.push({ id: "ce_entry", price: Number(trade.entry_price), badge: "ENTRY", color: "#3dba7a", lineWidth: 2, lineStyle: "solid" });
+      }
+      if (trade.stop != null && isFinite(Number(trade.stop))) {
+        lines.push({ id: "ce_sl", price: Number(trade.stop), badge: "SL", color: "#e06b6b", lineWidth: 2, lineStyle: "solid" });
+      }
+      if (trade.target != null && isFinite(Number(trade.target))) {
+        lines.push({ id: "ce_tp", price: Number(trade.target), badge: "TP", color: "#d4a017", lineWidth: 1.5, lineStyle: "dashed" });
+      }
     }
     return lines;
   }
@@ -411,7 +417,7 @@
     }
   }
 
-  function openChart(card) {
+  async function openChart(card) {
     if (!card || !card.symbol) return;
     var ik = String(card.future_instrument_key || "").trim();
     if (!ik) {
@@ -419,51 +425,76 @@
       return;
     }
     var sym = String(card.symbol || "").toUpperCase();
-    var direction = String(card.direction || (card.trade && card.trade.direction) || "").toUpperCase();
-    if (direction === "BUY") direction = "LONG";
-    if (direction === "SELL") direction = "SHORT";
-    ensureChartEngine()
-      .then(function (eng) {
-        if (!eng || typeof eng.openSecurityChart !== "function") {
-          throw new Error("Chart module unavailable");
-        }
-        return eng.openSecurityChart({
-          symbol: sym,
-          instrumentType: "FUT",
-          instrumentKey: ik,
-          displaySymbol: card.future_symbol || sym,
-          exchange: "NSE",
-          timeframe: "5m",
-          direction: direction,
-          skipSavedPrefs: true,
-          emaEnabled: true,
-          emaPeriod: 21,
-          ema2Enabled: false,
-          ema3Enabled: false,
-          vwapEnabled: true,
-          vwapColor: "#9ca3af",
-          vwapLineWidth: 1,
-          volumeEnabled: true,
-          rsiEnabled: false,
-          williamsEnabled: false,
-          hmEnabled: false,
-          macdDivergenceEnabled: false,
-          priceLines: buildPriceLines(card),
-          screenerData: {
-            direction: direction,
-            ltp: card.ltp,
-            setup: (card.trade && card.trade.setup) || (card.pending && card.pending.setup) || null,
-            entry: card.trade && card.trade.entry_price,
-            stopLoss: card.trade && card.trade.stop,
-            target: card.trade && card.trade.target,
+    var levels = card.levels || null;
+    var hasLevels =
+      levels &&
+      (levels.h3 != null || levels.r3 != null || levels.h4 != null || levels.l3 != null);
+
+    try {
+      var results = await Promise.all([
+        loadOpenAlgoChartModal(),
+        hasLevels
+          ? Promise.resolve(levels)
+          : api("/api/camarilla-edge/levels/" + encodeURIComponent(sym))
+              .then(function (r) {
+                return (r && r.levels) || r || null;
+              })
+              .catch(function () {
+                return null;
+              }),
+      ]);
+      var mod = results[0];
+      var resolvedLevels = results[1];
+      if (!mod || typeof mod.openOpenAlgoChart !== "function") {
+        throw new Error("OpenAlgo Chart module unavailable");
+      }
+      await mod.openOpenAlgoChart({
+        symbol: sym,
+        exchange: "NSE",
+        instrumentType: "FUT",
+        instrumentKey: ik,
+        displaySymbol: card.future_symbol || (sym + " FUT"),
+        lotSize: card.lot_size || 1,
+        timeframe: "5m",
+        persistKey: false,
+        defaultIndicators: [
+          {
+            id: "vwap",
+            instanceId: "ce_vwap",
+            params: {
+              anchor: "session",
+              source: "hlc3",
+              showBand1: false,
+              showBand2: false,
+              showBand3: false,
+              color: "#a855f7",
+            },
           },
-          metadata: { algo: "camarilla_edge" },
-        });
-      })
-      .catch(function (err) {
-        if (window.console && window.console.warn) window.console.warn("Camarilla Edge chart:", err);
-        window.alert((err && err.message) || "Failed to open chart");
+          {
+            id: "ema",
+            instanceId: "ce_ema_9",
+            params: {
+              length: 9,
+              source: "close",
+              color: "#38bdf8",
+            },
+          },
+          {
+            id: "ema",
+            instanceId: "ce_ema_21",
+            params: {
+              length: 21,
+              source: "close",
+              color: "#f59e0b",
+            },
+          },
+        ],
+        priceLines: buildPriceLines(card, resolvedLevels),
       });
+    } catch (err) {
+      if (window.console && window.console.warn) window.console.warn("Camarilla Edge chart:", err);
+      window.alert((err && err.message) || "Failed to open chart");
+    }
   }
 
   function bind() {
