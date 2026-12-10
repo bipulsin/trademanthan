@@ -1,4 +1,6 @@
-"""TWCTO Kairos API — Morning Setup CSV upload, Live Trade tables, priority WS arming."""
+"""TWCTO Kairos API — Stage 1 Morning Setup CSV upload (untouched), Stage 2 Live Confirmation,
+09:45 AM Freeze, and separate Paper/Actual Trade Exit Monitoring (decision-support only).
+"""
 
 from __future__ import annotations
 
@@ -95,6 +97,125 @@ def status(_user: User = Depends(_auth_user)) -> Dict[str, Any]:
     return get_status()
 
 
+@router.get("/events")
+def stage2_events(
+    trade_date: Optional[str] = None,
+    symbol: Optional[str] = None,
+    _user: User = Depends(_auth_user),
+) -> Dict[str, Any]:
+    from backend.services.kairos.persistence import list_stage2_events
+    from backend.services.kairos.service import _today_ist
+
+    td = _parse_date(trade_date) or _today_ist()
+    return {
+        "ok": True,
+        "trade_date": td.isoformat(),
+        "events": list_stage2_events(td, symbol=symbol),
+    }
+
+
+class KairosTrackTradeBody(BaseModel):
+    symbol: str
+    trade_date: Optional[str] = None
+    side: Optional[str] = None  # BUY | SELL (optional; defaults to Stage 1 bias)
+    entry_price: Optional[float] = None  # Mandatory for ACTUAL (actual broker execution price)
+    quantity: Optional[int] = None
+    broker_order_id: Optional[str] = None
+    notes: Optional[str] = None
+
+
+class KairosCloseTradeBody(BaseModel):
+    exit_price: Optional[float] = None
+    exit_reason: Optional[str] = None
+
+
+@router.get("/trades")
+def list_trades(
+    trade_date: Optional[str] = None,
+    active_only: bool = False,
+    _user: User = Depends(_auth_user),
+) -> Dict[str, Any]:
+    from backend.services.kairos.persistence import list_kairos_trades
+    from backend.services.kairos.service import _today_ist
+
+    td = _parse_date(trade_date) or _today_ist()
+    return {
+        "ok": True,
+        "trade_date": td.isoformat(),
+        "trades": list_kairos_trades(td, active_only=active_only),
+    }
+
+
+@router.post("/trades/paper")
+def start_paper_trade(
+    body: KairosTrackTradeBody,
+    _user: User = Depends(_auth_user),
+) -> Dict[str, Any]:
+    """Start paper-trade exit monitoring for a CONFIRMED Stage 2 signal (no broker order)."""
+    from backend.services.kairos.config import TRADE_TYPE_PAPER
+    from backend.services.kairos.service import _today_ist, open_tracked_trade
+
+    td = _parse_date(body.trade_date) or _today_ist()
+    try:
+        tr = open_tracked_trade(
+            trade_date=td,
+            symbol=body.symbol,
+            trade_type=TRADE_TYPE_PAPER,
+            entry_price=body.entry_price,
+            side=body.side,
+            quantity=body.quantity,
+            notes=body.notes,
+        )
+        return {"ok": True, "trade": tr}
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.post("/trades/actual")
+def start_actual_trade(
+    body: KairosTrackTradeBody,
+    _user: User = Depends(_auth_user),
+) -> Dict[str, Any]:
+    """Record an actual broker-executed trade (actual execution price) for monotonic EMA5/EMA9 exit monitoring."""
+    from backend.services.kairos.config import TRADE_TYPE_ACTUAL
+    from backend.services.kairos.service import _today_ist, open_tracked_trade
+
+    td = _parse_date(body.trade_date) or _today_ist()
+    try:
+        tr = open_tracked_trade(
+            trade_date=td,
+            symbol=body.symbol,
+            trade_type=TRADE_TYPE_ACTUAL,
+            entry_price=body.entry_price,
+            side=body.side,
+            quantity=body.quantity,
+            broker_order_id=body.broker_order_id,
+            notes=body.notes,
+        )
+        return {"ok": True, "trade": tr}
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.post("/trades/{trade_id}/close")
+def close_trade(
+    trade_id: int,
+    body: Optional[KairosCloseTradeBody] = None,
+    _user: User = Depends(_auth_user),
+) -> Dict[str, Any]:
+    """Manually close/acknowledge a tracked PAPER or ACTUAL trade (works after 09:45 freeze)."""
+    from backend.services.kairos.service import manual_close_tracked_trade
+
+    closed = manual_close_tracked_trade(
+        trade_id,
+        exit_price=body.exit_price if body else None,
+        exit_reason=body.exit_reason if body else None,
+    )
+    if not closed:
+        raise HTTPException(status_code=404, detail="Tracked trade not found")
+    return {"ok": True, "trade": closed}
+
+
 class KairosChartOrderBody(BaseModel):
     symbol: str
     instrument_type: str = "FUT"
@@ -113,7 +234,7 @@ def place_chart_order(
     body: KairosChartOrderBody,
     _user: User = Depends(_auth_user),
 ) -> Dict[str, Any]:
-    """Place an Upstox order initiated from the Kairos OpenAlgo Chart modal."""
+    """Place a manual Upstox order initiated from the Kairos OpenAlgo Chart modal."""
     from backend.config import settings
     from backend.services.chart_instrument_resolver import resolve_chart_instrument
     from backend.services.upstox_service import UpstoxService

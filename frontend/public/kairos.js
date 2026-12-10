@@ -1,4 +1,4 @@
-/* TWCTO KAIROS — The Opening Momentum Strategy */
+/* TWCTO KAIROS — Stage 2 Live Confirmation, Top-6 Candidate Limit, 09:45 Freeze & Monotonic Exit Monitor */
 (function () {
   "use strict";
 
@@ -10,6 +10,8 @@
     selectedFile: null,
     uploading: false,
     pollTimer: null,
+    expanded: {}, // { SYMBOL: true }
+    actualModalRow: null,
   };
 
   function apiBase() {
@@ -42,6 +44,7 @@
     var n = Number(v);
     if (!isFinite(n)) return "—";
     return n.toLocaleString("en-IN", {
+      minimumFractionDigits: maxDigits == null ? 2 : maxDigits,
       maximumFractionDigits: maxDigits == null ? 2 : maxDigits,
     });
   }
@@ -53,16 +56,27 @@
     return Math.round(n).toLocaleString("en-IN");
   }
 
-  function formatIstTime(iso) {
+  function compactVol(v) {
+    if (v === null || v === undefined || v === "") return "—";
+    var n = Number(v);
+    if (!isFinite(n)) return "—";
+    if (n >= 1000000) return (n / 1000000).toFixed(2) + "M";
+    if (n >= 1000) return (n / 1000).toFixed(1) + "K";
+    return String(Math.round(n));
+  }
+
+  function formatIstTime(iso, withSeconds) {
     if (!iso) return "—";
     var d = new Date(iso);
     if (isNaN(d.getTime())) return "—";
-    return d.toLocaleTimeString("en-GB", {
+    var opts = {
       timeZone: "Asia/Kolkata",
       hour: "2-digit",
       minute: "2-digit",
       hour12: false,
-    });
+    };
+    if (withSeconds) opts.second = "2-digit";
+    return d.toLocaleTimeString("en-GB", opts);
   }
 
   async function apiJson(path, opts) {
@@ -112,7 +126,7 @@
         return mod.openOpenAlgoChart({
           symbol: String(row.symbol).toUpperCase(),
           instrumentType: "FUT",
-          instrumentKey: String(row.instrument_key || "").trim(),
+          instrumentKey: String(row.fut_instrument_key || row.instrument_key || "").trim(),
           exchange: "NSE",
           timeframe: "1m",
         });
@@ -131,24 +145,157 @@
     return '<span class="kr-sector-badge ' + cls + '" title="' + esc(title) + '">' + esc(b) + "</span>";
   }
 
-  function stageBadgeHtml(row) {
-    var stage = String((row && row.signal_stage) || "WATCHING").toUpperCase();
-    if (stage === "READY_BUY") {
-      return '<span class="kr-stage ready-buy">READY BUY</span>';
-    }
-    if (stage === "READY_SELL") {
-      return '<span class="kr-stage ready-sell">READY SELL</span>';
-    }
-    if (stage === "ARMED") {
-      return '<span class="kr-stage armed">ARMED</span>';
-    }
-    if (stage === "INVALID") {
-      return '<span class="kr-stage invalid">INVALID</span>';
-    }
-    return '<span class="kr-stage watching">WATCHING</span>';
+  function stage2BadgeHtml(row) {
+    var st = String((row && row.stage2_state) || "WAITING").toUpperCase();
+    if (st === "CONFIRMED_BUY") return '<span class="kr-stage ready-buy">CONFIRMED BUY</span>';
+    if (st === "CONFIRMED_SELL") return '<span class="kr-stage ready-sell">CONFIRMED SELL</span>';
+    if (st === "VOLUME_CONFIRMED") return '<span class="kr-stage vol-confirmed">VOL CONFIRMED</span>';
+    if (st === "BREAKOUT_DETECTED") return '<span class="kr-stage breakout">BREAKOUT</span>';
+    if (st === "FAILED_BREAKOUT") return '<span class="kr-stage failed">FAILED BO</span>';
+    if (st === "INVALIDATED") return '<span class="kr-stage invalid">INVALIDATED</span>';
+    return '<span class="kr-stage watching">WAITING</span>';
   }
 
-  function renderSideTable(tbodyId, rows, emptyMsg) {
+  function volChipHtml(v) {
+    var s = String(v || "").toUpperCase();
+    if (s === "STRONG") return '<span class="kr-chip kr-chip-strong">STRONG</span>';
+    if (s === "MODERATE") return '<span class="kr-chip kr-chip-mod">MOD</span>';
+    if (s === "WEAK") return '<span class="kr-chip kr-chip-weak">WEAK</span>';
+    if (s === "UNAVAILABLE") return '<span class="kr-chip kr-chip-weak">N/A</span>';
+    return '<span class="kr-sub-val">—</span>';
+  }
+
+  function accChipHtml(v) {
+    var s = String(v || "").toUpperCase();
+    if (s === "ACCEPTED") return '<span class="kr-chip kr-chip-acc">ACCEPTED</span>';
+    if (s === "HOLDING") return '<span class="kr-chip kr-chip-hold">HOLDING</span>';
+    if (s === "REJECTED") return '<span class="kr-chip kr-chip-rej">REJECTED</span>';
+    return "";
+  }
+
+  function renderActiveTrades(activeTrades) {
+    var panel = document.getElementById("krActiveTradesPanel");
+    var grid = document.getElementById("krActiveTradesGrid");
+    var cnt = document.getElementById("krActiveTradesCount");
+    var freezePill = document.getElementById("krFreezeActiveTradesPill");
+    if (!panel || !grid) return;
+
+    var list = Array.isArray(activeTrades) ? activeTrades : [];
+    if (cnt) cnt.textContent = String(list.length);
+    if (freezePill) {
+      freezePill.hidden = !list.length;
+      freezePill.textContent = "Active Trade Monitor: " + list.length + " OPEN";
+    }
+    if (!list.length) {
+      panel.hidden = true;
+      grid.innerHTML = "";
+      return;
+    }
+
+    panel.hidden = false;
+    grid.innerHTML = list
+      .map(function (t) {
+        var isBreached = t.status === "STOP_BREACHED";
+        var isBuy = t.side === "BUY";
+        var entry = Number(t.entry_price || 0);
+        var ltp = Number(t.last_ltp || entry);
+        var pnlPct = entry > 0 ? ((isBuy ? ltp - entry : entry - ltp) / entry) * 100 : 0;
+        var pnlCls = pnlPct > 0 ? "pos" : pnlPct < 0 ? "neg" : "";
+        var typeChip =
+          t.trade_type === "ACTUAL"
+            ? '<span class="kr-chip kr-chip-actual">ACTUAL</span>'
+            : '<span class="kr-chip kr-chip-paper">PAPER</span>';
+        var trailChip = t.profit_1pct_reached
+          ? '<span class="kr-chip kr-chip-ema9">+1% → EMA9</span>'
+          : '<span class="kr-chip kr-chip-mod">EMA5 / PREV</span>';
+        var breachChip = isBreached ? '<span class="kr-chip kr-chip-breach">STOP BREACHED</span>' : "";
+        return (
+          '<div class="kr-trade-card' + (isBreached ? " is-breached" : "") + '">' +
+          '<div class="kr-trade-top">' +
+          '<div class="kr-trade-badges">' +
+          "<strong>" + esc(t.symbol) + "</strong> " +
+          '<span class="' + (isBuy ? "pos" : "neg") + '">' + esc(t.side) + "</span>" +
+          typeChip + trailChip + breachChip +
+          "</div>" +
+          '<button type="button" class="kr-btn kr-btn-xs" data-kr-close-trade="' + esc(t.id) + '">Close</button>' +
+          "</div>" +
+          '<div class="kr-trade-metrics">' +
+          '<div><span class="kr-tm-lbl">Entry</span><span class="kr-tm-val">' + num(entry, 2) + "</span></div>" +
+          '<div><span class="kr-tm-lbl">LTP (' + (pnlPct >= 0 ? "+" : "") + num(pnlPct, 2) + '%)</span><span class="kr-tm-val ' + pnlCls + '">' + num(ltp, 2) + "</span></div>" +
+          '<div><span class="kr-tm-lbl">Stop (' + esc(t.stop_source || "—") + ')</span><span class="kr-tm-val warn">' + num(t.active_stop, 2) + "</span></div>" +
+          "</div>" +
+          (t.exit_reason ? '<div class="kr-trade-reason">' + esc(t.exit_reason) + "</div>" : "") +
+          "</div>"
+        );
+      })
+      .join("");
+  }
+
+  function detailDrawerHtml(r, isFrozen) {
+    var events = Array.isArray(r.events) ? r.events : [];
+    var isConfirmed = r.stage2_state === "CONFIRMED_BUY" || r.stage2_state === "CONFIRMED_SELL";
+    var hasPaper = r.paper_trade && r.paper_trade.status !== "CLOSED";
+    var hasActual = r.actual_trade && r.actual_trade.status !== "CLOSED";
+
+    var eventsHtml = events.length
+      ? events
+          .map(function (ev) {
+            return (
+              '<div class="kr-event-item">' +
+              "<strong>" + formatIstTime(ev.event_time, true) + "</strong>" +
+              "<span>" + esc(ev.prev_state || "—") + " → <strong>" + esc(ev.new_state) + "</strong></span>" +
+              "<span>Px " + num(ev.price, 2) + " · VWAP " + num(ev.vwap, 2) + " · Vol " + intNum(ev.candle_volume) + "</span>" +
+              "<span>" + esc(ev.reason || "") + "</span>" +
+              "</div>"
+            );
+          })
+          .join("")
+      : '<div class="kr-sub-val">No state transitions recorded yet.</div>';
+
+    var actionsHtml = "";
+    if (isFrozen) {
+      actionsHtml =
+        '<span class="kr-sub-val"><i class="fas fa-lock"></i> New entries disabled after 09:45 AM freeze (existing active trades remain monitored).</span>';
+    } else {
+      actionsHtml =
+        '<button type="button" class="kr-btn kr-btn-xs" data-kr-paper="' + esc(r.symbol) + '"' +
+        (!isConfirmed || hasPaper ? " disabled" : "") +
+        ' title="Track paper trade exit discipline">' +
+        '<i class="fas fa-flask"></i> ' + (hasPaper ? "Paper Active" : "Track Paper Trade") +
+        "</button>" +
+        '<button type="button" class="kr-btn kr-btn-xs kr-btn-primary" data-kr-actual="' + esc(r.symbol) + '"' +
+        (hasActual ? " disabled" : "") +
+        ' title="Record actual broker execution price for exit monitoring">' +
+        '<i class="fas fa-receipt"></i> ' + (hasActual ? "Actual Active" : "Record Actual Execution") +
+        "</button>";
+    }
+
+    var volNote = r.current_1m_vol_forming
+      ? " (forming live)"
+      : r.current_1m_vol_complete
+      ? " (1m candle)"
+      : "";
+
+    return (
+      '<tr class="kr-detail-row"><td colspan="7"><div class="kr-detail-box">' +
+      '<div class="kr-detail-grid">' +
+      '<div class="kr-detail-kv"><span>Contract</span><strong>' + esc(r.fut_symbol || r.symbol) + (r.lot_size ? " · Lot " + intNum(r.lot_size) : "") + "</strong></div>" +
+      '<div class="kr-detail-kv"><span>Stage 1 Rank &amp; Ratio</span><strong>#' + esc(r.stage1_rank || "—") + " · " + (r.qty_ratio_infinite ? "&infin;" : num(r.qty_ratio, 2)) + " (" + (Number(r.pct_change || 0) >= 0 ? "+" : "") + num(r.pct_change, 2) + "%)</strong></div>" +
+      '<div class="kr-detail-kv"><span>9:15 Candle Volume</span><strong>' + intNum(r.first_1m_volume) + "</strong></div>" +
+      '<div class="kr-detail-kv"><span>Current 1m Volume</span><strong>' + intNum(r.current_1m_volume) + volNote + "</strong></div>" +
+      '<div class="kr-detail-kv"><span>Breakout Volume</span><strong>' + intNum(r.breakout_volume) + (r.vol_ratio_prev != null ? " (" + num(r.vol_ratio_prev, 2) + "x prev)" : "") + "</strong></div>" +
+      '<div class="kr-detail-kv"><span>Prev Completed 1m L / H</span><strong>' + num(r.prev_1m_low, 2) + " / " + num(r.prev_1m_high, 2) + "</strong></div>" +
+      '<div class="kr-detail-kv"><span>Stage 1 Bid / Ask Qty</span><strong>' + intNum(r.best_bid_qty) + " / " + intNum(r.best_ask_qty) + "</strong></div>" +
+      '<div class="kr-detail-kv"><span>Signal Timestamp (IST)</span><strong>' + formatIstTime(r.signal_at, true) + "</strong></div>" +
+      "</div>" +
+      (r.stage2_reason ? '<div class="kr-detail-reason">' + esc(r.stage2_reason) + "</div>" : "") +
+      '<div class="kr-events-list">' + eventsHtml + "</div>" +
+      '<div class="kr-detail-actions">' + actionsHtml + "</div>" +
+      "</div></td></tr>"
+    );
+  }
+
+  function renderSideTable(tbodyId, rows, emptyMsg, isFrozen) {
     var tbody = document.getElementById(tbodyId);
     if (!tbody) return;
     if (!rows || !rows.length) {
@@ -157,96 +304,126 @@
     }
     tbody.innerHTML = rows
       .map(function (r, idx) {
-        var pct = Number(r.pct_change || 0);
-        var pctCls = pct > 0 ? "pos" : pct < 0 ? "neg" : "";
-        var ratioText = r.qty_ratio_infinite ? "&infin;" : num(r.qty_ratio, 2);
-        var ratioTitle = r.qty_ratio_infinite
-          ? "One-sided order book (opposite side qty = 0)"
-          : "QTY RATIO = " + num(r.qty_ratio, 2);
-        var readyTime = r.ready_time_hhmm ? esc(r.ready_time_hhmm) : "—";
-        var isInvalid = String(r.signal_stage || "").toUpperCase() === "INVALID";
-        return (
-          '<tr' + (isInvalid ? ' class="kr-row-invalid"' : "") + ">" +
+        var st = String(r.stage2_state || "WAITING").toUpperCase();
+        var isInvalid = st === "INVALIDATED" || st === "FAILED_BREAKOUT";
+        var isOpen = !!state.expanded[r.symbol];
+        var ltp = r.ltp != null ? Number(r.ltp) : null;
+        var vwap = r.vwap != null ? Number(r.vwap) : null;
+        var vwapCls = ltp != null && vwap != null ? (ltp > vwap ? "pos" : ltp < vwap ? "neg" : "") : "";
+        var orText =
+          r.first_1m_low != null && r.first_1m_high != null
+            ? num(r.first_1m_low, 2) + "–" + num(r.first_1m_high, 2)
+            : "—";
+        var boText = r.breakout_level != null ? "BO " + num(r.breakout_level, 2) : "—";
+        var rowCls = isInvalid ? "kr-row-invalid" : r.is_strongest ? "kr-row-strongest" : "";
+        var sigTime = r.signal_at ? formatIstTime(r.signal_at, false) : r.breakout_at ? formatIstTime(r.breakout_at, false) : "—";
+
+        var mainRow =
+          '<tr' + (rowCls ? ' class="' + rowCls + '"' : "") + ">" +
           '<td><div class="kr-sym-cell">' +
-          '<button type="button" class="kr-sym-btn" data-kr-side="' +
-          esc(r.bias) +
-          '" data-kr-idx="' +
-          idx +
-          '" title="Open 1m chart">' +
+          '<button type="button" class="kr-expand-btn' + (isOpen ? " is-open" : "") + '" data-kr-expand="' + esc(r.symbol) + '" title="Toggle Stage 2 details"><i class="fas fa-chevron-right"></i></button>' +
+          '<span class="kr-rank-tag">#' + esc(r.stage1_rank || idx + 1) + "</span>" +
+          '<button type="button" class="kr-sym-btn" data-kr-side="' + esc(r.bias) + '" data-kr-idx="' + idx + '" title="Open 1m FUT chart">' +
           esc(r.symbol) +
           "</button>" +
+          (r.is_strongest ? '<i class="fas fa-star kr-star" title="Strongest confirmed candidate"></i>' : "") +
           sectorBadgeHtml(r) +
           "</div></td>" +
-          '<td class="num kr-ratio" title="' + esc(ratioTitle) + '">' + ratioText + "</td>" +
-          '<td class="num ' + pctCls + '">' + (pct > 0 ? "+" : "") + num(pct, 2) + "%</td>" +
-          "<td>" + stageBadgeHtml(r) + "</td>" +
-          '<td class="num kr-ready-time">' + readyTime + "</td>" +
-          '<td class="num">' + intNum(r.best_bid_qty) + "</td>" +
-          '<td class="num">' + intNum(r.best_ask_qty) + "</td>" +
-          "</tr>"
-        );
+          "<td>" + stage2BadgeHtml(r) + "</td>" +
+          '<td class="num"><div class="kr-cell-stack">' +
+          '<strong class="' + vwapCls + '">' + num(ltp, 2) + "</strong>" +
+          '<span class="kr-sub-val">V ' + num(vwap, 2) + "</span>" +
+          "</div></td>" +
+          '<td class="num"><div class="kr-cell-stack">' +
+          "<span>" + orText + "</span>" +
+          '<span class="kr-sub-val">' + boText + "</span>" +
+          "</div></td>" +
+          '<td class="num"><div class="kr-cell-stack">' +
+          "<span>" + compactVol(r.current_1m_volume) + "</span>" +
+          '<span class="kr-chip-row">' + volChipHtml(r.vol_confirm_status) + accChipHtml(r.acceptance_status) + "</span>" +
+          "</div></td>" +
+          '<td class="num"><div class="kr-cell-stack">' +
+          "<span>" + num(r.ema_5, 2) + "</span>" +
+          '<span class="kr-sub-val">' + num(r.ema_9, 2) + "</span>" +
+          "</div></td>" +
+          '<td class="num kr-ready-time">' + esc(sigTime) + "</td>" +
+          "</tr>";
+
+        return mainRow + (isOpen ? detailDrawerHtml(r, isFrozen) : "");
       })
       .join("");
-
-    tbody.querySelectorAll(".kr-sym-btn").forEach(function (btn) {
-      btn.addEventListener("click", function () {
-        var i = Number(btn.getAttribute("data-kr-idx"));
-        if (isFinite(i) && rows[i]) openSymbolChart(rows[i]);
-      });
-    });
   }
 
-  function formatShortDdMm(isoDate) {
-    if (!isoDate) return "—";
-    var m = String(isoDate).match(/^(\d{4})-(\d{2})-(\d{2})/);
-    if (m) return m[3] + "/" + m[2];
-    return String(isoDate);
+  function findRowBySymbol(sym) {
+    if (!state.payload) return null;
+    var all = (state.payload.bullish || []).concat(state.payload.bearish || []);
+    for (var i = 0; i < all.length; i++) {
+      if (all[i].symbol === sym) return all[i];
+    }
+    return null;
   }
 
   function renderPayload(data) {
     state.payload = data;
     var bull = (data && data.bullish) || [];
     var bear = (data && data.bearish) || [];
-    var upload = data && data.upload;
+    var sess = (data && data.stage2_session) || {};
+    var maxSide = sess.max_per_side || 6;
+    var isFrozen = !!sess.frozen;
 
-    var setText = function (id, txt) {
-      var el = document.getElementById(id);
-      if (el) el.textContent = txt;
-    };
+    var dateFull = document.getElementById("krDateFull");
+    var dateShort = document.getElementById("krDateShort");
+    var td = (data && data.trade_date) || "—";
+    if (dateFull) dateFull.textContent = td;
+    if (dateShort) {
+      var parts = String(td).split("-");
+      dateShort.textContent = parts.length === 3 ? parts[2] + "/" + parts[1] : td;
+    }
 
-    setText("krBullBadgeCount", String(bull.length));
-    setText("krBearBadgeCount", String(bear.length));
-    var td = data && data.trade_date ? data.trade_date : "";
-    setText("krDateFull", td || "—");
-    setText("krDateShort", formatShortDdMm(td));
+    // Prominent 09:45 AM Daily Freeze Banner
+    var fzBanner = document.getElementById("krFreezeBanner");
+    var fzSub = document.getElementById("krFreezeSub");
+    if (fzBanner) {
+      fzBanner.hidden = !isFrozen;
+      if (isFrozen && fzSub) {
+        var fzTime = sess.frozen_at ? formatIstTime(sess.frozen_at, true) + " IST" : "09:45:00 IST";
+        fzSub.textContent =
+          "Frozen at " + fzTime + ". Candidate scanning stopped & final statuses locked. Active trade exit monitoring continues.";
+      }
+    }
 
-    renderSideTable(
-      "krBullBody",
-      bull,
-      upload
-        ? "No stocks matched Bullish criteria (%Chg > 0, Bid Qty > 1,000, Ratio > 20)."
-        : "Upload pre-open CSV via Morning Setup to screen Bullish stocks."
-    );
-    renderSideTable(
-      "krBearBody",
-      bear,
-      upload
-        ? "No stocks matched Bearish criteria (%Chg < 0, Ask Qty > 1,000, Ratio > 20)."
-        : "Upload pre-open CSV via Morning Setup to screen Bearish stocks."
-    );
+    // Selected candidate counts (e.g. Bullish 6/6, Bearish 4/6)
+    var bullBadge = document.getElementById("krBullBadgeCount");
+    var bearBadge = document.getElementById("krBearBadgeCount");
+    var bullPool = document.getElementById("krBullPoolHint");
+    var bearPool = document.getElementById("krBearPoolHint");
+    if (bullBadge) bullBadge.textContent = bull.length + "/" + maxSide;
+    if (bearBadge) bearBadge.textContent = bear.length + "/" + maxSide;
+    if (bullPool) {
+      bullPool.textContent =
+        sess.stage1_total_bullish > bull.length ? "(top " + bull.length + " of " + sess.stage1_total_bullish + " Stage 1)" : "";
+    }
+    if (bearPool) {
+      bearPool.textContent =
+        sess.stage1_total_bearish > bear.length ? "(top " + bear.length + " of " + sess.stage1_total_bearish + " Stage 1)" : "";
+    }
+
+    renderActiveTrades((data && data.active_trades) || []);
+    renderSideTable("krBullBody", bull, "No Bullish stocks selected for Stage 2 today.", isFrozen);
+    renderSideTable("krBearBody", bear, "No Bearish stocks selected for Stage 2 today.", isFrozen);
   }
 
   async function loadLive() {
     try {
       var data = await apiJson("/api/kairos/live", { headers: authHeaders(false) });
-      setBanner("", false);
+      setBanner("");
       renderPayload(data);
-    } catch (e) {
-      setBanner(e.message || "Failed to load Kairos live data", true);
+    } catch (err) {
+      setBanner(err.message || "Failed to load Kairos live data", true);
     }
   }
 
-  async function manualRefresh() {
+  async function refreshNow() {
     var btn = document.getElementById("krRefreshBtn");
     if (btn) btn.disabled = true;
     try {
@@ -254,180 +431,286 @@
         method: "POST",
         headers: authHeaders(false),
       });
-      setBanner("", false);
+      setBanner("");
       renderPayload(data);
-    } catch (e) {
-      setBanner(e.message || "Refresh failed", true);
+    } catch (err) {
+      setBanner(err.message || "Refresh failed", true);
     } finally {
       if (btn) btn.disabled = false;
     }
   }
 
-  /* Morning Setup Modal */
-  function openModal() {
-    var modal = document.getElementById("krSetupModal");
-    var err = document.getElementById("krUploadError");
-    var st = document.getElementById("krUploadStatus");
-    if (err) err.hidden = true;
-    if (st) st.hidden = true;
+  async function startPaperTrade(symbol) {
+    try {
+      await apiJson("/api/kairos/trades/paper", {
+        method: "POST",
+        headers: authHeaders(true),
+        body: JSON.stringify({
+          symbol: symbol,
+          trade_date: state.payload && state.payload.trade_date,
+        }),
+      });
+      setBanner("Paper trade exit monitor started for " + symbol + ".", false);
+      await loadLive();
+    } catch (err) {
+      setBanner(err.message || "Could not start paper trade", true);
+    }
+  }
+
+  function openActualModal(row) {
+    state.actualModalRow = row;
+    var modal = document.getElementById("krActualTradeModal");
+    var sub = document.getElementById("krActualModalSub");
+    var px = document.getElementById("krActualPrice");
+    var qty = document.getElementById("krActualQty");
+    var oid = document.getElementById("krActualOrderId");
+    var err = document.getElementById("krActualError");
+    if (sub) {
+      sub.textContent =
+        row.symbol + " (" + (row.bias === "BULLISH" ? "BUY" : "SELL") + ") — Enter actual broker execution price for monotonic EMA5/EMA9 exit monitoring.";
+    }
+    if (px) px.value = row.ltp != null ? Number(row.ltp).toFixed(2) : "";
+    if (qty) qty.value = row.lot_size ? String(row.lot_size) : "";
+    if (oid) oid.value = "";
+    if (err) {
+      err.hidden = true;
+      err.textContent = "";
+    }
     if (modal) modal.hidden = false;
   }
 
-  function closeModal() {
+  function closeActualModal() {
+    var modal = document.getElementById("krActualTradeModal");
+    if (modal) modal.hidden = true;
+    state.actualModalRow = null;
+  }
+
+  async function submitActualTrade() {
+    if (!state.actualModalRow) return;
+    var err = document.getElementById("krActualError");
+    var px = Number((document.getElementById("krActualPrice") || {}).value || 0);
+    var qty = Number((document.getElementById("krActualQty") || {}).value || 0);
+    var oid = ((document.getElementById("krActualOrderId") || {}).value || "").trim();
+    if (!isFinite(px) || px <= 0) {
+      if (err) {
+        err.hidden = false;
+        err.textContent = "Enter a valid positive broker execution price.";
+      }
+      return;
+    }
+    try {
+      await apiJson("/api/kairos/trades/actual", {
+        method: "POST",
+        headers: authHeaders(true),
+        body: JSON.stringify({
+          symbol: state.actualModalRow.symbol,
+          trade_date: state.payload && state.payload.trade_date,
+          entry_price: px,
+          quantity: qty > 0 ? Math.round(qty) : null,
+          broker_order_id: oid || null,
+        }),
+      });
+      closeActualModal();
+      setBanner("Actual trade exit monitor started for " + state.actualModalRow.symbol + " @ " + px.toFixed(2) + ".", false);
+      await loadLive();
+    } catch (e) {
+      if (err) {
+        err.hidden = false;
+        err.textContent = e.message || "Failed to start actual trade monitor";
+      }
+    }
+  }
+
+  async function closeTrackedTrade(tradeId) {
+    try {
+      await apiJson("/api/kairos/trades/" + encodeURIComponent(tradeId) + "/close", {
+        method: "POST",
+        headers: authHeaders(true),
+        body: JSON.stringify({ exit_reason: "MANUAL_CLOSE" }),
+      });
+      await loadLive();
+    } catch (err) {
+      setBanner(err.message || "Could not close tracked trade", true);
+    }
+  }
+
+  /* Morning Setup modal (Stage 1 — untouched) */
+  function openSetupModal() {
+    var modal = document.getElementById("krSetupModal");
+    if (!modal) return;
+    state.selectedFile = null;
+    var inp = document.getElementById("krCsvInput");
+    if (inp) inp.value = "";
+    var lbl = document.getElementById("krFileLabel");
+    if (lbl) lbl.textContent = "Required columns: SYMBOL, PREV. CLOSE, BEST BID QTY, BEST ASK QTY, %CHANGE";
+    var sub = document.getElementById("krUploadSubmit");
+    if (sub) sub.disabled = true;
+    var st = document.getElementById("krUploadStatus");
+    if (st) { st.hidden = true; st.textContent = ""; }
+    var er = document.getElementById("krUploadError");
+    if (er) { er.hidden = true; er.textContent = ""; }
+    modal.hidden = false;
+  }
+
+  function closeSetupModal() {
+    if (state.uploading) return;
     var modal = document.getElementById("krSetupModal");
     if (modal) modal.hidden = true;
   }
 
-  function setSelectedFile(file) {
-    state.selectedFile = file || null;
-    var label = document.getElementById("krFileLabel");
-    var btn = document.getElementById("krUploadBtn");
-    var err = document.getElementById("krUploadError");
-    if (err) err.hidden = true;
-    if (file) {
-      if (label) {
-        label.textContent = file.name + " (" + Math.max(1, Math.round(file.size / 1024)) + " KB)";
-      }
-      if (btn) btn.disabled = false;
-    } else {
-      if (label) {
-        label.textContent = "Required columns: SYMBOL, PREV. CLOSE, BEST BID QTY, BEST ASK QTY, %CHANGE";
-      }
-      if (btn) btn.disabled = true;
-    }
+  function pickFile(file) {
+    if (!file) return;
+    state.selectedFile = file;
+    var lbl = document.getElementById("krFileLabel");
+    if (lbl) lbl.textContent = "Selected: " + file.name + " (" + Math.max(1, Math.round(file.size / 1024)) + " KB)";
+    var sub = document.getElementById("krUploadSubmit");
+    if (sub) sub.disabled = false;
+    var er = document.getElementById("krUploadError");
+    if (er) { er.hidden = true; er.textContent = ""; }
   }
 
-  async function submitCsvUpload(fileToUpload) {
-    var file = fileToUpload || state.selectedFile;
-    if (!file || state.uploading) return;
+  async function uploadSelectedFile() {
+    if (!state.selectedFile || state.uploading) return;
     state.uploading = true;
-    var btn = document.getElementById("krUploadBtn");
-    var err = document.getElementById("krUploadError");
+    var sub = document.getElementById("krUploadSubmit");
     var st = document.getElementById("krUploadStatus");
-    if (btn) btn.disabled = true;
-    if (err) err.hidden = true;
+    var er = document.getElementById("krUploadError");
+    if (sub) sub.disabled = true;
+    if (er) { er.hidden = true; er.textContent = ""; }
     if (st) {
       st.hidden = false;
-      st.textContent = "Uploading " + file.name + " and processing pre-open data…";
+      st.textContent = "Uploading CSV, screening Stage 1, selecting top 6/side, and arming NSE_FO Futures WS…";
     }
     try {
       var fd = new FormData();
-      fd.append("file", file, file.name);
+      fd.append("file", state.selectedFile);
       var data = await apiJson("/api/kairos/upload", {
         method: "POST",
         headers: authHeaders(false),
         body: fd,
       });
       renderPayload(data);
-      var up = (data.upload_result && data.upload_result.upload) || data.upload || {};
-      var wsArm = (data.upload_result && data.upload_result.ws_arm) || {};
-      var msg =
-        "Processed " +
-        (up.total_rows || 0) +
-        " symbols → " +
-        (up.bullish_count || 0) +
-        " Bullish, " +
-        (up.bearish_count || 0) +
-        " Bearish. Upstox WS priority keys armed: " +
-        (wsArm.keys || 0) +
-        ".";
+      var ur = (data && data.upload_result) || {};
+      var up = ur.upload || {};
+      var ws = ur.ws_arm || {};
       if (st) {
-        st.hidden = false;
-        st.textContent = msg;
+        st.textContent =
+          "Uploaded " + intNum(up.total_rows) + " rows (" +
+          intNum(up.bullish_count) + " Bullish, " + intNum(up.bearish_count) +
+          " Bearish Stage 1). Stage 2 armed " + intNum(ws.keys) + " NSE_FO FUT keys.";
       }
-      setBanner(msg, false);
-      setSelectedFile(null);
-      var inp = document.getElementById("krCsvInput");
-      if (inp) inp.value = "";
-      setTimeout(closeModal, 900);
-    } catch (e) {
-      if (st) st.hidden = true;
-      if (err) {
-        err.hidden = false;
-        err.textContent = e.message || "CSV upload failed";
-      }
-    } finally {
+      setTimeout(function () {
+        state.uploading = false;
+        closeSetupModal();
+      }, 900);
+    } catch (err) {
       state.uploading = false;
-      if (btn) btn.disabled = !state.selectedFile;
+      if (st) st.hidden = true;
+      if (er) {
+        er.hidden = false;
+        er.textContent = err.message || "CSV upload failed";
+      }
+      if (sub) sub.disabled = false;
     }
   }
 
-  function bind() {
+  function wireEvents() {
     var setupBtn = document.getElementById("krMorningSetupBtn");
-    if (setupBtn) setupBtn.addEventListener("click", openModal);
+    if (setupBtn) setupBtn.addEventListener("click", openSetupModal);
+
+    var refreshBtn = document.getElementById("krRefreshBtn");
+    if (refreshBtn) refreshBtn.addEventListener("click", refreshNow);
 
     var closeBtn = document.getElementById("krSetupClose");
-    if (closeBtn) closeBtn.addEventListener("click", closeModal);
     var cancelBtn = document.getElementById("krSetupCancel");
-    if (cancelBtn) cancelBtn.addEventListener("click", closeModal);
+    if (closeBtn) closeBtn.addEventListener("click", closeSetupModal);
+    if (cancelBtn) cancelBtn.addEventListener("click", closeSetupModal);
 
     var modal = document.getElementById("krSetupModal");
     if (modal) {
-      modal.addEventListener("click", function (ev) {
-        if (ev.target === modal) closeModal();
+      modal.addEventListener("click", function (e) {
+        if (e.target === modal) closeSetupModal();
       });
     }
 
-    var refreshBtn = document.getElementById("krRefreshBtn");
-    if (refreshBtn) refreshBtn.addEventListener("click", manualRefresh);
+    var actualClose = document.getElementById("krActualClose");
+    var actualCancel = document.getElementById("krActualCancel");
+    var actualSubmit = document.getElementById("krActualSubmit");
+    if (actualClose) actualClose.addEventListener("click", closeActualModal);
+    if (actualCancel) actualCancel.addEventListener("click", closeActualModal);
+    if (actualSubmit) actualSubmit.addEventListener("click", submitActualTrade);
 
-    var dz = document.getElementById("krDropzone");
+    var drop = document.getElementById("krDropzone");
     var inp = document.getElementById("krCsvInput");
-    if (dz && inp) {
-      dz.addEventListener("click", function () {
-        inp.click();
+    if (drop && inp) {
+      drop.addEventListener("click", function () { inp.click(); });
+      drop.addEventListener("keydown", function (e) {
+        if (e.key === "Enter" || e.key === " ") { e.preventDefault(); inp.click(); }
       });
-      dz.addEventListener("keydown", function (ev) {
-        if (ev.key === "Enter" || ev.key === " ") {
-          ev.preventDefault();
-          inp.click();
-        }
-      });
-      dz.addEventListener("dragover", function (ev) {
-        ev.preventDefault();
-        dz.classList.add("is-dragover");
-      });
-      dz.addEventListener("dragleave", function () {
-        dz.classList.remove("is-dragover");
-      });
-      dz.addEventListener("drop", function (ev) {
-        ev.preventDefault();
-        dz.classList.remove("is-dragover");
-        var files = ev.dataTransfer && ev.dataTransfer.files;
-        if (files && files[0]) {
-          setSelectedFile(files[0]);
-          // Start processing immediately upon drop.
-          submitCsvUpload(files[0]);
-        }
+      drop.addEventListener("dragover", function (e) { e.preventDefault(); drop.classList.add("is-dragover"); });
+      drop.addEventListener("dragleave", function () { drop.classList.remove("is-dragover"); });
+      drop.addEventListener("drop", function (e) {
+        e.preventDefault();
+        drop.classList.remove("is-dragover");
+        if (e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0]) pickFile(e.dataTransfer.files[0]);
       });
       inp.addEventListener("change", function () {
-        var f = inp.files && inp.files[0];
-        if (f) {
-          setSelectedFile(f);
-          // Start processing immediately upon file selection.
-          submitCsvUpload(f);
-        }
+        if (inp.files && inp.files[0]) pickFile(inp.files[0]);
       });
     }
 
-    var uploadBtn = document.getElementById("krUploadBtn");
-    if (uploadBtn) {
-      uploadBtn.addEventListener("click", function () {
-        submitCsvUpload();
-      });
-    }
+    var uploadBtn = document.getElementById("krUploadSubmit");
+    if (uploadBtn) uploadBtn.addEventListener("click", uploadSelectedFile);
 
-    document.addEventListener("keydown", function (ev) {
-      if (ev.key === "Escape") closeModal();
+    // Delegated clicks for symbol chart, expand drawer, paper/actual trade actions, and close trade.
+    document.addEventListener("click", function (e) {
+      var symBtn = e.target && e.target.closest ? e.target.closest(".kr-sym-btn") : null;
+      if (symBtn && state.payload) {
+        var side = symBtn.getAttribute("data-kr-side");
+        var idx = parseInt(symBtn.getAttribute("data-kr-idx"), 10);
+        var list = side === "BULLISH" ? state.payload.bullish : state.payload.bearish;
+        if (list && list[idx]) openSymbolChart(list[idx]);
+        return;
+      }
+
+      var expBtn = e.target && e.target.closest ? e.target.closest("[data-kr-expand]") : null;
+      if (expBtn && state.payload) {
+        var sym = expBtn.getAttribute("data-kr-expand");
+        state.expanded[sym] = !state.expanded[sym];
+        renderPayload(state.payload);
+        return;
+      }
+
+      var paperBtn = e.target && e.target.closest ? e.target.closest("[data-kr-paper]") : null;
+      if (paperBtn && !paperBtn.disabled) {
+        startPaperTrade(paperBtn.getAttribute("data-kr-paper"));
+        return;
+      }
+
+      var actualBtn = e.target && e.target.closest ? e.target.closest("[data-kr-actual]") : null;
+      if (actualBtn && !actualBtn.disabled) {
+        var row = findRowBySymbol(actualBtn.getAttribute("data-kr-actual"));
+        if (row) openActualModal(row);
+        return;
+      }
+
+      var closeTrBtn = e.target && e.target.closest ? e.target.closest("[data-kr-close-trade]") : null;
+      if (closeTrBtn) {
+        closeTrackedTrade(closeTrBtn.getAttribute("data-kr-close-trade"));
+      }
     });
+  }
 
+  function startPolling() {
+    if (state.pollTimer) clearInterval(state.pollTimer);
+    state.pollTimer = setInterval(function () {
+      if (document.visibilityState === "visible") loadLive();
+    }, 5000);
+  }
+
+  document.addEventListener("DOMContentLoaded", function () {
+    wireEvents();
     loadLive();
-    state.pollTimer = setInterval(loadLive, 10000);
-  }
-
-  if (document.readyState === "loading") {
-    document.addEventListener("DOMContentLoaded", bind);
-  } else {
-    bind();
-  }
+    startPolling();
+  });
 })();

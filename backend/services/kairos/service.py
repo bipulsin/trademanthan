@@ -1,4 +1,7 @@
-"""Core orchestration for TWCTO Kairos (CSV upload, priority WS, 1m momentum, sector badges)."""
+"""Core orchestration for TWCTO Kairos Stage 2 (NSE_FO Futures, top-6 limit, 09:45 freeze, monotonic exit monitor).
+
+Stage 1 (CSV parsing, pre-open filtering, ranking) is untouched and never modified here.
+"""
 
 from __future__ import annotations
 
@@ -15,22 +18,52 @@ from backend.database import SessionLocal
 from backend.services.kairos.config import (
     BIAS_BEARISH,
     BIAS_BULLISH,
+    MAX_STAGE2_CANDIDATES_PER_SIDE,
     PRIORITY_LOCK_END_HHMM,
     PRIORITY_PROVIDER_NAME,
-    STAGE_ARMED,
-    STAGE_INVALID,
-    STAGE_READY_BUY,
-    STAGE_READY_SELL,
+    S2_AWAITING_STATES,
+    S2_BREAKOUT_DETECTED,
+    S2_CONFIRMED_BUY,
+    S2_CONFIRMED_SELL,
+    S2_CONFIRMED_STATES,
+    S2_FAILED_BREAKOUT,
+    S2_INVALIDATED,
+    S2_VOLUME_CONFIRMED,
+    S2_WAITING,
+    STAGE2_FREEZE_HHMM,
+    TRADE_STATUS_ACTIVE,
+    TRADE_STATUS_STOP_BREACHED,
+    TRADE_TYPE_ACTUAL,
+    TRADE_TYPE_PAPER,
 )
 from backend.services.kairos.csv_processor import parse_preopen_csv
-from backend.services.kairos.engine import evaluate_1m_momentum
+from backend.services.kairos.engine import (
+    _normalize_closed_1m_bars,
+    compute_ema_series,
+    compute_monotonic_stop,
+    evaluate_stage2,
+    evaluate_trade_intrabar_tick,
+    select_stage2_candidates_from_rows,
+    update_trade_on_completed_bar,
+)
 from backend.services.kairos.persistence import (
+    close_kairos_trade,
+    create_kairos_trade,
     ensure_tables,
+    get_kairos_trade,
     get_latest_trade_date,
     get_latest_upload,
+    get_stage2_session,
+    list_kairos_trades,
+    list_stage2_events,
     list_stocks_for_date,
+    mark_stage2_selection,
+    persist_stage2_freeze,
+    record_stage2_events,
     save_upload_batch,
+    update_kairos_trade_state,
     update_stock_live_states,
+    upsert_stage2_session,
 )
 
 logger = logging.getLogger(__name__)
@@ -39,6 +72,11 @@ IST = pytz.timezone("Asia/Kolkata")
 _cycle_lock = threading.Lock()
 _last_cycle: Dict[str, Any] = {"at": None, "ok": None, "error": None, "evaluated": 0}
 _last_ws_arm: Dict[str, Any] = {"at": None, "ok": None, "keys": 0, "priority_lock": False}
+
+# In-memory cache of ACTIVE trades indexed by normalized fut_instrument_key for sub-second intrabar checks.
+_ACTIVE_TRADES_LOCK = threading.Lock()
+_ACTIVE_TRADES_BY_IK: Dict[str, List[Dict[str, Any]]] = {}
+_ACTIVE_TRADES_LOADED_DATE: Optional[date] = None
 
 
 def _now_ist() -> datetime:
@@ -54,6 +92,21 @@ def _normalize_ik(raw: Optional[str]) -> Optional[str]:
     return s or None
 
 
+def _is_at_or_past_freeze_cutoff(session_date: date, now_ist: datetime) -> bool:
+    """True when ``now_ist`` has reached or passed 09:45:00 IST for ``session_date``."""
+    cutoff = IST.localize(
+        datetime(
+            session_date.year,
+            session_date.month,
+            session_date.day,
+            STAGE2_FREEZE_HHMM[0],
+            STAGE2_FREEZE_HHMM[1],
+            0,
+        )
+    )
+    return now_ist >= cutoff
+
+
 def _upstox_service():
     from backend.services.upstox_service import UpstoxService
 
@@ -66,13 +119,11 @@ def _upstox_service():
 
 
 def resolve_equity_keys(symbols: Iterable[str]) -> Dict[str, Optional[str]]:
-    """Resolve NSE equity Upstox instrument keys (NSE_EQ|INE...) for symbols."""
+    """Resolve NSE equity Upstox instrument keys (preserved for Stage 1 compatibility)."""
     uniq = sorted({str(s or "").strip().upper() for s in symbols if str(s or "").strip()})
     if not uniq:
         return {}
     out: Dict[str, Optional[str]] = {}
-
-    # 1. Fast lookup from arbitrage_master when available.
     try:
         db = SessionLocal()
         try:
@@ -97,19 +148,36 @@ def resolve_equity_keys(symbols: Iterable[str]) -> Dict[str, Optional[str]]:
     except Exception:
         logger.debug("kairos arbitrage_master eq lookup skipped", exc_info=True)
 
-    # 2. Resolve any remaining symbols via UpstoxService / ISIN / instruments_downloader.
     missing = [s for s in uniq if s not in out]
     if missing:
         ux = _upstox_service()
         for sym in missing:
             try:
                 ik = _normalize_ik(ux.get_instrument_key(sym))
-                if ik and "|" in ik:
-                    out[sym] = ik
-                else:
-                    out[sym] = None
+                out[sym] = ik if (ik and "|" in ik) else None
             except Exception:
                 out[sym] = None
+    return out
+
+
+def resolve_futures_contracts(symbols: Iterable[str]) -> Dict[str, Dict[str, Any]]:
+    """Resolve active near-month NSE_FO FUT contracts for NSE F&O symbols."""
+    from backend.services.chart_instrument_resolver import resolve_chart_instrument
+
+    uniq = sorted({str(s or "").strip().upper() for s in symbols if str(s or "").strip()})
+    out: Dict[str, Dict[str, Any]] = {}
+    for sym in uniq:
+        try:
+            meta = resolve_chart_instrument(sym, "FUT", exchange="NSE")
+            ik = _normalize_ik(meta.get("instrument_key"))
+            if ik and ik.upper().startswith("NSE_FO|"):
+                out[sym] = {
+                    "fut_instrument_key": ik,
+                    "fut_symbol": meta.get("display_symbol") or f"{sym} FUT",
+                    "lot_size": meta.get("lot_size"),
+                }
+        except Exception:
+            logger.debug("kairos FUT resolution skipped for %s (not an active NSE_FO FUT)", sym)
     return out
 
 
@@ -158,60 +226,129 @@ def _priority_lock_seconds(now: datetime) -> float:
     return 0.0
 
 
+# ---------------------------------------------------------------------------
+# Stage 2 Candidate Selection (Max 6 Bullish + Max 6 Bearish, No Replacements)
+# ---------------------------------------------------------------------------
+
+def ensure_stage2_selection(trade_date: date) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
+    """Ensure top-6 Bullish & top-6 Bearish candidates are selected once per trade_date.
+
+    - Never replaces invalidated candidates.
+    - Never modifies selection once a session is frozen.
+    """
+    ensure_tables()
+    session = get_stage2_session(trade_date)
+    selected = list_stocks_for_date(trade_date, filtered_only=True, stage2_selected_only=True)
+
+    # If already frozen or already selected for this date, return as-is (no replacements!).
+    if session and session.get("frozen"):
+        return selected, session
+    if selected:
+        if session is None:
+            bull_n = sum(1 for r in selected if r.get("bias") == BIAS_BULLISH)
+            bear_n = sum(1 for r in selected if r.get("bias") == BIAS_BEARISH)
+            session = upsert_stage2_session(
+                trade_date,
+                selected_bullish_count=bull_n,
+                selected_bearish_count=bear_n,
+                max_per_side=MAX_STAGE2_CANDIDATES_PER_SIDE,
+            )
+        return selected, session
+
+    # First-time selection from existing Stage 1 shortlisted records.
+    all_filtered = list_stocks_for_date(trade_date, filtered_only=True)
+    if not all_filtered:
+        sess = upsert_stage2_session(
+            trade_date,
+            selected_bullish_count=0,
+            selected_bearish_count=0,
+            max_per_side=MAX_STAGE2_CANDIDATES_PER_SIDE,
+        )
+        return [], sess
+
+    bulls, bears = select_stage2_candidates_from_rows(
+        all_filtered, max_per_side=MAX_STAGE2_CANDIDATES_PER_SIDE
+    )
+    chosen = bulls + bears
+    fut_map = resolve_futures_contracts(r["symbol"] for r in chosen)
+    for r in chosen:
+        fm = fut_map.get(r["symbol"]) or {}
+        r["fut_instrument_key"] = fm.get("fut_instrument_key") or r.get("fut_instrument_key")
+        r["fut_symbol"] = fm.get("fut_symbol") or r.get("fut_symbol")
+        r["lot_size"] = fm.get("lot_size") or r.get("lot_size")
+
+    mark_stage2_selection(trade_date, chosen)
+    session = upsert_stage2_session(
+        trade_date,
+        selected_bullish_count=len(bulls),
+        selected_bearish_count=len(bears),
+        max_per_side=MAX_STAGE2_CANDIDATES_PER_SIDE,
+    )
+    return list_stocks_for_date(trade_date, filtered_only=True, stage2_selected_only=True), session
+
+
+# ---------------------------------------------------------------------------
+# Priority Upstox WebSocket Arming (NSE_FO Futures + Post-Freeze Active Trades)
+# ---------------------------------------------------------------------------
+
 def arm_kairos_ws(
     *,
     trade_date: Optional[date] = None,
     force_lock_sec: Optional[float] = None,
 ) -> Dict[str, Any]:
-    """Arm Upstox WS with top priority (index 0 of chunk 0) for Kairos filtered symbols."""
+    """Subscribe Stage 2 NSE_FO FUT keys (and any active-trade FUT keys post-freeze) at top priority.
+
+    WebSocket reconnection NEVER reactivates or unfreezes a frozen Stage 2 session.
+    """
     ensure_tables()
     td = trade_date or _today_ist()
-    all_rows = list_stocks_for_date(td, filtered_only=True)
-    # Exclude INVALID symbols from WS data pull.
-    rows = [r for r in all_rows if r.get("signal_stage") != STAGE_INVALID]
-    if not rows:
-        try:
-            from backend.services.upstox_market_feed import clear_feed_provider_keys
-
-            clear_feed_provider_keys(PRIORITY_PROVIDER_NAME)
-        except Exception:
-            pass
-        info = {
-            "ok": True,
-            "trade_date": td.isoformat(),
-            "keys": 0,
-            "priority_lock": False,
-            "reason": "no active (non-invalid) bullish/bearish symbols for date",
-            "at": _now_ist().isoformat(),
-        }
-        _last_ws_arm.update(info)
-        return info
-
-    # Ensure every filtered symbol has a resolved equity instrument key.
-    missing_syms = [r["symbol"] for r in rows if not r.get("instrument_key")]
-    resolved = resolve_equity_keys(missing_syms) if missing_syms else {}
-    if resolved:
-        updates = [
-            {
-                "symbol": sym,
-                "instrument_key": ik,
-                "sector_badge": next((r.get("sector_badge") for r in rows if r["symbol"] == sym), None),
-                "sector_label": next((r.get("sector_label") for r in rows if r["symbol"] == sym), None),
-            }
-            for sym, ik in resolved.items()
-            if ik
-        ]
-        if updates:
-            update_stock_live_states(td, updates)
+    now = _now_ist()
+    selected, session = ensure_stage2_selection(td)
+    is_frozen = bool(session and session.get("frozen"))
 
     keys: List[str] = []
-    for r in rows:
-        ik = _normalize_ik(r.get("instrument_key") or resolved.get(r["symbol"]))
-        if ik and ik not in keys:
-            keys.append(ik)
+    if is_frozen:
+        # Post-09:45 freeze: keep ONLY active trade FUT keys subscribed for intrabar exit monitoring.
+        active_trades = list_kairos_trades(td, active_only=True)
+        for tr in active_trades:
+            ik = _normalize_ik(tr.get("fut_instrument_key"))
+            if ik and ik not in keys:
+                keys.append(ik)
+    else:
+        # Resolve any missing FUT keys on selected candidates.
+        missing_syms = [r["symbol"] for r in selected if not r.get("fut_instrument_key")]
+        fut_map = resolve_futures_contracts(missing_syms) if missing_syms else {}
+        if fut_map:
+            update_stock_live_states(
+                td,
+                [
+                    {
+                        "symbol": sym,
+                        "fut_instrument_key": fm["fut_instrument_key"],
+                        "fut_symbol": fm["fut_symbol"],
+                        "lot_size": fm.get("lot_size"),
+                    }
+                    for sym, fm in fut_map.items()
+                ],
+            )
+        for r in selected:
+            if r.get("stage2_state") == S2_INVALIDATED:
+                continue
+            fm = fut_map.get(r["symbol"]) or {}
+            ik = _normalize_ik(r.get("fut_instrument_key") or fm.get("fut_instrument_key"))
+            if ik and ik not in keys:
+                keys.append(ik)
+        # Always include active trade FUT keys too.
+        for tr in list_kairos_trades(td, active_only=True):
+            ik = _normalize_ik(tr.get("fut_instrument_key"))
+            if ik and ik not in keys:
+                keys.append(ik)
 
-    now = _now_ist()
-    lock_sec = float(force_lock_sec) if force_lock_sec is not None else _priority_lock_seconds(now)
+    lock_sec = (
+        0.0
+        if is_frozen
+        else (float(force_lock_sec) if force_lock_sec is not None else _priority_lock_seconds(now))
+    )
 
     from backend.services.upstox_market_feed import set_priority_feed_provider_keys
 
@@ -224,6 +361,7 @@ def arm_kairos_ws(
         "ok": bool(res.get("ok")),
         "trade_date": td.isoformat(),
         "keys": len(keys),
+        "frozen": is_frozen,
         "total_subscribed": res.get("total_subscribed"),
         "priority_lock": bool(res.get("priority_lock")),
         "lock_sec": round(lock_sec, 1),
@@ -247,8 +385,12 @@ def disarm_kairos_ws() -> None:
         logger.debug("kairos disarm_kairos_ws failed", exc_info=True)
 
 
+# ---------------------------------------------------------------------------
+# Candle Loading & Merging (WS I1 / Memory / DB + V3 REST Fallback)
+# ---------------------------------------------------------------------------
+
 def _fetch_ws_1m_from_db(instrument_keys: List[str], session_date: date) -> Dict[str, List[Dict[str, Any]]]:
-    """Bulk-load today's WS 1m candles from upstox_ws_intraday_1m for all Kairos keys."""
+    """Bulk-load today's WS 1m candles from upstox_ws_intraday_1m for all Kairos FUT keys."""
     if not instrument_keys:
         return {}
     start = IST.localize(datetime(session_date.year, session_date.month, session_date.day, 9, 15, 0))
@@ -259,7 +401,7 @@ def _fetch_ws_1m_from_db(instrument_keys: List[str], session_date: date) -> Dict
         rows = db.execute(
             text(
                 """
-                SELECT instrument_key, candle_time AS timestamp, open, high, low, close, volume
+                SELECT instrument_key, candle_time AS timestamp, open, high, low, close, volume, candle_source
                 FROM upstox_ws_intraday_1m
                 WHERE instrument_key = ANY(:iks)
                   AND candle_time >= :start
@@ -285,10 +427,15 @@ def _merge_1m_candles(
     db_bars: List[Dict[str, Any]],
     rest_bars: List[Dict[str, Any]],
 ) -> List[Dict[str, Any]]:
-    """Merge 1m bars with WS memory taking precedence over DB and REST fallback."""
+    """Merge 1m bars preserving official individual exchange candle volume (V3 REST / WS I1).
+
+    REST V3 ``minutes/1`` and WS ``i1`` carry exact exchange individual 1m candle volumes;
+    tick-sampled ``ltp_ltq`` bars only fill when official volume is unavailable.
+    """
     merged: Dict[datetime, Dict[str, Any]] = {}
-    for source_list in (rest_bars, db_bars, mem_bars):
-        for bar in source_list or []:
+
+    def _ingest(bars: List[Dict[str, Any]], priority: int) -> None:
+        for bar in bars or []:
             ts = bar.get("timestamp")
             if isinstance(ts, str):
                 try:
@@ -301,15 +448,40 @@ def _merge_1m_candles(
             else:
                 continue
             ms = ts.replace(second=0, microsecond=0)
-            merged[ms] = {
-                "timestamp": ms,
-                "open": bar.get("open"),
-                "high": bar.get("high"),
-                "low": bar.get("low"),
-                "close": bar.get("close"),
-                "volume": bar.get("volume"),
-            }
-    return [merged[k] for k in sorted(merged.keys())]
+            src = str(bar.get("source") or bar.get("candle_source") or "").lower()
+            is_official_vol = priority == 3 or src in ("i1", "ws_i1", "rest_v3")
+            existing = merged.get(ms)
+            if existing is None:
+                merged[ms] = {
+                    "timestamp": ms,
+                    "open": bar.get("open"),
+                    "high": bar.get("high"),
+                    "low": bar.get("low"),
+                    "close": bar.get("close"),
+                    "volume": bar.get("volume"),
+                    "_official_vol": is_official_vol,
+                }
+            else:
+                # Prefer official exchange volume (REST V3 or WS I1) over tick-sampled ltq.
+                if is_official_vol and bar.get("volume") is not None:
+                    existing["volume"] = bar.get("volume")
+                    existing["_official_vol"] = True
+                elif not existing.get("_official_vol") and bar.get("volume") is not None:
+                    existing["volume"] = bar.get("volume")
+                # Keep freshest OHLC from higher priority or official REST.
+                if is_official_vol or priority >= 2:
+                    existing["open"] = bar.get("open") or existing["open"]
+                    existing["high"] = bar.get("high") or existing["high"]
+                    existing["low"] = bar.get("low") or existing["low"]
+                    existing["close"] = bar.get("close") or existing["close"]
+
+    _ingest(db_bars, priority=1)
+    _ingest(mem_bars, priority=2)
+    _ingest(rest_bars, priority=3)
+    return [
+        {k: v for k, v in merged[m].items() if not k.startswith("_")}
+        for m in sorted(merged.keys())
+    ]
 
 
 def _needs_rest_1m_fallback(
@@ -318,9 +490,8 @@ def _needs_rest_1m_fallback(
     session_date: date,
     now_ist: datetime,
 ) -> bool:
-    """True if market is past 09:16 and WS bars lack the 09:15 bar or recent bars."""
+    """True if market is past 09:16 and WS bars lack the 09:15 bar, official volumes, or recent bars."""
     if session_date < now_ist.date():
-        # Historical/replay date: fetch from REST if WS DB has no 09:15 bar.
         return not any(
             b["timestamp"].hour == 9 and b["timestamp"].minute == 15 for b in ws_bars
         )
@@ -329,7 +500,6 @@ def _needs_rest_1m_fallback(
     has_0915 = any(b["timestamp"].hour == 9 and b["timestamp"].minute == 15 for b in ws_bars)
     if not has_0915:
         return True
-    # Check if latest WS bar is lagging more than 2 minutes during market hours.
     if (now_ist.hour, now_ist.minute) <= (15, 31) and ws_bars:
         last_ms = ws_bars[-1]["timestamp"]
         if (now_ist - last_ms) > timedelta(minutes=2, seconds=30):
@@ -337,145 +507,473 @@ def _needs_rest_1m_fallback(
     return False
 
 
+# ---------------------------------------------------------------------------
+# Active Trade Cache & Intrabar Stop Monitor (Continues AFTER 09:45 Freeze!)
+# ---------------------------------------------------------------------------
+
+def sync_active_trades_cache(trade_date: Optional[date] = None) -> int:
+    """Reload ACTIVE PAPER/ACTUAL trades from PostgreSQL into fast in-memory tick cache."""
+    global _ACTIVE_TRADES_LOADED_DATE
+    td = trade_date or _today_ist()
+    try:
+        trades = list_kairos_trades(td, active_only=True)
+    except Exception:
+        logger.debug("kairos sync_active_trades_cache failed", exc_info=True)
+        return 0
+    by_ik: Dict[str, List[Dict[str, Any]]] = {}
+    for tr in trades:
+        ik = _normalize_ik(tr.get("fut_instrument_key"))
+        if not ik:
+            continue
+        by_ik.setdefault(ik, []).append(tr)
+    with _ACTIVE_TRADES_LOCK:
+        _ACTIVE_TRADES_BY_IK.clear()
+        _ACTIVE_TRADES_BY_IK.update(by_ik)
+        _ACTIVE_TRADES_LOADED_DATE = td
+    return len(trades)
+
+
+def on_kairos_ltp_tick(
+    instrument_key: str,
+    *,
+    ltp: float,
+    now: Optional[datetime] = None,
+) -> int:
+    """Sub-second intrabar exit monitor callback invoked from Upstox WebSocket.
+
+    Runs BOTH before and AFTER the 09:45 AM Stage 2 scan freeze so active PAPER
+    and ACTUAL trades continue monitoring their monotonic EMA5/EMA9 stops intrabar.
+    Never modifies Stage 2 candidate signals; never places automated broker orders.
+    """
+    ik = _normalize_ik(instrument_key)
+    if not ik or ltp <= 0:
+        return 0
+
+    now_ist = now or _now_ist()
+    now_ist = IST.localize(now_ist) if now_ist.tzinfo is None else now_ist.astimezone(IST)
+    td = now_ist.date()
+
+    with _ACTIVE_TRADES_LOCK:
+        if _ACTIVE_TRADES_LOADED_DATE != td:
+            need_reload = True
+        else:
+            need_reload = False
+    if need_reload:
+        sync_active_trades_cache(td)
+
+    with _ACTIVE_TRADES_LOCK:
+        bucket = list(_ACTIVE_TRADES_BY_IK.get(ik) or [])
+    if not bucket:
+        return 0
+
+    persisted = 0
+    for idx, tr in enumerate(bucket):
+        if tr.get("status") != TRADE_STATUS_ACTIVE:
+            continue
+        updated, changed = evaluate_trade_intrabar_tick(tr, live_ltp=float(ltp), now_ist=now_ist)
+        with _ACTIVE_TRADES_LOCK:
+            cur_list = _ACTIVE_TRADES_BY_IK.get(ik)
+            if cur_list:
+                for i, item in enumerate(cur_list):
+                    if item.get("id") == updated.get("id"):
+                        cur_list[i] = updated
+                        break
+                if updated.get("status") != TRADE_STATUS_ACTIVE:
+                    _ACTIVE_TRADES_BY_IK[ik] = [
+                        x for x in cur_list if x.get("status") == TRADE_STATUS_ACTIVE
+                    ]
+        if changed:
+            try:
+                update_kairos_trade_state(updated)
+                persisted += 1
+                logger.info(
+                    "kairos active trade %s (%s %s) updated intrabar: status=%s stop=%s mode=%s ltp=%.2f",
+                    updated.get("id"),
+                    updated.get("trade_type"),
+                    updated.get("symbol"),
+                    updated.get("status"),
+                    updated.get("active_stop"),
+                    updated.get("trailing_mode"),
+                    float(ltp),
+                )
+            except Exception:
+                logger.exception("kairos persist intrabar trade update failed id=%s", updated.get("id"))
+    return persisted
+
+
+def run_active_trades_1m_update(
+    trade_date: date,
+    *,
+    now_ist: Optional[datetime] = None,
+    allow_rest_fallback: bool = True,
+) -> Dict[str, Any]:
+    """Update completed-1m EMA5/EMA9 & monotonic stops for all ACTIVE trades (runs even after 09:45 freeze)."""
+    now = now_ist or _now_ist()
+    active_trades = list_kairos_trades(trade_date, active_only=True)
+    if not active_trades:
+        sync_active_trades_cache(trade_date)
+        return {"active_trades": 0, "updated": 0, "breached": 0}
+
+    from backend.services.upstox_market_feed import (
+        get_ws_1m_candles_in_memory,
+        get_ws_live_snapshot,
+    )
+
+    iks = sorted({ik for tr in active_trades if (ik := _normalize_ik(tr.get("fut_instrument_key")))})
+    db_1m_by_ik = _fetch_ws_1m_from_db(iks, trade_date)
+    ux = None
+    bars_by_ik: Dict[str, List[Dict[str, Any]]] = {}
+
+    for ik in iks:
+        ws_mem = get_ws_1m_candles_in_memory(ik, trade_date)
+        ws_db = db_1m_by_ik.get(ik, [])
+        ws_comb = _merge_1m_candles(ws_mem, ws_db, [])
+        rest_bars: List[Dict[str, Any]] = []
+        if allow_rest_fallback and _needs_rest_1m_fallback(ws_comb, session_date=trade_date, now_ist=now):
+            try:
+                if ux is None:
+                    ux = _upstox_service()
+                fetched = ux.get_historical_candles_by_instrument_key(
+                    ik, interval="minutes/1", days_back=1, range_end_date=trade_date
+                )
+                if fetched:
+                    rest_bars = fetched
+            except Exception:
+                logger.debug("kairos active trade REST 1m fallback failed %s", ik, exc_info=True)
+        bars_by_ik[ik] = _normalize_closed_1m_bars(
+            _merge_1m_candles(ws_mem, ws_db, rest_bars),
+            session_date=trade_date,
+            now_ist=now,
+            cutoff_ist=None,
+        )
+
+    updated_n = 0
+    breached_n = 0
+    for tr in active_trades:
+        ik = _normalize_ik(tr.get("fut_instrument_key"))
+        completed = bars_by_ik.get(ik or "", [])
+        if completed:
+            closes = [b["close"] for b in completed]
+            ema5 = compute_ema_series(closes, 5)[-1]
+            ema9 = compute_ema_series(closes, 9)[-1]
+            last_b = completed[-1]
+            tr = update_trade_on_completed_bar(
+                tr,
+                ema_5=ema5,
+                ema_9=ema9,
+                prev_completed_1m_low=last_b["low"],
+                prev_completed_1m_high=last_b["high"],
+                completed_bar_high=last_b["high"],
+                completed_bar_low=last_b["low"],
+                now_ist=now,
+            )
+        # Also apply latest live LTP check if available.
+        snap = get_ws_live_snapshot(ik) if ik else None
+        live_ltp = (snap or {}).get("ltp")
+        if live_ltp is not None and float(live_ltp) > 0:
+            tr, _ = evaluate_trade_intrabar_tick(tr, live_ltp=float(live_ltp), now_ist=now)
+        update_kairos_trade_state(tr)
+        updated_n += 1
+        if tr.get("status") == TRADE_STATUS_STOP_BREACHED:
+            breached_n += 1
+
+    sync_active_trades_cache(trade_date)
+    return {"active_trades": len(active_trades), "updated": updated_n, "breached": breached_n}
+
+
+# ---------------------------------------------------------------------------
+# Daily 09:45:00 IST Freeze (Idempotent, Backend-Enforced, Persistent)
+# ---------------------------------------------------------------------------
+
+def freeze_stage2_session(
+    *,
+    trade_date: Optional[date] = None,
+    now_ist: Optional[datetime] = None,
+    allow_rest_fallback: bool = True,
+) -> Dict[str, Any]:
+    """Idempotently freeze Stage 2 candidate scanning at 09:45:00 IST.
+
+    - Performs one final evaluation strictly capped at 09:45:00 (09:44 bar close) if not yet frozen.
+    - Persists ``frozen = TRUE``, ``frozen_at``, and ``final_snapshot`` in PostgreSQL.
+    - Never alters already-frozen statuses on repeat calls, restarts, or WS reconnects.
+    - Active PAPER / ACTUAL trades remain monitored.
+    """
+    ensure_tables()
+    now = now_ist or _now_ist()
+    now = IST.localize(now) if now.tzinfo is None else now.astimezone(IST)
+    td = trade_date or now.date()
+
+    existing_sess = get_stage2_session(td)
+    if existing_sess and existing_sess.get("frozen"):
+        return {
+            "ok": True,
+            "already_frozen": True,
+            "trade_date": td.isoformat(),
+            "frozen_at": existing_sess.get("frozen_at"),
+            "session": existing_sess,
+        }
+
+    # Run final pre-freeze pass capped strictly at 09:45:00 IST.
+    selected, _sess = ensure_stage2_selection(td)
+    cutoff_dt = IST.localize(
+        datetime(td.year, td.month, td.day, STAGE2_FREEZE_HHMM[0], STAGE2_FREEZE_HHMM[1], 0)
+    )
+    if selected:
+        _evaluate_and_persist_selected(
+            td,
+            selected,
+            now_ist=min(now, cutoff_dt),
+            allow_rest_fallback=allow_rest_fallback,
+        )
+
+    final_rows = list_stocks_for_date(td, filtered_only=True, stage2_selected_only=True)
+    snapshot = [
+        {
+            "symbol": r["symbol"],
+            "bias": r["bias"],
+            "stage1_rank": r.get("stage1_rank"),
+            "fut_instrument_key": r.get("fut_instrument_key"),
+            "stage2_state": r.get("stage2_state"),
+            "vol_confirm_status": r.get("vol_confirm_status"),
+            "acceptance_status": r.get("acceptance_status"),
+            "signal_at": r.get("signal_at"),
+            "breakout_level": r.get("breakout_level"),
+            "vwap": r.get("vwap"),
+            "ltp": r.get("ltp"),
+            "stage2_reason": r.get("stage2_reason"),
+        }
+        for r in final_rows
+    ]
+    bull_n = sum(1 for r in final_rows if r.get("bias") == BIAS_BULLISH)
+    bear_n = sum(1 for r in final_rows if r.get("bias") == BIAS_BEARISH)
+
+    frozen_sess = persist_stage2_freeze(
+        td,
+        frozen_at=now,
+        final_snapshot=snapshot,
+        selected_bullish_count=bull_n,
+        selected_bearish_count=bear_n,
+    )
+
+    # Re-arm WS to keep ONLY active trade keys subscribed post-freeze.
+    try:
+        arm_kairos_ws(trade_date=td)
+    except Exception:
+        logger.debug("kairos WS re-arm after 09:45 freeze skipped", exc_info=True)
+
+    return {
+        "ok": True,
+        "already_frozen": False,
+        "trade_date": td.isoformat(),
+        "frozen_at": frozen_sess.get("frozen_at"),
+        "candidates_frozen": len(final_rows),
+        "session": frozen_sess,
+    }
+
+
+def _evaluate_and_persist_selected(
+    td: date,
+    selected: List[Dict[str, Any]],
+    *,
+    now_ist: datetime,
+    allow_rest_fallback: bool,
+) -> Dict[str, Any]:
+    """Internal helper: evaluate non-frozen Stage 2 selected candidates and persist states + events."""
+    from backend.services.upstox_market_feed import (
+        get_ws_1m_candles_in_memory,
+        get_ws_live_snapshot,
+    )
+
+    missing_syms = [r["symbol"] for r in selected if not r.get("fut_instrument_key")]
+    fut_map = resolve_futures_contracts(missing_syms) if missing_syms else {}
+
+    iks: List[str] = []
+    ik_by_sym: Dict[str, Optional[str]] = {}
+    for r in selected:
+        fm = fut_map.get(r["symbol"]) or {}
+        ik = _normalize_ik(r.get("fut_instrument_key") or fm.get("fut_instrument_key"))
+        ik_by_sym[r["symbol"]] = ik
+        if ik and ik not in iks:
+            iks.append(ik)
+
+    db_1m_by_ik = _fetch_ws_1m_from_db(iks, td)
+    badges = sector_badges_for_symbols(r["symbol"] for r in selected)
+
+    ux = None
+    updates: List[Dict[str, Any]] = []
+    rest_fetches = 0
+    total_events = 0
+
+    for r in selected:
+        sym = r["symbol"]
+        ik = ik_by_sym.get(sym)
+        fm = fut_map.get(sym) or {}
+
+        if not ik:
+            # Exclude non-F&O stocks safely without crashing.
+            updates.append(
+                {
+                    "symbol": sym,
+                    "stage2_state": S2_WAITING,
+                    "stage2_reason": "No active NSE_FO futures contract mapped",
+                }
+            )
+            continue
+
+        ws_mem = get_ws_1m_candles_in_memory(ik, td)
+        ws_db = db_1m_by_ik.get(ik, [])
+        ws_combined = _merge_1m_candles(ws_mem, ws_db, [])
+
+        rest_bars: List[Dict[str, Any]] = []
+        if allow_rest_fallback and _needs_rest_1m_fallback(ws_combined, session_date=td, now_ist=now_ist):
+            try:
+                if ux is None:
+                    ux = _upstox_service()
+                fetched = ux.get_historical_candles_by_instrument_key(
+                    ik, interval="minutes/1", days_back=1, range_end_date=td
+                )
+                if fetched:
+                    rest_bars = fetched
+                    rest_fetches += 1
+            except Exception:
+                logger.debug("kairos REST 1m fallback failed %s (%s)", sym, ik, exc_info=True)
+
+        all_bars = _merge_1m_candles(ws_mem, ws_db, rest_bars)
+        snap = get_ws_live_snapshot(ik)
+
+        ev = evaluate_stage2(
+            r["bias"],
+            all_bars,
+            session_date=td,
+            now_ist=now_ist,
+            live_snapshot=snap,
+            existing_state=r,
+            frozen=False,
+        )
+        events = ev.pop("events", [])
+        if events:
+            total_events += record_stage2_events(td, sym, events)
+
+        ltp_val = None
+        ltp_at = None
+        if snap and snap.get("ltp") is not None and float(snap["ltp"]) > 0:
+            ltp_val = float(snap["ltp"])
+            ltp_at = now_ist
+        elif all_bars:
+            ltp_val = float(all_bars[-1]["close"])
+            ltp_at = now_ist
+
+        sec = badges.get(sym) or {}
+        updates.append(
+            {
+                "symbol": sym,
+                "fut_instrument_key": ik,
+                "fut_symbol": fm.get("fut_symbol") or r.get("fut_symbol"),
+                "lot_size": fm.get("lot_size") or r.get("lot_size"),
+                "sector_badge": sec.get("sector_badge"),
+                "sector_label": sec.get("sector_label"),
+                "ltp": ltp_val,
+                "last_price_at": ltp_at,
+                **ev,
+            }
+        )
+
+    update_stock_live_states(td, updates)
+    return {
+        "evaluated": len(updates),
+        "rest_fallbacks": rest_fetches,
+        "events_recorded": total_events,
+    }
+
+
 def run_1m_cycle(
     *,
     trade_date: Optional[date] = None,
     allow_rest_fallback: bool = True,
+    now_ist: Optional[datetime] = None,
 ) -> Dict[str, Any]:
-    """Fetch latest WS LTP + 1m candles, evaluate ARMED / READY BUY / READY SELL, persist."""
+    """Run 1-minute Stage 2 evaluation (until 09:45 freeze) + active trade exit updates (all day).
+
+    Enforces the 09:45:00 IST backend cutoff:
+      - At/after 09:45:00 IST, Stage 2 freezes automatically and candidate scanning stops.
+      - Active PAPER and ACTUAL trades ALWAYS continue receiving completed-bar EMA5/EMA9
+        updates and intrabar stop monitoring even after the 09:45 freeze!
+    """
     ensure_tables()
     if not _cycle_lock.acquire(blocking=False):
         return {"ok": True, "skipped": True, "reason": "cycle already running"}
 
-    now = _now_ist()
-    td = trade_date or _today_ist()
+    now = now_ist or _now_ist()
+    now = IST.localize(now) if now.tzinfo is None else now.astimezone(IST)
+    td = trade_date or now.date()
+
     try:
-        all_rows = list_stocks_for_date(td, filtered_only=True)
-        # Skip INVALID symbols — no further data pull or computation.
-        rows = [r for r in all_rows if r.get("signal_stage") != STAGE_INVALID]
-        if not rows:
-            info = {"ok": True, "trade_date": td.isoformat(), "evaluated": 0, "at": now.isoformat()}
+        selected, session = ensure_stage2_selection(td)
+        already_frozen = bool(session and session.get("frozen"))
+
+        # Backend 09:45:00 IST cutoff enforcement (cannot be bypassed by refresh / WS reconnect).
+        if already_frozen:
+            trade_info = run_active_trades_1m_update(
+                td, now_ist=now, allow_rest_fallback=allow_rest_fallback
+            )
+            info = {
+                "ok": True,
+                "trade_date": td.isoformat(),
+                "frozen": True,
+                "frozen_at": session.get("frozen_at"),
+                "evaluated": 0,
+                "active_trades": trade_info,
+                "at": now.isoformat(),
+                "error": None,
+            }
             _last_cycle.update(info)
             return info
 
-        from backend.services.upstox_market_feed import (
-            get_ws_1m_candles_in_memory,
-            get_ws_feed_row,
+        if _is_at_or_past_freeze_cutoff(td, now):
+            freeze_res = freeze_stage2_session(
+                trade_date=td, now_ist=now, allow_rest_fallback=allow_rest_fallback
+            )
+            trade_info = run_active_trades_1m_update(
+                td, now_ist=now, allow_rest_fallback=allow_rest_fallback
+            )
+            info = {
+                "ok": True,
+                "trade_date": td.isoformat(),
+                "frozen": True,
+                "just_froze": not freeze_res.get("already_frozen"),
+                "frozen_at": freeze_res.get("frozen_at"),
+                "evaluated": freeze_res.get("candidates_frozen", 0),
+                "active_trades": trade_info,
+                "at": now.isoformat(),
+                "error": None,
+            }
+            _last_cycle.update(info)
+            return info
+
+        if not selected:
+            info = {
+                "ok": True,
+                "trade_date": td.isoformat(),
+                "frozen": False,
+                "evaluated": 0,
+                "at": now.isoformat(),
+                "error": None,
+            }
+            _last_cycle.update(info)
+            return info
+
+        eval_res = _evaluate_and_persist_selected(
+            td, selected, now_ist=now, allow_rest_fallback=allow_rest_fallback
         )
-
-        # Resolve any missing instrument keys.
-        missing_syms = [r["symbol"] for r in rows if not r.get("instrument_key")]
-        resolved = resolve_equity_keys(missing_syms) if missing_syms else {}
-
-        iks: List[str] = []
-        ik_by_sym: Dict[str, Optional[str]] = {}
-        for r in rows:
-            ik = _normalize_ik(r.get("instrument_key") or resolved.get(r["symbol"]))
-            ik_by_sym[r["symbol"]] = ik
-            if ik and ik not in iks:
-                iks.append(ik)
-
-        db_1m_by_ik = _fetch_ws_1m_from_db(iks, td)
-        badges = sector_badges_for_symbols(r["symbol"] for r in rows)
-
-        # Read WS LTPs first; collect keys needing REST quote fallback.
-        ltp_by_ik: Dict[str, Tuple[float, datetime]] = {}
-        missing_ltp_iks: List[str] = []
-        for ik in iks:
-            ws_row = get_ws_feed_row(ik)
-            if ws_row and ws_row.get("ltp") is not None and float(ws_row["ltp"]) > 0:
-                ltp_by_ik[ik] = (float(ws_row["ltp"]), now)
-            else:
-                missing_ltp_iks.append(ik)
-
-        ux = None
-        if allow_rest_fallback and missing_ltp_iks:
-            try:
-                ux = _upstox_service()
-                quotes = ux.get_market_quotes_batch_by_keys(missing_ltp_iks) or {}
-                for q_ik, q_val in quotes.items():
-                    nik = _normalize_ik(q_ik)
-                    if not nik or not isinstance(q_val, dict):
-                        continue
-                    lp = q_val.get("last_price") or q_val.get("ltp")
-                    if lp is not None and float(lp) > 0:
-                        ltp_by_ik[nik] = (float(lp), now)
-            except Exception:
-                logger.debug("kairos REST batch quote fallback failed", exc_info=True)
-
-        updates: List[Dict[str, Any]] = []
-        rest_fetches = 0
-        for r in rows:
-            sym = r["symbol"]
-            ik = ik_by_sym.get(sym)
-            ws_mem = get_ws_1m_candles_in_memory(ik, td) if ik else []
-            ws_db = db_1m_by_ik.get(ik, []) if ik else []
-            ws_combined = _merge_1m_candles(ws_mem, ws_db, [])
-
-            rest_bars: List[Dict[str, Any]] = []
-            if (
-                allow_rest_fallback
-                and ik
-                and _needs_rest_1m_fallback(ws_combined, session_date=td, now_ist=now)
-            ):
-                try:
-                    if ux is None:
-                        ux = _upstox_service()
-                    fetched = ux.get_historical_candles_by_instrument_key(
-                        ik,
-                        interval="minutes/1",
-                        days_back=1,
-                        range_end_date=td,
-                    )
-                    if fetched:
-                        rest_bars = fetched
-                        rest_fetches += 1
-                except Exception:
-                    logger.debug("kairos REST 1m fallback failed %s", sym, exc_info=True)
-
-            all_bars = _merge_1m_candles(ws_mem, ws_db, rest_bars)
-            ev = evaluate_1m_momentum(
-                r["bias"],
-                all_bars,
-                session_date=td,
-                now_ist=now,
-                existing_state=r,
-            )
-
-            ltp_val = None
-            ltp_at = None
-            if ik and ik in ltp_by_ik:
-                ltp_val, ltp_at = ltp_by_ik[ik]
-            elif all_bars:
-                ltp_val = float(all_bars[-1]["close"])
-                ltp_at = now
-
-            sec = badges.get(sym) or {}
-            updates.append(
-                {
-                    "symbol": sym,
-                    "instrument_key": ik,
-                    "sector_badge": sec.get("sector_badge"),
-                    "sector_label": sec.get("sector_label"),
-                    "ltp": ltp_val,
-                    "last_price_at": ltp_at,
-                    **ev,
-                }
-            )
-
-        update_stock_live_states(td, updates)
-        newly_invalid = sum(1 for u in updates if u.get("signal_stage") == STAGE_INVALID)
-        if newly_invalid:
-            try:
-                arm_kairos_ws(trade_date=td)
-            except Exception:
-                logger.debug("kairos WS re-arm after invalidation failed", exc_info=True)
+        trade_info = run_active_trades_1m_update(
+            td, now_ist=now, allow_rest_fallback=allow_rest_fallback
+        )
         info = {
             "ok": True,
             "trade_date": td.isoformat(),
-            "evaluated": len(updates),
-            "newly_invalid": newly_invalid,
-            "rest_fallbacks": rest_fetches,
+            "frozen": False,
+            **eval_res,
+            "active_trades": trade_info,
             "at": now.isoformat(),
             "error": None,
         }
@@ -490,6 +988,10 @@ def run_1m_cycle(
         _cycle_lock.release()
 
 
+# ---------------------------------------------------------------------------
+# Stage 1 CSV Upload Entrypoint (Stage 1 parsing untouched; Stage 2 selects top 6/side)
+# ---------------------------------------------------------------------------
+
 def process_csv_upload(
     *,
     raw_bytes: bytes,
@@ -497,14 +999,26 @@ def process_csv_upload(
     trade_date: Optional[date] = None,
     uploaded_by: Optional[int] = None,
 ) -> Dict[str, Any]:
-    """Parse CSV, store in DB, resolve keys + sector badges, arm priority WS, run initial eval."""
+    """Parse Stage 1 CSV (unmodified), persist, select top-6/side for Stage 2, arm FUT WS."""
     ensure_tables()
-    td = trade_date or _today_ist()
+    now = _now_ist()
+    td = trade_date or now.date()
+
+    # Stage 1 CSV parsing — completely unmodified.
     parsed = parse_preopen_csv(raw_bytes)
 
     filtered_syms = [r["symbol"] for r in parsed if r["bias"] in (BIAS_BULLISH, BIAS_BEARISH)]
     eq_keys = resolve_equity_keys(filtered_syms)
     badges = sector_badges_for_symbols(filtered_syms)
+
+    # Select top 6 Bullish & top 6 Bearish using existing Stage 1 ranking order.
+    bulls, bears = select_stage2_candidates_from_rows(
+        parsed, max_per_side=MAX_STAGE2_CANDIDATES_PER_SIDE
+    )
+    selected_map: Dict[str, int] = {
+        r["symbol"]: int(r["stage1_rank"]) for r in (bulls + bears)
+    }
+    fut_map = resolve_futures_contracts(selected_map.keys())
 
     for r in parsed:
         sym = r["symbol"]
@@ -513,6 +1027,16 @@ def process_csv_upload(
             sec = badges.get(sym) or {}
             r["sector_badge"] = sec.get("sector_badge")
             r["sector_label"] = sec.get("sector_label")
+        if sym in selected_map:
+            r["stage1_rank"] = selected_map[sym]
+            r["stage2_selected"] = True
+            fm = fut_map.get(sym) or {}
+            r["fut_instrument_key"] = fm.get("fut_instrument_key")
+            r["fut_symbol"] = fm.get("fut_symbol")
+            r["lot_size"] = fm.get("lot_size")
+        else:
+            r["stage1_rank"] = None
+            r["stage2_selected"] = False
 
     upload_meta = save_upload_batch(
         trade_date=td,
@@ -520,15 +1044,18 @@ def process_csv_upload(
         rows=parsed,
         uploaded_by=uploaded_by,
     )
+    upsert_stage2_session(
+        td,
+        selected_bullish_count=len(bulls),
+        selected_bearish_count=len(bears),
+        max_per_side=MAX_STAGE2_CANDIDATES_PER_SIDE,
+    )
 
-    # Immediately arm Upstox WS with top priority when filtered symbols exist.
     ws_arm = arm_kairos_ws(trade_date=td)
 
-    # If market already opened (or testing after hours), evaluate 1m candles immediately.
-    now = _now_ist()
     cycle = None
     if td < now.date() or (now.hour, now.minute) >= (9, 15):
-        cycle = run_1m_cycle(trade_date=td, allow_rest_fallback=True)
+        cycle = run_1m_cycle(trade_date=td, allow_rest_fallback=True, now_ist=now)
 
     payload = get_live_payload(trade_date=td)
     payload["upload_result"] = {
@@ -539,61 +1066,268 @@ def process_csv_upload(
     return payload
 
 
+# ---------------------------------------------------------------------------
+# Separate PAPER & ACTUAL Trade Management (Decision-Support Monitoring Only)
+# ---------------------------------------------------------------------------
+
+def open_tracked_trade(
+    *,
+    trade_date: date,
+    symbol: str,
+    trade_type: str,
+    entry_price: Optional[float] = None,
+    side: Optional[str] = None,
+    quantity: Optional[int] = None,
+    broker_order_id: Optional[str] = None,
+    notes: Optional[str] = None,
+    now_ist: Optional[datetime] = None,
+) -> Dict[str, Any]:
+    """Start monitoring a PAPER or ACTUAL trade (strictly separate from Stage 2 signals).
+
+    - Rejects creating NEW trades after the 09:45 AM Stage 2 freeze.
+    - Actual trades MUST supply actual broker execution ``entry_price``.
+    - Never places automated broker orders or exits.
+    """
+    ensure_tables()
+    now = now_ist or _now_ist()
+    now = IST.localize(now) if now.tzinfo is None else now.astimezone(IST)
+    tt = str(trade_type or "").strip().upper()
+    if tt not in (TRADE_TYPE_PAPER, TRADE_TYPE_ACTUAL):
+        raise ValueError("trade_type must be PAPER or ACTUAL")
+
+    sym = str(symbol or "").strip().upper()
+    sess = get_stage2_session(trade_date)
+    if (sess and sess.get("frozen")) or _is_at_or_past_freeze_cutoff(trade_date, now):
+        raise ValueError("Stage 2 is frozen at 09:45 AM IST — new trades and re-entries are disabled")
+
+    selected = list_stocks_for_date(trade_date, filtered_only=True, stage2_selected_only=True)
+    stock = next((r for r in selected if r["symbol"] == sym), None)
+    if not stock:
+        raise ValueError(f"{sym} is not in today's Stage 2 selected candidates")
+
+    s2_state = stock.get("stage2_state")
+    if tt == TRADE_TYPE_PAPER and s2_state not in S2_CONFIRMED_STATES:
+        raise ValueError(f"{sym} does not have a CONFIRMED BUY/SELL signal (current: {s2_state})")
+
+    eff_side = (
+        str(side).strip().upper()
+        if side
+        else ("BUY" if stock.get("bias") == BIAS_BULLISH else "SELL")
+    )
+    if eff_side not in ("BUY", "SELL"):
+        raise ValueError("side must be BUY or SELL")
+
+    # Prevent duplicate active trades of same type for same symbol.
+    existing_active = [
+        t
+        for t in list_kairos_trades(trade_date, active_only=True)
+        if t["symbol"] == sym and t["trade_type"] == tt
+    ]
+    if existing_active:
+        raise ValueError(f"An ACTIVE {tt} trade already exists for {sym} on {trade_date.isoformat()}")
+
+    # Resolve execution price (ACTUAL requires explicit broker execution price).
+    if tt == TRADE_TYPE_ACTUAL:
+        if entry_price is None or float(entry_price) <= 0:
+            raise ValueError("Actual trade requires a positive broker execution entry_price")
+        eff_entry = float(entry_price)
+    else:
+        eff_entry = float(entry_price) if (entry_price is not None and float(entry_price) > 0) else float(
+            stock.get("ltp") or stock.get("ready_trigger_close") or 0.0
+        )
+        if eff_entry <= 0:
+            raise ValueError(f"Live price unavailable for {sym} paper entry")
+
+    # Validate VWAP alignment on entry.
+    vwap_val = stock.get("vwap")
+    if vwap_val is not None:
+        if eff_side == "BUY" and eff_entry <= float(vwap_val):
+            raise ValueError(
+                f"Bullish entry ({eff_entry:.2f}) must be above VWAP ({float(vwap_val):.2f})"
+            )
+        if eff_side == "SELL" and eff_entry >= float(vwap_val):
+            raise ValueError(
+                f"Bearish entry ({eff_entry:.2f}) must be below VWAP ({float(vwap_val):.2f})"
+            )
+
+    init_stop, stop_src = compute_monotonic_stop(
+        side=eff_side,
+        prev_stop=None,
+        ema_5=stock.get("ema_5"),
+        ema_9=stock.get("ema_9"),
+        prev_completed_1m_low=stock.get("prev_1m_low"),
+        prev_completed_1m_high=stock.get("prev_1m_high"),
+        profit_1pct_reached=False,
+    )
+
+    tr = create_kairos_trade(
+        trade_date=trade_date,
+        symbol=sym,
+        fut_instrument_key=stock.get("fut_instrument_key"),
+        side=eff_side,
+        trade_type=tt,
+        entry_price=eff_entry,
+        quantity=int(quantity) if quantity else stock.get("lot_size"),
+        broker_order_id=broker_order_id,
+        active_stop=init_stop,
+        stop_source=stop_src,
+        last_ema_5=stock.get("ema_5"),
+        last_ema_9=stock.get("ema_9"),
+        last_prev_1m_low=stock.get("prev_1m_low"),
+        last_prev_1m_high=stock.get("prev_1m_high"),
+        notes=notes,
+        entry_at=now,
+    )
+    sync_active_trades_cache(trade_date)
+    return tr
+
+
+def manual_close_tracked_trade(
+    trade_id: int,
+    *,
+    exit_price: Optional[float] = None,
+    exit_reason: Optional[str] = None,
+) -> Optional[Dict[str, Any]]:
+    tr = get_kairos_trade(trade_id)
+    if not tr:
+        return None
+    closed = close_kairos_trade(
+        trade_id,
+        exit_price=exit_price,
+        exit_reason=exit_reason or "MANUAL_CLOSE",
+    )
+    try:
+        td = date.fromisoformat(str(tr["trade_date"])[:10])
+        sync_active_trades_cache(td)
+    except Exception:
+        pass
+    return closed
+
+
+# ---------------------------------------------------------------------------
+# Live Dashboard Payload
+# ---------------------------------------------------------------------------
+
+def _stage2_sort_key(x: Dict[str, Any]) -> Tuple[int, int, int, str]:
+    """Sort Bullish/Bearish rows cleanly:
+       0: CONFIRMED BUY/SELL (strongest volume & highest Stage 1 rank first)
+       1: VOLUME_CONFIRMED
+       2: BREAKOUT_DETECTED
+       3: WAITING
+       4: FAILED_BREAKOUT
+       5: INVALIDATED
+    """
+    st = str(x.get("stage2_state") or S2_WAITING).upper()
+    tier_map = {
+        S2_CONFIRMED_BUY: 0,
+        S2_CONFIRMED_SELL: 0,
+        S2_VOLUME_CONFIRMED: 1,
+        S2_BREAKOUT_DETECTED: 2,
+        S2_WAITING: 3,
+        S2_FAILED_BREAKOUT: 4,
+        S2_INVALIDATED: 5,
+    }
+    tier = tier_map.get(st, 3)
+    vol_rank = 0 if x.get("vol_confirm_status") == "STRONG" else (
+        1 if x.get("vol_confirm_status") == "MODERATE" else 2
+    )
+    s1_rank = int(x.get("stage1_rank") or 999)
+    return (tier, vol_rank, s1_rank, str(x.get("symbol") or ""))
+
+
 def get_live_payload(*, trade_date: Optional[date] = None) -> Dict[str, Any]:
-    """Build Live Trade payload with Bullish (left) & Bearish (right) tables sorted by QTY RATIO desc."""
+    """Build Stage 2 Live Trade payload with top-6 Bullish & top-6 Bearish candidates, freeze state, events, and active trades."""
     ensure_tables()
     now = _now_ist()
     td = trade_date or _today_ist()
     upload = get_latest_upload(td)
-    rows = list_stocks_for_date(td, filtered_only=True)
+    all_stage1 = list_stocks_for_date(td, filtered_only=True)
+    selected, session = ensure_stage2_selection(td)
     latest_td = get_latest_trade_date()
 
-    # Live WS LTP overlay + fresh sector badges (cached in sector_movers).
+    # Enforce 09:45 freeze lazily on read too if scheduler was stopped/restarted past 09:45.
+    if selected and session and not session.get("frozen") and _is_at_or_past_freeze_cutoff(td, now):
+        try:
+            freeze_res = freeze_stage2_session(trade_date=td, now_ist=now, allow_rest_fallback=True)
+            session = freeze_res.get("session") or session
+            selected = list_stocks_for_date(td, filtered_only=True, stage2_selected_only=True)
+        except Exception:
+            logger.debug("kairos lazy 09:45 freeze failed", exc_info=True)
+
+    is_frozen = bool(session and session.get("frozen"))
+
     try:
-        from backend.services.upstox_market_feed import feed_status, get_ws_feed_row
+        from backend.services.upstox_market_feed import feed_status, get_ws_live_snapshot
 
         ws_diag = feed_status()
     except Exception:
-        get_ws_feed_row = lambda _ik: None  # noqa: E731
+        get_ws_live_snapshot = lambda _ik: None  # noqa: E731
         ws_diag = {}
 
-    live_badges = sector_badges_for_symbols(r["symbol"] for r in rows) if rows else {}
+    live_badges = sector_badges_for_symbols(r["symbol"] for r in selected) if selected else {}
+    events = list_stage2_events(td)
+    events_by_sym: Dict[str, List[Dict[str, Any]]] = {}
+    for ev in events:
+        events_by_sym.setdefault(ev["symbol"], []).append(ev)
+
+    trades = list_kairos_trades(td)
+    trades_by_sym: Dict[str, Dict[str, Dict[str, Any]]] = {}
+    active_trades: List[Dict[str, Any]] = []
+    for tr in trades:
+        # Overlay live WS LTP onto active trades for real-time P&L display.
+        tr_item = dict(tr)
+        if tr_item.get("status") in (TRADE_STATUS_ACTIVE, TRADE_STATUS_STOP_BREACHED):
+            ik = _normalize_ik(tr_item.get("fut_instrument_key"))
+            snap = get_ws_live_snapshot(ik) if ik else None
+            if snap and snap.get("ltp") is not None:
+                tr_item["last_ltp"] = float(snap["ltp"])
+            active_trades.append(tr_item)
+        sym_bucket = trades_by_sym.setdefault(tr_item["symbol"], {})
+        key = "paper_trade" if tr_item.get("trade_type") == TRADE_TYPE_PAPER else "actual_trade"
+        if key not in sym_bucket:
+            sym_bucket[key] = tr_item
 
     bullish: List[Dict[str, Any]] = []
     bearish: List[Dict[str, Any]] = []
-    for r in rows:
+
+    for r in selected:
         item = dict(r)
-        ik = item.get("instrument_key")
-        if ik and item.get("signal_stage") != STAGE_INVALID:
-            ws_row = get_ws_feed_row(ik)
-            if ws_row and ws_row.get("ltp") is not None and float(ws_row["ltp"]) > 0:
-                item["ltp"] = float(ws_row["ltp"])
-                item["ltp_source"] = "ws"
+        ik = _normalize_ik(item.get("fut_instrument_key"))
+        if ik:
+            snap = get_ws_live_snapshot(ik)
+            if snap:
+                if snap.get("ltp") is not None and float(snap["ltp"]) > 0:
+                    item["ltp"] = float(snap["ltp"])
+                    item["ltp_source"] = "ws_fut"
+                if snap.get("atp") is not None and float(snap["atp"]) > 0 and not is_frozen:
+                    item["vwap"] = round(float(snap["atp"]), 4)
+                if snap.get("forming_vol_complete") and snap.get("forming_vol") is not None:
+                    item["current_1m_volume"] = float(snap["forming_vol"])
+                    item["current_1m_vol_complete"] = True
+                    item["current_1m_vol_forming"] = True
         sym = item["symbol"]
         if sym in live_badges:
             item["sector_badge"] = live_badges[sym].get("sector_badge")
             item["sector_label"] = live_badges[sym].get("sector_label")
+        item["events"] = events_by_sym.get(sym, [])
+        item["paper_trade"] = (trades_by_sym.get(sym) or {}).get("paper_trade")
+        item["actual_trade"] = (trades_by_sym.get(sym) or {}).get("actual_trade")
+        item["is_strongest"] = (
+            item.get("stage2_state") in S2_CONFIRMED_STATES
+            and item.get("vol_confirm_status") == "STRONG"
+            and int(item.get("stage1_rank") or 99) <= 3
+        )
         if item.get("bias") == BIAS_BULLISH:
             bullish.append(item)
         elif item.get("bias") == BIAS_BEARISH:
             bearish.append(item)
 
-    # Active rows on top (QTY RATIO desc); INVALID rows moved to the bottom (also QTY RATIO desc).
-    def _sort_key(x: Dict[str, Any]) -> Tuple[int, int, float, str]:
-        return (
-            1 if x.get("signal_stage") == STAGE_INVALID else 0,
-            0 if x.get("qty_ratio_infinite") else 1,
-            -float(x.get("qty_ratio") or 0.0),
-            str(x.get("symbol") or ""),
-        )
+    bullish.sort(key=_stage2_sort_key)
+    bearish.sort(key=_stage2_sort_key)
 
-    bullish.sort(key=_sort_key)
-    bearish.sort(key=_sort_key)
-
-    all_filtered = bullish + bearish
-    n_armed = sum(1 for x in all_filtered if x.get("signal_stage") == STAGE_ARMED)
-    n_ready_buy = sum(1 for x in bullish if x.get("signal_stage") == STAGE_READY_BUY)
-    n_ready_sell = sum(1 for x in bearish if x.get("signal_stage") == STAGE_READY_SELL)
+    stage1_bull_total = sum(1 for r in all_stage1 if r.get("bias") == BIAS_BULLISH)
+    stage1_bear_total = sum(1 for r in all_stage1 if r.get("bias") == BIAS_BEARISH)
+    all_selected = bullish + bearish
 
     provider_keys = (ws_diag.get("provider_keys") or {}).get(PRIORITY_PROVIDER_NAME, 0)
 
@@ -604,12 +1338,33 @@ def get_live_payload(*, trade_date: Optional[date] = None) -> Dict[str, Any]:
         "upload": upload,
         "bullish": bullish,
         "bearish": bearish,
+        "stage2_session": {
+            "trade_date": td.isoformat(),
+            "max_per_side": MAX_STAGE2_CANDIDATES_PER_SIDE,
+            "selected_bullish": len(bullish),
+            "selected_bearish": len(bearish),
+            "stage1_total_bullish": stage1_bull_total,
+            "stage1_total_bearish": stage1_bear_total,
+            "frozen": is_frozen,
+            "frozen_at": session.get("frozen_at") if session else None,
+            "freeze_cutoff_hhmm": f"{STAGE2_FREEZE_HHMM[0]:02d}:{STAGE2_FREEZE_HHMM[1]:02d}",
+            "banner": "DAILY SCAN COMPLETED – FROZEN AT 09:45 AM" if is_frozen else None,
+        },
+        "active_trades": active_trades,
+        "trades": trades,
         "counts": {
             "bullish": len(bullish),
             "bearish": len(bearish),
-            "armed": n_armed,
-            "ready_buy": n_ready_buy,
-            "ready_sell": n_ready_sell,
+            "confirmed_buy": sum(1 for x in bullish if x.get("stage2_state") == S2_CONFIRMED_BUY),
+            "confirmed_sell": sum(1 for x in bearish if x.get("stage2_state") == S2_CONFIRMED_SELL),
+            "awaiting": sum(1 for x in all_selected if x.get("stage2_state") in S2_AWAITING_STATES),
+            "invalidated": sum(
+                1 for x in all_selected if x.get("stage2_state") in (S2_FAILED_BREAKOUT, S2_INVALIDATED)
+            ),
+            "active_trades": sum(1 for t in active_trades if t.get("status") == TRADE_STATUS_ACTIVE),
+            "breached_trades": sum(
+                1 for t in active_trades if t.get("status") == TRADE_STATUS_STOP_BREACHED
+            ),
         },
         "ws": {
             "thread_alive": bool(ws_diag.get("thread_alive")),
@@ -626,9 +1381,11 @@ def get_live_payload(*, trade_date: Optional[date] = None) -> Dict[str, Any]:
 def get_status() -> Dict[str, Any]:
     from backend.services.upstox_market_feed import feed_status
 
+    td = _today_ist()
     return {
         "ok": True,
         "ws": feed_status(),
+        "stage2_session": get_stage2_session(td),
         "last_arm": dict(_last_ws_arm),
         "last_cycle": dict(_last_cycle),
         "server_time": _now_ist().isoformat(),

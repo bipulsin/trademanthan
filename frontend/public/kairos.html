@@ -17,7 +17,7 @@
   <link rel="stylesheet" href="left-menu.css?v=3.48" />
   <link rel="stylesheet" href="theme.css?v=1.4" />
   <link rel="stylesheet" href="stockOptions.css?v=28" />
-  <link rel="stylesheet" href="kairos.css?v=4" />
+  <link rel="stylesheet" href="kairos.css?v=5" />
 </head>
 <body class="kr-page stock-options-page theme-page left-menu-web-hamburger stock-options-body" data-theme="dark">
   <div class="mobile-title-bar">
@@ -36,7 +36,7 @@
             <h1 class="settings-title so-page-title kr-title">
               <i class="fas fa-hourglass-half" aria-hidden="true"></i> TWCTO KAIROS
             </h1>
-            <p class="settings-subtitle so-subtitle-oneline kr-sub">The Opening Momentum Strategy</p>
+            <p class="settings-subtitle so-subtitle-oneline kr-sub">The Opening Momentum Strategy · NSE F&amp;O Futures</p>
           </div>
           <div class="so-header-aside kr-header-actions">
             <span class="kr-pill kr-pill-muted" id="krDatePill" title="Trade Date">
@@ -46,7 +46,7 @@
             <button type="button" class="button-41 kr-btn-setup" id="krMorningSetupBtn" title="Morning Setup (Upload CSV)">
               <span class="text"><i class="fas fa-cloud-upload-alt"></i><span class="kr-btn-label"> Morning Setup</span></span>
             </button>
-            <button type="button" class="kr-btn kr-btn-icon" id="krRefreshBtn" title="Refresh 1m momentum &amp; prices" aria-label="Refresh">
+            <button type="button" class="kr-btn kr-btn-icon" id="krRefreshBtn" title="Refresh Stage 2 &amp; live prices" aria-label="Refresh">
               <i class="fas fa-sync-alt"></i>
             </button>
           </div>
@@ -58,7 +58,32 @@
           </button>
         </nav>
 
+        <!-- Prominent 09:45 AM Daily Freeze Banner -->
+        <div id="krFreezeBanner" class="kr-freeze-banner" hidden>
+          <div class="kr-freeze-left">
+            <i class="fas fa-snowflake" aria-hidden="true"></i>
+            <div>
+              <div class="kr-freeze-title">DAILY SCAN COMPLETED – FROZEN AT 09:45 AM</div>
+              <div class="kr-freeze-sub" id="krFreezeSub">Final candidate statuses locked. No new signals or replacements will be generated today.</div>
+            </div>
+          </div>
+          <span class="kr-pill" id="krFreezeActiveTradesPill" hidden>Active Trade Monitor: ON</span>
+        </div>
+
         <div id="krBanner" class="kr-banner" hidden></div>
+
+        <!-- Active Paper / Actual Trade Monotonic Exit Monitor (stays active post-09:45) -->
+        <section class="kr-trades-panel" id="krActiveTradesPanel" hidden>
+          <div class="kr-trades-head">
+            <div class="kr-trades-title">
+              <i class="fas fa-shield-alt" aria-hidden="true"></i>
+              Active Trade Exit Monitor
+              <span class="kr-count" id="krActiveTradesCount">0</span>
+            </div>
+            <span class="kr-sub-hint">Monotonic Stop: Pre +1% EMA5/Prev Bar → Post +1% EMA9 (Intrabar LTP · Decision Support Only)</span>
+          </div>
+          <div class="kr-trades-grid" id="krActiveTradesGrid"></div>
+        </section>
 
         <section class="kr-panel" id="krPanelLive" role="tabpanel" aria-labelledby="krTabLive">
           <div class="kr-split">
@@ -68,21 +93,22 @@
                 <h2 class="kr-sub-title kr-bull">
                   <i class="fas fa-arrow-trend-up" aria-hidden="true"></i>
                   Bullish
-                  <span class="kr-count" id="krBullBadgeCount">0</span>
+                  <span class="kr-count kr-limit-pill" id="krBullBadgeCount">0/6</span>
+                  <span class="kr-stage1-pool" id="krBullPoolHint"></span>
                 </h2>
-                <span class="kr-sub-hint">%Chg &gt; 0 · Bid Qty &gt; 1,000 · Ratio &gt; 20 (desc)</span>
+                <span class="kr-sub-hint">Confirmed → Awaiting → Invalidated · Click row chevron for details</span>
               </div>
               <div class="kr-table-wrap">
                 <table class="kr-table" id="krBullTable">
                   <thead>
                     <tr>
                       <th>SYMBOL</th>
-                      <th class="num">QTY RATIO</th>
-                      <th class="num">%CHANGE</th>
-                      <th>STAGE</th>
-                      <th class="num">READY TIME</th>
-                      <th class="num">BEST BID QTY</th>
-                      <th class="num">BEST ASK QTY</th>
+                      <th>STAGE 2</th>
+                      <th class="num">LTP / VWAP</th>
+                      <th class="num">9:15 OR / BO</th>
+                      <th class="num">VOL / ACC</th>
+                      <th class="num">EMA 5 / 9</th>
+                      <th class="num">TIME</th>
                     </tr>
                   </thead>
                   <tbody id="krBullBody">
@@ -98,21 +124,22 @@
                 <h2 class="kr-sub-title kr-bear">
                   <i class="fas fa-arrow-trend-down" aria-hidden="true"></i>
                   Bearish
-                  <span class="kr-count" id="krBearBadgeCount">0</span>
+                  <span class="kr-count kr-limit-pill" id="krBearBadgeCount">0/6</span>
+                  <span class="kr-stage1-pool" id="krBearPoolHint"></span>
                 </h2>
-                <span class="kr-sub-hint">%Chg &lt; 0 · Ask Qty &gt; 1,000 · Ratio &gt; 20 (desc)</span>
+                <span class="kr-sub-hint">Confirmed → Awaiting → Invalidated · Click row chevron for details</span>
               </div>
               <div class="kr-table-wrap">
                 <table class="kr-table" id="krBearTable">
                   <thead>
                     <tr>
                       <th>SYMBOL</th>
-                      <th class="num">QTY RATIO</th>
-                      <th class="num">%CHANGE</th>
-                      <th>STAGE</th>
-                      <th class="num">READY TIME</th>
-                      <th class="num">BEST BID QTY</th>
-                      <th class="num">BEST ASK QTY</th>
+                      <th>STAGE 2</th>
+                      <th class="num">LTP / VWAP</th>
+                      <th class="num">9:15 OR / BO</th>
+                      <th class="num">VOL / ACC</th>
+                      <th class="num">EMA 5 / 9</th>
+                      <th class="num">TIME</th>
                     </tr>
                   </thead>
                   <tbody id="krBearBody">
@@ -127,7 +154,7 @@
     </main>
   </div>
 
-  <!-- Morning Setup Modal -->
+  <!-- Morning Setup Modal (Stage 1 — Untouched) -->
   <div class="kr-modal" id="krSetupModal" hidden>
     <div class="kr-modal-card" role="dialog" aria-modal="true" aria-labelledby="krSetupTitle">
       <header class="kr-modal-head">
@@ -150,7 +177,7 @@
       <div class="kr-rules-box">
         <div><strong class="pos">BULLISH:</strong> %CHANGE &gt; 0, BEST BID QTY &gt; 1,000, QTY RATIO (Bid/Ask) &gt; 20</div>
         <div><strong class="neg">BEARISH:</strong> %CHANGE &lt; 0, BEST ASK QTY &gt; 1,000, QTY RATIO (Ask/Bid) &gt; 20</div>
-        <div><strong class="warn">1M ENGINE:</strong> WS armed at 09:14 IST (priority #1). 1st 1m green/red → ARMED; break &amp; close beyond 1st 1m H/L → READY BUY / READY SELL.</div>
+        <div><strong class="warn">STAGE 2:</strong> Top 6 Bullish &amp; Top 6 Bearish NSE F&amp;O Futures monitored until 09:45 AM IST freeze (active trades stay monitored).</div>
       </div>
 
       <div class="kr-modal-status" id="krUploadStatus" hidden></div>
@@ -158,15 +185,50 @@
 
       <div class="kr-modal-actions">
         <button type="button" class="kr-btn" id="krSetupCancel">Close</button>
-        <button type="button" class="kr-btn kr-btn-primary" id="krUploadBtn" disabled>
-          <i class="fas fa-play" aria-hidden="true"></i> Upload &amp; Process
+        <button type="button" class="kr-btn kr-btn-primary" id="krUploadSubmit" disabled>
+          <i class="fas fa-upload" aria-hidden="true"></i> Upload &amp; Arm WS
         </button>
       </div>
     </div>
   </div>
 
-  <script src="theme.js?v=1.4"></script>
+  <!-- Record Actual Broker Execution Modal (Decision-Support Monitoring Only) -->
+  <div class="kr-modal" id="krActualTradeModal" hidden>
+    <div class="kr-modal-card" role="dialog" aria-modal="true" aria-labelledby="krActualModalTitle">
+      <header class="kr-modal-head">
+        <div>
+          <h2 id="krActualModalTitle"><i class="fas fa-receipt" aria-hidden="true"></i> Record Actual Execution</h2>
+          <p class="kr-modal-sub" id="krActualModalSub">Enter your actual broker execution price to start monotonic EMA5/EMA9 intrabar exit monitoring. No broker order is placed.</p>
+        </div>
+        <button type="button" class="kr-btn kr-btn-icon" id="krActualClose" aria-label="Close">
+          <i class="fas fa-times"></i>
+        </button>
+      </header>
+      <div class="kr-form-grid">
+        <label class="kr-field">
+          <span>Execution Price (₹)</span>
+          <input type="number" step="0.05" id="krActualPrice" placeholder="e.g. 397.10" />
+        </label>
+        <label class="kr-field">
+          <span>Quantity (Shares / Lots)</span>
+          <input type="number" step="1" id="krActualQty" placeholder="Lot size" />
+        </label>
+        <label class="kr-field kr-field-wide">
+          <span>Broker Order ID (optional)</span>
+          <input type="text" id="krActualOrderId" placeholder="Upstox order reference" />
+        </label>
+      </div>
+      <div class="kr-modal-error" id="krActualError" hidden></div>
+      <div class="kr-modal-actions">
+        <button type="button" class="kr-btn" id="krActualCancel">Cancel</button>
+        <button type="button" class="kr-btn kr-btn-primary" id="krActualSubmit">
+          <i class="fas fa-shield-alt" aria-hidden="true"></i> Start Actual Exit Monitor
+        </button>
+      </div>
+    </div>
+  </div>
+
   <script src="left-menu.js?v=3.92"></script>
-  <script src="kairos.js?v=9"></script>
+  <script src="kairos.js?v=5"></script>
 </body>
 </html>

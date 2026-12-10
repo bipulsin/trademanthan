@@ -5,21 +5,63 @@ from __future__ import annotations
 STRATEGY_KEY = "kairos"
 PRIORITY_PROVIDER_NAME = "kairos"
 
-# Pre-open CSV qualification thresholds.
+# Stage 1 pre-open CSV qualification thresholds (DO NOT MODIFY).
 MIN_BID_ASK_QTY = 1000.0
 MIN_QTY_RATIO = 20.0
 
-# Bias classification.
+# Stage 1 bias classification.
 BIAS_BULLISH = "BULLISH"
 BIAS_BEARISH = "BEARISH"
 BIAS_NONE = "NONE"
 
-# 1-minute opening momentum signal stages.
+# Legacy Stage 2 1-minute stages (kept for backwards compatibility).
 STAGE_WATCHING = "WATCHING"
 STAGE_ARMED = "ARMED"
 STAGE_READY_BUY = "READY_BUY"
 STAGE_READY_SELL = "READY_SELL"
 STAGE_INVALID = "INVALID"
+
+# Stage 2 candidate limit & daily freeze.
+MAX_STAGE2_CANDIDATES_PER_SIDE = 6
+STAGE2_FREEZE_HHMM = (9, 45)
+
+# Stage 2 signal classification states.
+S2_WAITING = "WAITING"
+S2_BREAKOUT_DETECTED = "BREAKOUT_DETECTED"
+S2_VOLUME_CONFIRMED = "VOLUME_CONFIRMED"
+S2_CONFIRMED_BUY = "CONFIRMED_BUY"
+S2_CONFIRMED_SELL = "CONFIRMED_SELL"
+S2_FAILED_BREAKOUT = "FAILED_BREAKOUT"
+S2_INVALIDATED = "INVALIDATED"
+
+S2_CONFIRMED_STATES = frozenset({S2_CONFIRMED_BUY, S2_CONFIRMED_SELL})
+S2_AWAITING_STATES = frozenset({S2_VOLUME_CONFIRMED, S2_BREAKOUT_DETECTED, S2_WAITING})
+S2_TERMINAL_REJECT_STATES = frozenset({S2_FAILED_BREAKOUT, S2_INVALIDATED})
+
+# Volume confirmation quality states.
+VOL_PENDING = "PENDING"
+VOL_STRONG = "STRONG"
+VOL_MODERATE = "MODERATE"
+VOL_WEAK = "WEAK"
+VOL_UNAVAILABLE = "UNAVAILABLE"
+
+# Breakout acceptance states.
+ACC_PENDING = "PENDING"
+ACC_HOLDING = "HOLDING"
+ACC_ACCEPTED = "ACCEPTED"
+ACC_REJECTED = "REJECTED"
+
+# Trade tracking (strictly separate from Stage 2 signals; monitoring only).
+TRADE_TYPE_PAPER = "PAPER"
+TRADE_TYPE_ACTUAL = "ACTUAL"
+TRADE_STATUS_ACTIVE = "ACTIVE"
+TRADE_STATUS_STOP_BREACHED = "STOP_BREACHED"
+TRADE_STATUS_CLOSED = "CLOSED"
+
+# Exit trailing modes.
+TRAIL_EMA5_PREV = "EMA5_OR_PREV_BAR"
+TRAIL_EMA9 = "EMA9"
+PROFIT_TRAIL_SWITCH_PCT = 0.01  # +1.0% favourable move from execution price
 
 # IST schedule windows.
 WS_ARM_HHMM = (9, 14)

@@ -58,6 +58,11 @@ _WS_1M_STATE: Dict[Tuple[str, str], Dict[str, Any]] = {}
 _WS_1M_LAST_FLUSH: Dict[Tuple[str, str], float] = {}
 # Per-minute sum of last-traded quantities (ltq) when I1 bar volume is absent.
 _MINUTE_LTQ_VOL: Dict[Tuple[str, str], int] = {}
+# Per-minute opening cumulative exchange volume (vtt) for exact forming-candle delta volume.
+# Value is None when the feed joined mid-minute (prevents substituting cumulative vtt).
+_MINUTE_VTT_OPEN: Dict[Tuple[str, str], Optional[int]] = {}
+# Last seen (minute_iso, vtt) per instrument key for clean minute rollover baselines.
+_LAST_VTT_BY_KEY: Dict[str, Tuple[str, int]] = {}
 # Per-IST-minute tick counts by segment (EQ / INDEX / FUT / OTHER) for OLH diagnosis.
 _SEG_TICK_LOCK = threading.Lock()
 _SEG_TICK_MINUTE: Optional[str] = None  # "HH:MM" IST
@@ -331,13 +336,89 @@ def _accumulate_ltq_volume(ik: str, minute_iso: str, ltq: int) -> int:
 
 
 def _reset_ltq_volume_caches_if_new_ist_day() -> None:
-    global _MINUTE_LTQ_VOL
+    global _MINUTE_LTQ_VOL, _MINUTE_VTT_OPEN, _LAST_VTT_BY_KEY
     now = datetime.now(IST)
     day_key = now.strftime("%Y-%m-%d")
     if getattr(_reset_ltq_volume_caches_if_new_ist_day, "_day", None) == day_key:
         return
     _MINUTE_LTQ_VOL = {}
+    _MINUTE_VTT_OPEN = {}
+    _LAST_VTT_BY_KEY = {}
     _reset_ltq_volume_caches_if_new_ist_day._day = day_key  # type: ignore[attr-defined]
+
+
+def _compute_vtt_delta_volume(
+    ik: str,
+    minute_start: datetime,
+    vtt: Optional[int],
+) -> Tuple[Optional[int], bool]:
+    """Compute exact forming 1-minute candle volume via cumulative exchange vtt delta.
+
+    Returns ``(delta_volume, is_complete)``:
+      - At 09:15 IST, session volume starts at 0 so ``vtt`` IS the exact 09:15 bar volume.
+      - On clean minute rollover (prev minute was immediately preceding minute),
+        baseline = last vtt of preceding minute -> exact forming candle volume.
+      - On mid-minute join/reconnect, baseline is unknown -> returns ``(None, False)``
+        so cumulative session vtt is NEVER silently substituted as individual candle volume.
+    """
+    if vtt is None or vtt < 0:
+        return None, False
+    minute_iso = minute_start.isoformat()
+    key = (ik, minute_iso)
+    prev_seen = _LAST_VTT_BY_KEY.get(ik)
+
+    if key not in _MINUTE_VTT_OPEN:
+        if minute_start.hour == 9 and minute_start.minute == 15:
+            _MINUTE_VTT_OPEN[key] = 0
+        elif prev_seen is not None:
+            prev_min_iso, prev_vtt = prev_seen
+            try:
+                prev_dt = datetime.fromisoformat(prev_min_iso)
+                if prev_dt.tzinfo is None:
+                    prev_dt = IST.localize(prev_dt)
+                else:
+                    prev_dt = prev_dt.astimezone(IST)
+                # Adjacent minute (or small quiet gap with zero trades between prev and curr):
+                # prev_vtt is the exact cumulative volume at the start of this minute.
+                if prev_dt.date() == minute_start.date() and prev_dt < minute_start:
+                    _MINUTE_VTT_OPEN[key] = int(prev_vtt)
+                else:
+                    _MINUTE_VTT_OPEN[key] = None
+            except ValueError:
+                _MINUTE_VTT_OPEN[key] = None
+        else:
+            # First tick ever seen for this key after 09:15 (mid-minute join / WS reconnect).
+            _MINUTE_VTT_OPEN[key] = None
+
+    _LAST_VTT_BY_KEY[ik] = (minute_iso, int(vtt))
+    baseline = _MINUTE_VTT_OPEN.get(key)
+    if baseline is None:
+        return None, False
+    delta = int(vtt) - int(baseline)
+    return (max(0, delta), True)
+
+
+def _parse_i1_timestamp(ts_raw: Any) -> Optional[datetime]:
+    """Parse Upstox marketOHLC I1 timestamp (epoch ms/sec string/int or ISO-8601) -> IST."""
+    if ts_raw is None:
+        return None
+    s = str(ts_raw).strip()
+    if not s:
+        return None
+    # Upstox V3 protobuf sends epoch milliseconds as a numeric string, e.g. "1796895540000".
+    try:
+        n = float(s)
+        if n > 1e11:
+            n = n / 1000.0
+        if n > 1e8:
+            return datetime.fromtimestamp(n, tz=IST)
+    except (TypeError, ValueError, OSError, OverflowError):
+        pass
+    try:
+        dt = datetime.fromisoformat(s.replace("Z", "+00:00"))
+        return IST.localize(dt) if dt.tzinfo is None else dt.astimezone(IST)
+    except ValueError:
+        return None
 
 
 def _persist_ws_1m_candle(ik: str, minute_iso: str, candle: Dict[str, Any]) -> None:
@@ -735,7 +816,7 @@ def _ltt_from_mff(mff: Optional[Dict[str, Any]]) -> Any:
 
 
 def _extract_feed_fields(feed_val: Any) -> Dict[str, Any]:
-    """Parse OI, LTP, LTT, depth, tbq/tsq from one WS feed entry."""
+    """Parse OI, LTP, LTT, ATP (VWAP), VTT (cum vol), depth, tbq/tsq from one WS feed entry."""
     oi, ltp = _extract_oi_ltp_from_feed_value(feed_val)
     mff = _market_ff_from_feed(feed_val)
     bid_q = ask_q = 0
@@ -743,6 +824,8 @@ def _extract_feed_fields(feed_val: Any) -> Dict[str, Any]:
     tbq = tsq = 0
     ltq = 0
     ltt = None
+    vtt: Optional[int] = None
+    atp: Optional[float] = None
     best_bid = best_ask = None
     if mff:
         bid_q, ask_q, depth_ratio = _depth_from_mff(mff)
@@ -754,12 +837,28 @@ def _extract_feed_fields(feed_val: Any) -> Dict[str, Any]:
             tsq = int(float(mff.get("tsq") or 0))
         except (TypeError, ValueError):
             tbq = tsq = 0
+        if mff.get("vtt") is not None:
+            try:
+                vtt_val = int(float(mff.get("vtt")))
+                if vtt_val >= 0:
+                    vtt = vtt_val
+            except (TypeError, ValueError):
+                vtt = None
+        if mff.get("atp") is not None:
+            try:
+                atp_val = float(mff.get("atp"))
+                if atp_val > 0:
+                    atp = atp_val
+            except (TypeError, ValueError):
+                atp = None
     pressure = (tbq / tsq) if tsq > 0 else (2.0 if tbq > 0 else 1.0)
     return {
         "oi": oi,
         "ltp": ltp,
         "ltt": ltt,
         "ltq": ltq,
+        "vtt": vtt,
+        "atp": atp,
         "best_bid": best_bid,
         "best_ask": best_ask,
         "bid_depth_qty": bid_q,
@@ -875,10 +974,25 @@ def _ingest_feed_response_dict(d: Dict[str, Any]) -> None:
                     oi_chg_tick = int(eff_oi) - int(prev["oi"])
                 except (TypeError, ValueError):
                     oi_chg_tick = 0
+            exch_ts = _ltt_to_ist(parsed.get("ltt"), now_ist)
+            # Bucket volume by *exchange* minute (not wall clock).
+            exch_minute_start = exch_ts.replace(second=0, microsecond=0)
+            exch_minute_iso = exch_minute_start.isoformat()
+            eff_vtt = parsed.get("vtt") if parsed.get("vtt") is not None else prev.get("vtt")
+            eff_atp = parsed.get("atp") if parsed.get("atp") is not None else prev.get("atp")
+            vtt_delta_vol, vtt_delta_complete = _compute_vtt_delta_volume(
+                ik, exch_minute_start, parsed.get("vtt")
+            )
             row = {
                 "oi": eff_oi,
                 "ltp": eff_ltp,
                 "oi_change": oi_chg_tick,
+                "vtt": eff_vtt,
+                "atp": eff_atp,
+                "ltt": exch_ts.isoformat(),
+                "forming_minute_iso": exch_minute_iso,
+                "forming_vol": vtt_delta_vol if vtt_delta_complete else None,
+                "forming_vol_complete": bool(vtt_delta_complete),
                 "bid_depth_qty": parsed.get("bid_depth_qty", prev.get("bid_depth_qty", 0)),
                 "ask_depth_qty": parsed.get("ask_depth_qty", prev.get("ask_depth_qty", 0)),
                 "depth_imbalance_ratio": parsed.get("depth_imbalance_ratio", prev.get("depth_imbalance_ratio", 1.0)),
@@ -890,10 +1004,13 @@ def _ingest_feed_response_dict(d: Dict[str, Any]) -> None:
             if row.get("oi") is None and row.get("ltp") is None:
                 continue
             _OI_LTP_BY_KEY[ik] = row
-            exch_ts = _ltt_to_ist(parsed.get("ltt"), now_ist)
-            # Bucket volume by *exchange* minute (not wall clock).
-            exch_minute_iso = exch_ts.replace(second=0, microsecond=0).isoformat()
             tick_vol = _accumulate_ltq_volume(ik, exch_minute_iso, int(parsed.get("ltq") or 0))
+            eff_bar_vol = vtt_delta_vol if vtt_delta_complete else (tick_vol if tick_vol > 0 else None)
+            bar_vol_src = (
+                "ltp_vtt"
+                if vtt_delta_complete
+                else ("ltp_ltq" if tick_vol > 0 else "ltp_tick")
+            )
             # Persist 1m on LTP alone — EQ/INDEX often have no OI; requiring both
             # previously dropped all cash/index bars (futures-only DB symptom).
             if eff_ltp is not None:
@@ -903,27 +1020,22 @@ def _ingest_feed_response_dict(d: Dict[str, Any]) -> None:
                     _nullable_int(eff_oi),  # None for EQ/INDEX — never coerce to 0 gate
                     now,
                     exchange_ts=exch_ts,
-                    volume=tick_vol if tick_vol > 0 else None,
+                    volume=eff_bar_vol,
                     bid_depth_qty=int(row.get("bid_depth_qty") or 0) or None,
                     ask_depth_qty=int(row.get("ask_depth_qty") or 0) or None,
                     tbq=int(row.get("tbq") or 0) or None,
                     tsq=int(row.get("tsq") or 0) or None,
-                    candle_source="ltp_tick" if tick_vol <= 0 else "ltp_ltq",
+                    candle_source=bar_vol_src,
                 )
             for i1 in parsed.get("i1_bars") or []:
                 ts_raw = i1.get("timestamp")
                 if not ts_raw:
                     continue
-                try:
-                    dt = datetime.fromisoformat(str(ts_raw).replace("Z", "+00:00"))
-                    if dt.tzinfo is None:
-                        dt = IST.localize(dt)
-                    else:
-                        dt = dt.astimezone(IST)
-                    minute_start = dt.replace(second=0, microsecond=0)
-                    minute_iso = minute_start.isoformat()
-                except (TypeError, ValueError):
+                dt = _parse_i1_timestamp(ts_raw)
+                if dt is None:
                     continue
+                minute_start = dt.replace(second=0, microsecond=0)
+                minute_iso = minute_start.isoformat()
                 # Store I1 alongside tick-built (does not overwrite tick OHLC).
                 try:
                     _builder().attach_i1(
@@ -933,13 +1045,13 @@ def _ingest_feed_response_dict(d: Dict[str, Any]) -> None:
                         high=float(i1["high"]),
                         low=float(i1["low"]),
                         close=float(i1["close"]),
-                        volume=int(i1["volume"]) if i1.get("volume") else None,
+                        volume=int(i1["volume"]) if i1.get("volume") is not None else None,
                     )
                     _builder().flush_closed()
                 except Exception:
                     logger.debug("i1 attach failed %s", ik, exc_info=True)
                 oi_val = _nullable_int(eff_oi if eff_oi is not None else prev.get("oi"))
-                i1_vol = int(i1["volume"]) if i1.get("volume") else None
+                i1_vol = int(i1["volume"]) if i1.get("volume") is not None else None
                 candle = {
                     "open": i1["open"],
                     "high": i1["high"],
@@ -956,15 +1068,18 @@ def _ingest_feed_response_dict(d: Dict[str, Any]) -> None:
                     "tsq": int(row.get("tsq") or 0) or None,
                     "candle_source": "i1",
                 }
-                # Only seed persist from I1 when no tick-built bar yet for this minute.
+                # Seed from I1 when absent; when tick-built exists, attach exact exchange I1 volume.
                 with _CANDLE_LOCK:
                     existing = _WS_1M_STATE.get((ik, minute_iso))
                     if existing and existing.get("candle_source") != "i1":
-                        # Keep tick-built OHLC; annotate source remains ltp_*
                         existing["i1_open"] = i1["open"]
                         existing["i1_high"] = i1["high"]
                         existing["i1_low"] = i1["low"]
                         existing["i1_close"] = i1["close"]
+                        if i1_vol is not None:
+                            existing["i1_volume"] = i1_vol
+                            existing["volume"] = i1_vol
+                            _persist_ws_1m_candle(ik, minute_iso, existing)
                     else:
                         _WS_1M_STATE[(ik, minute_iso)] = candle
                         _persist_ws_1m_candle(ik, minute_iso, candle)
@@ -998,6 +1113,12 @@ def _ingest_feed_response_dict(d: Dict[str, Any]) -> None:
                     on_upstox_commodities_div_tick(ik, ltp=float(eff_ltp), now=now_ist)
                 except Exception as cd_exc:
                     logger.debug("upstox_market_feed: commodities_div tick skipped %s: %s", ik, cd_exc)
+                try:
+                    from backend.services.kairos.service import on_kairos_ltp_tick
+
+                    on_kairos_ltp_tick(ik, ltp=float(eff_ltp), now=exch_ts)
+                except Exception as kr_exc:
+                    logger.debug("upstox_market_feed: kairos tick skipped %s: %s", ik, kr_exc)
                 try:
                     from backend.services.multi_leg_ws_ltp import on_upstox_multi_leg_tick
 
@@ -1586,7 +1707,7 @@ def get_ws_1m_candles_in_memory(instrument_key: str, session_date=None) -> List[
     ik = _normalize_ik(instrument_key)
     if not ik:
         return []
-    out: List[Dict[str, Any]] = []
+    by_min: Dict[datetime, Dict[str, Any]] = {}
     try:
         builder = _builder()
         builder.flush_closed()
@@ -1594,24 +1715,69 @@ def get_ws_1m_candles_in_memory(instrument_key: str, session_date=None) -> List[
             for (k_ik, ms), c in list(builder._state.items()):
                 if _normalize_ik(k_ik) != ik:
                     continue
-                if session_date is not None and ms.astimezone(IST).date() != session_date:
+                ms_ist = ms.astimezone(IST)
+                if session_date is not None and ms_ist.date() != session_date:
                     continue
-                out.append(
-                    {
-                        "timestamp": ms.astimezone(IST),
-                        "open": float(c.open),
-                        "high": float(c.high),
-                        "low": float(c.low),
-                        "close": float(c.close),
-                        "volume": c.volume,
-                        "state": c.state,
-                        "source": "ws_mem",
-                    }
-                )
+                by_min[ms_ist] = {
+                    "timestamp": ms_ist,
+                    "open": float(c.open),
+                    "high": float(c.high),
+                    "low": float(c.low),
+                    "close": float(c.close),
+                    "volume": c.volume,
+                    "state": c.state,
+                    "source": "ws_mem",
+                }
     except Exception:
         logger.debug("get_ws_1m_candles_in_memory failed %s", ik, exc_info=True)
-    out.sort(key=lambda r: r["timestamp"])
-    return out
+    # Overlay exact exchange I1 bar volumes captured in _WS_1M_STATE.
+    try:
+        with _CANDLE_LOCK:
+            for (k_ik, min_iso), st in list(_WS_1M_STATE.items()):
+                if _normalize_ik(k_ik) != ik:
+                    continue
+                dt = _parse_i1_timestamp(min_iso)
+                if dt is None:
+                    continue
+                ms_ist = dt.replace(second=0, microsecond=0)
+                if session_date is not None and ms_ist.date() != session_date:
+                    continue
+                i1_vol = st.get("i1_volume") if st.get("i1_volume") is not None else st.get("volume")
+                if ms_ist in by_min:
+                    if st.get("candle_source") == "i1" or st.get("i1_volume") is not None:
+                        by_min[ms_ist]["volume"] = i1_vol
+                        by_min[ms_ist]["source"] = "ws_i1"
+                elif st.get("open") and st.get("close"):
+                    by_min[ms_ist] = {
+                        "timestamp": ms_ist,
+                        "open": float(st["open"]),
+                        "high": float(st["high"]),
+                        "low": float(st["low"]),
+                        "close": float(st["close"]),
+                        "volume": i1_vol,
+                        "state": "closed" if st.get("candle_source") == "i1" else "open",
+                        "source": "ws_i1" if st.get("candle_source") == "i1" else "ws_state",
+                    }
+    except Exception:
+        logger.debug("get_ws_1m_candles_in_memory overlay failed %s", ik, exc_info=True)
+    return [by_min[k] for k in sorted(by_min.keys())]
+
+
+def get_ws_live_snapshot(instrument_key: str) -> Optional[Dict[str, Any]]:
+    """Return live LTP, exchange ATP (VWAP), cumulative VTT, and forming 1m volume if fresh."""
+    row = get_ws_feed_row(instrument_key)
+    if not row:
+        return None
+    return {
+        "ltp": float(row["ltp"]) if row.get("ltp") is not None else None,
+        "atp": float(row["atp"]) if row.get("atp") is not None else None,
+        "vtt": int(row["vtt"]) if row.get("vtt") is not None else None,
+        "ltt": row.get("ltt"),
+        "forming_minute_iso": row.get("forming_minute_iso"),
+        "forming_vol": int(row["forming_vol"]) if row.get("forming_vol") is not None else None,
+        "forming_vol_complete": bool(row.get("forming_vol_complete")),
+        "age_sec": row.get("age_sec"),
+    }
 
 
 def get_ws_feed_row(instrument_key: str) -> Optional[Dict[str, Any]]:
