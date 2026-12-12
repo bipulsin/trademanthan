@@ -194,7 +194,9 @@
         body: JSON.stringify({ config: readConfig() }),
       });
       var runId = out.run_id;
-      sessionStorage.setItem("lunchedge_run_id", runId);
+      try {
+        sessionStorage.setItem("lunchedge_run_id", runId);
+      } catch (e) {}
       setStatus("Backtest queued: " + runId);
       pollRun(runId);
     } catch (e) {

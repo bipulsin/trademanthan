@@ -82,6 +82,9 @@ def update_config(payload: Dict[str, Any]) -> Dict[str, Any]:
     bootstrap()
     current = db.get_config().to_dict()
     current.update({k: v for k, v in (payload or {}).items() if v is not None})
+    # Default / migrate to Upstox when unset.
+    if not current.get("data_provider"):
+        current["data_provider"] = "upstox"
     cfg = LunchEdgeConfig.from_dict(current)
     db.save_config(cfg)
     return cfg.to_dict()

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import logging
-from datetime import date
+from datetime import date, datetime
 from typing import Any, Dict, List, Optional
 
 from sqlalchemy import text
@@ -138,9 +138,23 @@ def resolve_lot_size(symbol: str, trade_date: date) -> Optional[int]:
         return _MEMORY_LOTS[sym]
 
     try:
-        from backend.services.chart_instrument_resolver import lookup_future_lot_size
+        from backend.services.chart_instrument_resolver import (
+            _future_lot_index,
+            lookup_future_lot_size,
+        )
 
+        # Exact trading-symbol match first (e.g. YESBANK29DEC26FUT).
         lot = lookup_future_lot_size(trading_symbol=sym)
+        if not lot:
+            # Underlying equity symbol → near/current month FUT lot from Upstox master.
+            index = _future_lot_index()
+            contracts = (index.get("by_underlying_fut") or {}).get(sym) or []
+            if contracts:
+                # Prefer non-expired, else latest listed.
+                now_ms = int(datetime.now().timestamp() * 1000)
+                live = [c for c in contracts if int(c.get("expiry") or 0) >= now_ms]
+                chosen = (live or contracts)[0]
+                lot = chosen.get("lot_size")
         if lot and int(lot) > 0:
             lot_i = int(lot)
             _MEMORY_LOTS[sym] = lot_i
@@ -149,13 +163,13 @@ def resolve_lot_size(symbol: str, trade_date: date) -> Optional[int]:
                     sym,
                     lot_i,
                     effective_from=date(2000, 1, 1),
-                    source="CURRENT_MASTER",
+                    source="UPSTOX_FUT_MASTER",
                 )
             except Exception:
-                logger.debug("persist CURRENT_MASTER lot skipped", exc_info=True)
+                logger.debug("persist UPSTOX_FUT_MASTER lot skipped", exc_info=True)
             return lot_i
     except Exception:
-        logger.debug("lookup_future_lot_size failed for %s", sym, exc_info=True)
+        logger.debug("Upstox futures lot lookup failed for %s", sym, exc_info=True)
 
     try:
         from backend.services.lunchedge.candles import _openalgo_client

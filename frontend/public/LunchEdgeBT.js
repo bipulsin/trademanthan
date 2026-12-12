@@ -34,7 +34,8 @@
 
   function qs() {
     var p = new URLSearchParams(window.location.search);
-    return p.get("run_id") || sessionStorage.getItem("lunchedge_run_id") || "";
+    // Prefer explicit URL only. Stale sessionStorage often points at a failed 0-trade run.
+    return p.get("run_id") || "";
   }
 
   function fmt(n, d) {
@@ -367,9 +368,18 @@
   async function load() {
     try {
       setStatus("Loading analytics…");
-      if (!state.runId) {
-        var st = await api("/api/lunchedge/backtest/status");
-        if (st && st.run_id) state.runId = st.run_id;
+      var latest = await api("/api/lunchedge/backtest/status");
+      var urlRun = qs();
+      // Always prefer the latest completed run unless URL explicitly asks for another.
+      if (urlRun) {
+        state.runId = urlRun;
+      } else if (latest && latest.run_id) {
+        state.runId = latest.run_id;
+        try {
+          sessionStorage.setItem("lunchedge_run_id", latest.run_id);
+        } catch (e) {}
+      } else {
+        state.runId = sessionStorage.getItem("lunchedge_run_id") || "";
       }
       if (!state.runId) {
         setStatus("No backtest run found. Start one from LunchEdge.", true);
@@ -380,15 +390,35 @@
         setStatus(data.error, true);
         return;
       }
+      // If this run has 0 trades but a newer completed run exists, switch automatically
+      // (covers stale ?run_id= / sessionStorage pointing at a failed MISSING_LOT run).
+      var m0 = data.metrics || {};
+      var nTrades = Number(m0.total_trades || 0);
+      if (
+        nTrades === 0 &&
+        latest &&
+        latest.run_id &&
+        latest.run_id !== state.runId &&
+        latest.status === "completed"
+      ) {
+        state.runId = latest.run_id;
+        try {
+          sessionStorage.setItem("lunchedge_run_id", latest.run_id);
+          if (window.history && window.history.replaceState) {
+            window.history.replaceState({}, "", "LunchEdgeBT.html?run_id=" + encodeURIComponent(latest.run_id));
+          }
+        } catch (e) {}
+        data = await api("/api/lunchedge/analytics?" + filterParams());
+        m0 = data.metrics || {};
+        nTrades = Number(m0.total_trades || 0);
+      }
       if (data.run && data.run.status && data.run.status !== "completed") {
         setStatus("Run " + data.run.run_id + ": " + data.run.status + " — " + (data.run.message || ""));
         if (data.run.status === "running" || data.run.status === "pending") {
           setTimeout(load, 2000);
         }
       } else {
-        var m0 = data.metrics || {};
         var s0 = data.setups || (m0 && m0.setups) || {};
-        var nTrades = Number(m0.total_trades || 0);
         var missingLot = Number(s0.missing_lot_size || 0);
         var missingPx = Number(s0.missing_market_data || 0);
         if (nTrades === 0) {
@@ -402,7 +432,7 @@
               (data.run && data.run.run_id) +
               " completed with 0 trades" +
               (why.length ? " (" + why.join(", ") + ")" : "") +
-              ". Re-run from LunchEdge after data/config is ready.",
+              ". Open LunchEdge and click Run Backtest.",
             true
           );
         } else {

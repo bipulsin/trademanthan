@@ -61,7 +61,7 @@ DEFAULT_CONFIG = {
     "brokerage_pct": DEFAULT_BROKERAGE_PCT,
     "slippage_pct": DEFAULT_SLIPPAGE_PCT,
     "other_charges_pct": DEFAULT_OTHER_CHARGES_PCT,
-    "data_provider": "openalgo",
+    "data_provider": "upstox",
     "bar_interval": "5m",
 }
 

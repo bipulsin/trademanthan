@@ -1,4 +1,4 @@
-"""Historical equity candle loader for LunchEdge (OpenAlgo primary)."""
+"""Historical equity candle loader for LunchEdge (Upstox primary, OpenAlgo optional)."""
 
 from __future__ import annotations
 
@@ -15,11 +15,12 @@ logger = logging.getLogger(__name__)
 IST = pytz.timezone("Asia/Kolkata")
 
 _CACHE: Dict[Tuple[str, str, str, str], List[Dict[str, Any]]] = {}
+_EQ_KEY_CACHE: Dict[str, Optional[str]] = {}
 
 
 def _load_dotenv_keys() -> Dict[str, str]:
     out: Dict[str, str] = {}
-    for candidate in (Path(".env"), Path("/Users/bipulsahay/TradeManthan/.env")):
+    for candidate in (Path(".env"), Path("/Users/bipulsahay/TradeManthan/.env"), Path("/app/.env")):
         if not candidate.exists():
             continue
         for line in candidate.read_text(encoding="utf-8", errors="ignore").splitlines():
@@ -49,21 +50,96 @@ def _openalgo_client():
     return openalgo_api(api_key=api_key, host=host)
 
 
+def _upstox_service():
+    from backend.config import settings
+    from backend.services.upstox_service import UpstoxService
+
+    return UpstoxService(settings.UPSTOX_API_KEY, settings.UPSTOX_API_SECRET)
+
+
+def resolve_equity_instrument_key(symbol: str) -> Optional[str]:
+    """Resolve NSE equity Upstox instrument key (``NSE_EQ|…``)."""
+    sym = str(symbol or "").strip().upper()
+    if not sym:
+        return None
+    if sym in _EQ_KEY_CACHE:
+        return _EQ_KEY_CACHE[sym]
+
+    ik: Optional[str] = None
+    try:
+        from sqlalchemy import text
+
+        from backend.database import SessionLocal
+
+        db = SessionLocal()
+        try:
+            row = db.execute(
+                text(
+                    """
+                    SELECT TRIM(stock_instrument_key) AS ik
+                    FROM arbitrage_master
+                    WHERE UPPER(TRIM(stock)) = :sym
+                      AND stock_instrument_key IS NOT NULL
+                      AND TRIM(stock_instrument_key) <> ''
+                    LIMIT 1
+                    """
+                ),
+                {"sym": sym},
+            ).mappings().first()
+            if row and row.get("ik"):
+                cand = str(row["ik"]).strip().replace(":", "|")
+                if cand.upper().startswith("NSE_EQ|"):
+                    ik = cand
+        finally:
+            db.close()
+    except Exception:
+        logger.debug("arbitrage_master equity key lookup failed for %s", sym, exc_info=True)
+
+    if not ik:
+        try:
+            cand = _upstox_service().get_instrument_key(sym)
+            if cand:
+                cand = str(cand).strip().replace(":", "|")
+                if "|" in cand:
+                    ik = cand
+        except Exception:
+            logger.debug("Upstox get_instrument_key failed for %s", sym, exc_info=True)
+
+    _EQ_KEY_CACHE[sym] = ik
+    return ik
+
+
+def _interval_to_upstox(interval: str) -> str:
+    raw = str(interval or "5m").strip().lower()
+    mapping = {
+        "1m": "minutes/1",
+        "5m": "minutes/5",
+        "10m": "minutes/10",
+        "15m": "minutes/15",
+        "30m": "minutes/30",
+        "1h": "hours/1",
+        "minutes/1": "minutes/1",
+        "minutes/5": "minutes/5",
+        "minutes/10": "minutes/10",
+        "minutes/15": "minutes/15",
+        "minutes/30": "minutes/30",
+        "hours/1": "hours/1",
+    }
+    return mapping.get(raw, "minutes/5")
+
+
 def _to_ist(ts: Any) -> Optional[datetime]:
     if ts is None:
         return None
     if isinstance(ts, datetime):
         dt = ts
     else:
-        # pandas.Timestamp and similar
         if hasattr(ts, "to_pydatetime"):
             try:
                 dt = ts.to_pydatetime()
             except Exception:
                 dt = None
-            if isinstance(dt, datetime):
-                pass
-            else:
+            if not isinstance(dt, datetime):
                 dt = None
         else:
             dt = None
@@ -74,7 +150,6 @@ def _to_ist(ts: Any) -> Optional[datetime]:
             except ValueError:
                 return None
     if dt.tzinfo is None:
-        # OpenAlgo equity history is typically already in IST wall-clock.
         return IST.localize(dt)
     return dt.astimezone(IST)
 
@@ -101,9 +176,6 @@ def _normalize_bars(raw_rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
             vol = float(r.get("volume") or 0)
         except (TypeError, ValueError):
             vol = 0.0
-        # OpenAlgo timestamps for NSE often arrive as UTC (09:15 IST == 03:45 UTC).
-        # If localized naive above assumed IST wrongly, detect and shift.
-        # Heuristic: if hour < 9 and we expected market hours, try UTC reinterpret.
         out.append(
             {
                 "timestamp": ts.replace(second=0, microsecond=0),
@@ -114,20 +186,16 @@ def _normalize_bars(raw_rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
                 "volume": vol,
             }
         )
-    # Dedup + sort
     by_ts: Dict[datetime, Dict[str, Any]] = {}
     for b in out:
         by_ts[b["timestamp"]] = b
     bars = [by_ts[k] for k in sorted(by_ts.keys())]
 
-    # If bars cluster in pre-market UTC hours (00-08), reinterpret as UTC→IST.
     if bars:
         hours = [b["timestamp"].hour for b in bars]
         if sum(1 for h in hours if h < 9) > len(hours) * 0.6:
             fixed = []
             for b in bars:
-                utc = b["timestamp"].replace(tzinfo=pytz.UTC) if b["timestamp"].tzinfo is None else b["timestamp"].astimezone(pytz.UTC)
-                # If we localized as IST incorrectly, undo: treat wall clock as UTC.
                 naive = b["timestamp"].replace(tzinfo=None)
                 true_ist = pytz.UTC.localize(naive).astimezone(IST)
                 fixed.append({**b, "timestamp": true_ist.replace(second=0, microsecond=0)})
@@ -136,81 +204,109 @@ def _normalize_bars(raw_rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     return bars
 
 
+def _fetch_upstox_bars(symbol: str, *, start: date, end: date, interval: str) -> List[Dict[str, Any]]:
+    ik = resolve_equity_instrument_key(symbol)
+    if not ik:
+        logger.warning("LunchEdge: no NSE_EQ instrument key for %s", symbol)
+        return []
+
+    ux_interval = _interval_to_upstox(interval)
+    days_back = max(2, (end - start).days + 3)
+    try:
+        from backend.services.upstox_rate_limiter import scheduled_candle_worker
+
+        with scheduled_candle_worker():
+            raw = _upstox_service().get_historical_candles_by_instrument_key(
+                ik,
+                interval=ux_interval,
+                days_back=days_back,
+                range_end_date=end,
+            )
+    except Exception:
+        logger.exception("Upstox candle fetch failed %s %s", symbol, ik)
+        return []
+
+    bars = _normalize_bars(raw or [])
+    return [b for b in bars if start <= b["timestamp"].date() <= end]
+
+
+def _fetch_openalgo_bars(symbol: str, *, start: date, end: date, interval: str) -> List[Dict[str, Any]]:
+    client = _openalgo_client()
+    start_s = (start - timedelta(days=1)).isoformat()
+    end_s = (end + timedelta(days=1)).isoformat()
+    try:
+        resp = client.history(
+            symbol=symbol,
+            exchange="NSE",
+            interval=interval,
+            start_date=start_s,
+            end_date=end_s,
+        )
+    except Exception:
+        logger.exception("OpenAlgo history failed %s %s-%s", symbol, start, end)
+        return []
+
+    raw: List[Dict[str, Any]] = []
+    try:
+        import pandas as pd
+
+        if isinstance(resp, pd.DataFrame):
+            df = resp.copy()
+            if df.index.name or str(df.index.dtype).startswith("datetime") or hasattr(df.index, "to_pydatetime"):
+                df = df.reset_index()
+                for col in ("timestamp", "datetime", "date", "time", "index"):
+                    if col in df.columns:
+                        if col != "timestamp":
+                            df = df.rename(columns={col: "timestamp"})
+                        break
+                if "timestamp" not in df.columns and len(df.columns):
+                    first = df.columns[0]
+                    if first not in ("open", "high", "low", "close", "volume", "oi"):
+                        df = df.rename(columns={first: "timestamp"})
+            raw = df.to_dict(orient="records")
+        elif isinstance(resp, dict):
+            data = resp.get("data") or resp.get("candles") or resp.get("bars") or []
+            if isinstance(data, pd.DataFrame):
+                df = data.reset_index()
+                if "timestamp" not in df.columns and len(df.columns):
+                    df = df.rename(columns={df.columns[0]: "timestamp"})
+                raw = df.to_dict(orient="records")
+            elif isinstance(data, dict) and "data" in data:
+                data = data["data"]
+                raw = data if isinstance(data, list) else []
+            elif isinstance(data, list):
+                raw = data
+        elif isinstance(resp, list):
+            raw = resp
+    except Exception:
+        logger.exception("Failed to coerce OpenAlgo history response for %s", symbol)
+        return []
+
+    bars = _normalize_bars(raw)
+    return [b for b in bars if start <= b["timestamp"].date() <= end]
+
+
 def fetch_equity_bars(
     symbol: str,
     *,
     start: date,
     end: date,
     interval: str = "5m",
-    provider: str = "openalgo",
+    provider: str = "upstox",
 ) -> List[Dict[str, Any]]:
     """Fetch NSE equity OHLCV bars for [start, end] inclusive."""
     sym = str(symbol or "").strip().upper()
     if not sym:
         return []
+    provider = str(provider or "upstox").strip().lower()
     key = (provider, sym, interval, f"{start.isoformat()}_{end.isoformat()}")
     if key in _CACHE:
         return list(_CACHE[key])
 
-    bars: List[Dict[str, Any]] = []
-    if provider == "openalgo":
-        client = _openalgo_client()
-        # Pad one calendar day each side for timezone / BTST.
-        start_s = (start - timedelta(days=1)).isoformat()
-        end_s = (end + timedelta(days=1)).isoformat()
-        try:
-            resp = client.history(
-                symbol=sym,
-                exchange="NSE",
-                interval=interval,
-                start_date=start_s,
-                end_date=end_s,
-            )
-        except Exception:
-            logger.exception("OpenAlgo history failed %s %s-%s", sym, start, end)
-            resp = None
-
-        raw: List[Dict[str, Any]] = []
-        # OpenAlgo Python SDK often returns a pandas DataFrame indexed by timestamp.
-        try:
-            import pandas as pd
-
-            if isinstance(resp, pd.DataFrame):
-                df = resp.copy()
-                if df.index.name or str(df.index.dtype).startswith("datetime") or hasattr(df.index, "to_pydatetime"):
-                    df = df.reset_index()
-                    # Common index column names after reset
-                    for col in ("timestamp", "datetime", "date", "time", "index"):
-                        if col in df.columns:
-                            if col != "timestamp":
-                                df = df.rename(columns={col: "timestamp"})
-                            break
-                    # If still no timestamp, first column after reset is often the index
-                    if "timestamp" not in df.columns and len(df.columns):
-                        first = df.columns[0]
-                        if first not in ("open", "high", "low", "close", "volume", "oi"):
-                            df = df.rename(columns={first: "timestamp"})
-                raw = df.to_dict(orient="records")
-            elif isinstance(resp, dict):
-                data = resp.get("data") or resp.get("candles") or resp.get("bars") or []
-                if isinstance(data, pd.DataFrame):
-                    df = data.reset_index()
-                    if "timestamp" not in df.columns and len(df.columns):
-                        df = df.rename(columns={df.columns[0]: "timestamp"})
-                    raw = df.to_dict(orient="records")
-                elif isinstance(data, dict) and "data" in data:
-                    data = data["data"]
-                    raw = data if isinstance(data, list) else []
-                elif isinstance(data, list):
-                    raw = data
-            elif isinstance(resp, list):
-                raw = resp
-        except Exception:
-            logger.exception("Failed to coerce OpenAlgo history response for %s", sym)
-            raw = []
-        bars = _normalize_bars(raw)
-        # Keep only requested trading dates (IST).
-        bars = [b for b in bars if start <= b["timestamp"].date() <= end]
+    if provider in ("upstox", "ux"):
+        bars = _fetch_upstox_bars(sym, start=start, end=end, interval=interval)
+    elif provider in ("openalgo", "oa"):
+        bars = _fetch_openalgo_bars(sym, start=start, end=end, interval=interval)
     else:
         raise ValueError(f"Unsupported data provider: {provider}")
 
