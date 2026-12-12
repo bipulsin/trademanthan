@@ -17,7 +17,7 @@
   <link rel="stylesheet" href="left-menu.css?v=3.48" />
   <link rel="stylesheet" href="theme.css?v=1.4" />
   <link rel="stylesheet" href="stockOptions.css?v=28" />
-  <link rel="stylesheet" href="kairos.css?v=5" />
+  <link rel="stylesheet" href="kairos.css?v=6" />
 </head>
 <body class="kr-page stock-options-page theme-page left-menu-web-hamburger stock-options-body" data-theme="dark">
   <div class="mobile-title-bar">
@@ -56,6 +56,9 @@
           <button type="button" class="kr-tab active" role="tab" aria-selected="true" id="krTabLive" data-kr-tab="live">
             <i class="fas fa-bolt" aria-hidden="true"></i> Live Trade
           </button>
+          <button type="button" class="kr-tab" role="tab" aria-selected="false" id="krTabLog" data-kr-tab="log">
+            <i class="fas fa-book" aria-hidden="true"></i> Trade Log
+          </button>
         </nav>
 
         <!-- Prominent 09:45 AM Daily Freeze Banner -->
@@ -85,7 +88,7 @@
           <div class="kr-trades-grid" id="krActiveTradesGrid"></div>
         </section>
 
-        <section class="kr-panel" id="krPanelLive" role="tabpanel" aria-labelledby="krTabLive">
+        <section class="kr-panel" id="krPanelLive" role="tabpanel" aria-labelledby="krTabLive" data-kr-panel="live">
           <div class="kr-split">
             <!-- Left subsection: BULLISH -->
             <div class="kr-subsection kr-sub-bull">
@@ -149,6 +152,24 @@
               </div>
             </div>
           </div>
+        </section>
+
+        <section class="kr-panel" id="krPanelLog" role="tabpanel" aria-labelledby="krTabLog" data-kr-panel="log" hidden>
+          <div class="kr-log-toolbar">
+            <label class="kr-log-label">Direction
+              <select id="krLogBias" class="kr-log-select" aria-label="Filter by direction">
+                <option value="">All</option>
+                <option value="BULLISH">Bullish</option>
+                <option value="BEARISH">Bearish</option>
+              </select>
+            </label>
+            <button type="button" class="kr-btn" id="krLogReload" title="Reload Trade Log">
+              <i class="fas fa-sync-alt" aria-hidden="true"></i> Reload
+            </button>
+            <span class="kr-sub-hint" id="krLogHint">Stage 1 qualified only · grouped by trade date</span>
+          </div>
+          <div id="krLogHost"></div>
+          <p class="kr-log-empty" id="krLogEmpty" hidden>No Stage 1 qualified symbols stored yet. Upload a pre-open CSV via Morning Setup.</p>
         </section>
       </div>
     </main>
@@ -229,6 +250,6 @@
   </div>
 
   <script src="left-menu.js?v=3.92"></script>
-  <script src="kairos.js?v=5"></script>
+  <script src="kairos.js?v=6"></script>
 </body>
 </html>

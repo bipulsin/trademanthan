@@ -1015,3 +1015,80 @@ body.kr-page .right-panel {
   font-family: var(--kr-font-mono);
   font-size: 0.86rem;
 }
+
+/* Trade Log */
+.kr-log-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: 0.75rem 1rem;
+  margin-bottom: 0.85rem;
+}
+
+.kr-log-label {
+  display: flex;
+  flex-direction: column;
+  gap: 0.25rem;
+  font-size: 0.74rem;
+  color: var(--kr-muted);
+  font-weight: 600;
+}
+
+.kr-log-select {
+  background: #0c1210;
+  border: 1px solid var(--kr-line);
+  border-radius: 8px;
+  padding: 0.42rem 0.65rem;
+  color: var(--kr-text);
+  font-family: var(--kr-font-body);
+  font-size: 0.86rem;
+  min-width: 8rem;
+}
+
+.kr-log-section {
+  margin-bottom: 1.15rem;
+}
+
+.kr-log-date {
+  margin: 0 0 0.55rem;
+  font-family: var(--kr-font-display);
+  font-size: 1rem;
+  font-weight: 700;
+  color: var(--kr-text);
+  display: inline-flex;
+  align-items: center;
+  gap: 0.45rem;
+}
+
+.kr-log-empty {
+  margin: 0.5rem 0 0;
+  color: var(--kr-muted);
+  font-size: 0.88rem;
+}
+
+.kr-dir {
+  display: inline-flex;
+  align-items: center;
+  font-size: 0.72rem;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+  padding: 0.18rem 0.5rem;
+  border-radius: 999px;
+  border: 1px solid transparent;
+}
+
+.kr-dir-bull {
+  color: #bbf7d0;
+  background: rgba(61, 186, 122, 0.14);
+  border-color: rgba(61, 186, 122, 0.35);
+}
+
+.kr-dir-bear {
+  color: #fecaca;
+  background: rgba(224, 107, 107, 0.14);
+  border-color: rgba(224, 107, 107, 0.4);
+}
+
+.kr-log-table tbody td {
+  white-space: nowrap;
+}

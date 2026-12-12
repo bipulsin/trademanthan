@@ -12,6 +12,9 @@
     pollTimer: null,
     expanded: {}, // { SYMBOL: true }
     actualModalRow: null,
+    activeTab: "live",
+    logLoaded: false,
+    logPayload: null,
   };
 
   function apiBase() {
@@ -413,6 +416,142 @@
     renderSideTable("krBearBody", bear, "No Bearish stocks selected for Stage 2 today.", isFrozen);
   }
 
+  function directionBadgeHtml(direction) {
+    var d = String(direction || "").trim();
+    if (d === "Bullish" || d.toUpperCase() === "BULLISH") {
+      return '<span class="kr-dir kr-dir-bull">Bullish</span>';
+    }
+    if (d === "Bearish" || d.toUpperCase() === "BEARISH") {
+      return '<span class="kr-dir kr-dir-bear">Bearish</span>';
+    }
+    return esc(d || "—");
+  }
+
+  function formatLogDateLabel(isoDate) {
+    var s = String(isoDate || "").slice(0, 10);
+    var parts = s.split("-");
+    if (parts.length !== 3) return s || "—";
+    var months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+    var mi = parseInt(parts[1], 10) - 1;
+    var mon = months[mi] || parts[1];
+    return parts[2] + " " + mon + " " + parts[0];
+  }
+
+  function renderTradeLog(data) {
+    var host = document.getElementById("krLogHost");
+    var empty = document.getElementById("krLogEmpty");
+    var hint = document.getElementById("krLogHint");
+    if (!host) return;
+    state.logPayload = data || null;
+    var sections = (data && data.sections) || [];
+    var total = (data && data.total) || 0;
+    if (hint) {
+      hint.textContent =
+        total + " Stage 1 qualified · last " + ((data && data.limit_days) || 60) + " trade dates · newest first";
+    }
+    if (!sections.length) {
+      host.innerHTML = "";
+      if (empty) empty.hidden = false;
+      return;
+    }
+    if (empty) empty.hidden = true;
+
+    host.innerHTML = sections
+      .map(function (sec) {
+        var rows = sec.rows || [];
+        var body = rows
+          .map(function (r) {
+            var dir = r.direction || (r.bias === "BULLISH" ? "Bullish" : r.bias === "BEARISH" ? "Bearish" : "");
+            var ratioText = r.qty_ratio_infinite ? "∞" : num(r.qty_ratio, 2);
+            var pct = Number(r.pct_change || 0);
+            var pctCls = pct > 0 ? "pos" : pct < 0 ? "neg" : "";
+            var pctText = (pct >= 0 ? "+" : "") + num(r.pct_change, 2) + "%";
+            var rank = r.stage1_rank != null ? "#" + r.stage1_rank : "—";
+            var contract = r.fut_symbol || "—";
+            return (
+              "<tr>" +
+              "<td><div class=\"kr-sym-cell\">" +
+              '<span class="kr-rank-tag">' + esc(rank) + "</span>" +
+              "<strong>" + esc(r.symbol || "") + "</strong>" +
+              sectorBadgeHtml(r) +
+              "</div></td>" +
+              "<td>" + directionBadgeHtml(dir) + "</td>" +
+              '<td class="num ' + pctCls + '">' + esc(pctText) + "</td>" +
+              '<td class="num">' + esc(ratioText) + "</td>" +
+              '<td class="num">' + intNum(r.best_bid_qty) + "</td>" +
+              '<td class="num">' + intNum(r.best_ask_qty) + "</td>" +
+              '<td class="num">' + num(r.prev_close, 2) + "</td>" +
+              "<td>" + stage2BadgeHtml(r) + "</td>" +
+              "<td>" + esc(contract) + "</td>" +
+              "</tr>"
+            );
+          })
+          .join("");
+        return (
+          '<div class="kr-log-section">' +
+          '<h3 class="kr-log-date">' +
+          esc(formatLogDateLabel(sec.date)) +
+          ' <span class="kr-count">' +
+          rows.length +
+          "</span></h3>" +
+          '<div class="kr-table-wrap"><table class="kr-table kr-log-table">' +
+          "<thead><tr>" +
+          "<th>SYMBOL</th>" +
+          "<th>DIRECTION</th>" +
+          '<th class="num">% CHANGE</th>' +
+          '<th class="num">QTY RATIO</th>' +
+          '<th class="num">BID QTY</th>' +
+          '<th class="num">ASK QTY</th>' +
+          '<th class="num">PREV CLOSE</th>' +
+          "<th>STAGE 2</th>" +
+          "<th>CONTRACT</th>" +
+          "</tr></thead>" +
+          "<tbody>" +
+          (body || '<tr class="kr-empty-row"><td colspan="9">No qualified symbols for this date.</td></tr>') +
+          "</tbody></table></div></div>"
+        );
+      })
+      .join("");
+  }
+
+  async function loadTradeLog() {
+    var biasEl = document.getElementById("krLogBias");
+    var bias = biasEl ? String(biasEl.value || "").trim() : "";
+    var q = "?limit_days=60" + (bias ? "&bias=" + encodeURIComponent(bias) : "");
+    try {
+      var data = await apiJson("/api/kairos/trade-log" + q, { headers: authHeaders(false) });
+      state.logLoaded = true;
+      renderTradeLog(data);
+      if (state.activeTab === "log") setBanner("");
+    } catch (err) {
+      state.logLoaded = false;
+      renderTradeLog({ sections: [], total: 0, limit_days: 60 });
+      setBanner(err.message || "Failed to load Kairos Trade Log", true);
+    }
+  }
+
+  function switchTab(name) {
+    state.activeTab = name === "log" ? "log" : "live";
+    document.querySelectorAll(".kr-tab").forEach(function (btn) {
+      var on = btn.getAttribute("data-kr-tab") === state.activeTab;
+      btn.classList.toggle("active", on);
+      btn.setAttribute("aria-selected", on ? "true" : "false");
+    });
+    document.querySelectorAll("[data-kr-panel]").forEach(function (panel) {
+      panel.hidden = panel.getAttribute("data-kr-panel") !== state.activeTab;
+    });
+    // Freeze banner / active trades belong to Live Trade view.
+    var fz = document.getElementById("krFreezeBanner");
+    var tradesPanel = document.getElementById("krActiveTradesPanel");
+    if (state.activeTab !== "live") {
+      if (fz) fz.hidden = true;
+      if (tradesPanel) tradesPanel.hidden = true;
+    } else if (state.payload) {
+      renderPayload(state.payload);
+    }
+    if (state.activeTab === "log") loadTradeLog();
+  }
+
   async function loadLive() {
     try {
       var data = await apiJson("/api/kairos/live", { headers: authHeaders(false) });
@@ -615,11 +754,27 @@
   }
 
   function wireEvents() {
+    document.querySelectorAll(".kr-tab").forEach(function (btn) {
+      btn.addEventListener("click", function () {
+        switchTab(btn.getAttribute("data-kr-tab") || "live");
+      });
+    });
+
+    var logBias = document.getElementById("krLogBias");
+    if (logBias) logBias.addEventListener("change", function () { loadTradeLog(); });
+    var logReload = document.getElementById("krLogReload");
+    if (logReload) logReload.addEventListener("click", function () { loadTradeLog(); });
+
     var setupBtn = document.getElementById("krMorningSetupBtn");
     if (setupBtn) setupBtn.addEventListener("click", openSetupModal);
 
     var refreshBtn = document.getElementById("krRefreshBtn");
-    if (refreshBtn) refreshBtn.addEventListener("click", refreshNow);
+    if (refreshBtn) {
+      refreshBtn.addEventListener("click", function () {
+        if (state.activeTab === "log") loadTradeLog();
+        else refreshNow();
+      });
+    }
 
     var closeBtn = document.getElementById("krSetupClose");
     var cancelBtn = document.getElementById("krSetupCancel");
@@ -704,7 +859,8 @@
   function startPolling() {
     if (state.pollTimer) clearInterval(state.pollTimer);
     state.pollTimer = setInterval(function () {
-      if (document.visibilityState === "visible") loadLive();
+      if (document.visibilityState !== "visible") return;
+      if (state.activeTab === "live") loadLive();
     }, 5000);
   }
 

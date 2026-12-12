@@ -55,6 +55,7 @@ from backend.services.kairos.persistence import (
     get_latest_upload,
     get_stage2_session,
     list_kairos_trades,
+    list_qualified_trade_log,
     list_stage2_events,
     list_stocks_for_date,
     mark_stage2_selection,
@@ -1388,5 +1389,40 @@ def get_status() -> Dict[str, Any]:
         "stage2_session": get_stage2_session(td),
         "last_arm": dict(_last_ws_arm),
         "last_cycle": dict(_last_cycle),
+        "server_time": _now_ist().isoformat(),
+    }
+
+
+def get_trade_log_payload(
+    *,
+    limit_days: int = 60,
+    bias: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Date-grouped Stage 1 qualified Bullish/Bearish symbols (excludes unqualified CSV rows)."""
+    ensure_tables()
+    side = str(bias or "").strip().upper() or None
+    if side and side not in (BIAS_BULLISH, BIAS_BEARISH):
+        side = None
+
+    rows = list_qualified_trade_log(limit_days=limit_days, bias=side)
+    by_date: Dict[str, List[Dict[str, Any]]] = {}
+    for r in rows:
+        item = dict(r)
+        d = str(item.get("trade_date") or "")[:10]
+        item["trade_date"] = d
+        item["direction"] = (
+            "Bullish" if item.get("bias") == BIAS_BULLISH
+            else "Bearish" if item.get("bias") == BIAS_BEARISH
+            else str(item.get("bias") or "")
+        )
+        by_date.setdefault(d, []).append(item)
+
+    sections = [{"date": d, "rows": by_date[d]} for d in sorted(by_date.keys(), reverse=True)]
+    return {
+        "ok": True,
+        "sections": sections,
+        "total": len(rows),
+        "limit_days": max(1, min(int(limit_days or 60), 365)),
+        "bias": side,
         "server_time": _now_ist().isoformat(),
     }

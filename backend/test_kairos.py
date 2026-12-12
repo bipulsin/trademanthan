@@ -1,6 +1,7 @@
 """Unit tests for TWCTO Kairos pre-open CSV processing, 1m momentum engine, and WS priority."""
 
 from datetime import date, datetime
+from unittest.mock import patch
 from zoneinfo import ZoneInfo
 
 import pytest
@@ -17,6 +18,7 @@ from backend.services.kairos.config import (
     STAGE_READY_SELL,
     STAGE_WATCHING,
 )
+from backend.services.kairos.service import get_trade_log_payload
 from backend.services import upstox_market_feed as umf
 
 IST = ZoneInfo("Asia/Kolkata")
@@ -64,6 +66,26 @@ def test_parse_preopen_csv_filters_and_computes_qty_ratio():
 def test_parse_preopen_csv_missing_required_column_raises():
     with pytest.raises(KairosCsvError, match="Missing required CSV column"):
         parse_preopen_csv(b"SYMBOL,PREV. CLOSE,BEST BID QTY\nRELIANCE,100,2000\n")
+
+
+def test_trade_log_payload_groups_by_date_with_direction():
+    rows = [
+        {"trade_date": "2026-04-15", "symbol": "RELIANCE", "bias": BIAS_BULLISH, "qty_ratio": 50.0},
+        {"trade_date": "2026-04-15", "symbol": "SBIN", "bias": BIAS_BEARISH, "qty_ratio": 40.0},
+        {"trade_date": "2026-04-14", "symbol": "TCS", "bias": BIAS_BULLISH, "qty_ratio": 30.0},
+    ]
+    with patch("backend.services.kairos.service.list_qualified_trade_log", return_value=rows), patch(
+        "backend.services.kairos.service.ensure_tables"
+    ):
+        payload = get_trade_log_payload()
+
+    assert payload["ok"] is True
+    assert payload["total"] == 3
+    assert [s["date"] for s in payload["sections"]] == ["2026-04-15", "2026-04-14"]
+    assert payload["sections"][0]["rows"][0]["direction"] == "Bullish"
+    assert payload["sections"][0]["rows"][1]["direction"] == "Bearish"
+    assert len(payload["sections"][0]["rows"]) == 2
+    assert len(payload["sections"][1]["rows"]) == 1
 
 
 def _candle(hh: int, mm: int, o: float, h: float, l: float, c: float, d: date = date(2026, 4, 15)):

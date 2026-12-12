@@ -422,6 +422,49 @@ def list_stocks_for_date(
         db.close()
 
 
+def list_qualified_trade_log(
+    *,
+    limit_days: int = 60,
+    bias: Optional[str] = None,
+) -> List[Dict[str, Any]]:
+    """Stage 1 qualified symbols (BULLISH/BEARISH only) across recent trade dates.
+
+    Excludes raw CSV rows with bias NONE. Newest trade_date first; within a date,
+    infinite qty_ratio first, then qty_ratio DESC.
+    """
+    ensure_tables()
+    days = max(1, min(int(limit_days or 60), 365))
+    db = SessionLocal()
+    try:
+        where = ["bias IN ('BULLISH', 'BEARISH')"]
+        params: Dict[str, Any] = {"lim": days}
+        if bias in ("BULLISH", "BEARISH"):
+            where = ["bias = :bias"]
+            params["bias"] = bias
+
+        rows = db.execute(
+            text(
+                f"""
+                SELECT {_STOCK_SELECT_COLS}
+                FROM kairos_preopen_stocks
+                WHERE {' AND '.join(where)}
+                  AND trade_date IN (
+                    SELECT DISTINCT trade_date
+                    FROM kairos_preopen_stocks
+                    WHERE bias IN ('BULLISH', 'BEARISH')
+                    ORDER BY trade_date DESC
+                    LIMIT :lim
+                  )
+                ORDER BY trade_date DESC, qty_ratio_infinite DESC, qty_ratio DESC, symbol ASC
+                """
+            ),
+            params,
+        ).mappings().all()
+        return [_serialize_row(dict(r)) for r in rows]
+    finally:
+        db.close()
+
+
 def mark_stage2_selection(
     trade_date: date,
     selected_rows: List[Dict[str, Any]],

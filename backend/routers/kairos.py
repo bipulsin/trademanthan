@@ -114,6 +114,18 @@ def stage2_events(
     }
 
 
+@router.get("/trade-log")
+def trade_log(
+    limit_days: int = 60,
+    bias: Optional[str] = None,
+    _user: User = Depends(_auth_user),
+) -> Dict[str, Any]:
+    """Date-grouped Stage 1 qualified Bullish & Bearish symbols (not raw CSV rows)."""
+    from backend.services.kairos.service import get_trade_log_payload
+
+    return get_trade_log_payload(limit_days=limit_days, bias=bias)
+
+
 class KairosTrackTradeBody(BaseModel):
     symbol: str
     trade_date: Optional[str] = None
