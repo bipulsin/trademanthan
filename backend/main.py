@@ -50,6 +50,7 @@ import backend.routers.mtf_swing as mtf_swing
 import backend.routers.open_low_high as open_low_high
 import backend.routers.camarilla_edge as camarilla_edge
 import backend.routers.kairos as kairos
+import backend.routers.lunchedge as lunchedge
 import backend.routers.nk_vm_bull_backtest as nk_vm_bull_backtest
 import backend.routers.security_chart as security_chart
 import backend.routers.relative_strength as relative_strength
@@ -612,6 +613,8 @@ app.include_router(camarilla_edge.router, prefix="/api")
 app.include_router(camarilla_edge.router, prefix="")
 app.include_router(kairos.router, prefix="/api")
 app.include_router(kairos.router, prefix="")
+app.include_router(lunchedge.router, prefix="/api")
+app.include_router(lunchedge.router, prefix="")
 app.include_router(nk_vm_bull_backtest.router, prefix="/api")
 app.include_router(nk_vm_bull_backtest.router, prefix="")
 app.include_router(security_chart.router, prefix="/api")

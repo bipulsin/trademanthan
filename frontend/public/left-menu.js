@@ -36,7 +36,7 @@ class LeftMenu {
 
     isThemePage() {
         const path = window.location.pathname;
-        return /desktop|dashboard|cargpt|broker|strategy|reports|settings|carsetup|arbitrage|pivot-breakout|intraoption|stockOptions|stockoptions|multiLegOptions|multilegoptions|smartfuture|vajrafutures|dailyfutures|volumemismatchfutures|admintwc|kavachIgnitionDiag|rs-journey|future_screener|future-screener|momentx|mxback|tradelog|kavach-bt-checkpoint|commDiv|commdiv|havwap|divtest|analysis|iron-condor|dailyRSchecklist|tarang|mtf-swing|mtfswing|open-low-high|openlowhigh|camarilla-edge|camarillaedge|kairos/.test(path);
+        return /desktop|dashboard|cargpt|broker|strategy|reports|settings|carsetup|arbitrage|pivot-breakout|intraoption|stockOptions|stockoptions|multiLegOptions|multilegoptions|smartfuture|vajrafutures|dailyfutures|volumemismatchfutures|admintwc|kavachIgnitionDiag|rs-journey|future_screener|future-screener|momentx|mxback|tradelog|kavach-bt-checkpoint|commDiv|commdiv|havwap|divtest|analysis|iron-condor|dailyRSchecklist|tarang|mtf-swing|mtfswing|open-low-high|openlowhigh|camarilla-edge|camarillaedge|kairos|LunchEdge|lunchedge/.test(path);
     }
 
     getCurrentPage() {
@@ -68,6 +68,7 @@ class LeftMenu {
         if (path.includes('mtf-swing') || path.includes('mtfswing')) return 'mtf-swing';
         if (path.includes('camarilla-edge') || path.includes('camarillaedge')) return 'camarilla-edge';
         if (path.includes('kairos')) return 'kairos';
+        if (path.toLowerCase().includes('lunchedge')) return 'lunchedge';
         if (path.includes('momentxlog')) return 'momentx';
         if (path.includes('mxback') || path.includes('mXback')) return 'momentx';
         if (path.includes('momentx')) return 'momentx';
@@ -136,6 +137,7 @@ class LeftMenu {
                     currentPath.includes('open-low-high') ||
                     currentPath.includes('camarilla-edge') ||
                     currentPath.includes('kairos') ||
+                    currentPath.toLowerCase().includes('lunchedge') ||
                     currentPath.includes('admintwc');
                 if (!hasRedirected && isProtectedPage) {
                     hasRedirected = true;
@@ -560,6 +562,10 @@ class LeftMenu {
                 <li class="nav-item" data-page="kairos.html">
                     <a class="nav-item-link" href="kairos.html"><i class="fas fa-hourglass-half" style="color:#3dba7a;"></i>
                     <span>TWCTO Kairos</span></a>
+                </li>
+                <li class="nav-item" data-page="LunchEdge.html">
+                    <a class="nav-item-link" href="LunchEdge.html"><i class="fas fa-utensils" style="color:#f59e0b;"></i>
+                    <span>LunchEdge</span></a>
                 </li>
                 <li class="nav-item" data-page="havwap.html">
                     <a class="nav-item-link" href="havwap.html"><i class="fas fa-chart-area" style="color:#34d399;"></i>
@@ -1120,6 +1126,7 @@ class LeftMenu {
             'mtf-swing': 'MTF Swing',
             'camarilla-edge': 'TWCTO Camarilla Edge',
             kairos: 'TWCTO KAIROS',
+            lunchedge: 'LunchEdge',
             commdiv: 'Commodities Div',
             dailyRSchecklist: 'TWCTO Kavach',
             settings: 'Settings',
@@ -1245,6 +1252,7 @@ class LeftMenu {
             case 'bowarrow': return 'bowarrow.html';
             case 'camarilla-edge': return 'camarilla-edge.html';
             case 'kairos': return 'kairos.html';
+            case 'lunchedge': return 'LunchEdge.html';
             case 'commdiv': return 'commDiv.html';
             case 'multilegoptions': return 'multiLegOptions.html';
             case 'havwap': return 'havwap.html';

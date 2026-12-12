@@ -1,0 +1,156 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate" />
+  <title>LunchEdge - TradeWithCTO</title>
+  <link rel="icon" type="image/x-icon" href="favicon.ico?v=3" />
+  <script src="auth-check.js?v=1"></script>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Syne:wght@600;700;800&family=DM+Sans:ital,opsz,wght@0,9..40,400;0,9..40,500;0,9..40,600;0,9..40,700;1,9..40,400&family=IBM+Plex+Mono:wght@400;500;600&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.0.0/css/all.min.css" />
+  <link rel="stylesheet" href="settings.css?v=2" />
+  <link rel="stylesheet" href="left-menu.css?v=3.48" />
+  <link rel="stylesheet" href="theme.css?v=1.4" />
+  <link rel="stylesheet" href="stockOptions.css?v=28" />
+  <link rel="stylesheet" href="lunchedge.css?v=1" />
+</head>
+<body class="le-page stock-options-page theme-page left-menu-web-hamburger stock-options-body" data-theme="dark">
+  <div class="mobile-title-bar">
+    <button class="mobile-menu-toggle" id="mobileMenuToggle" type="button" aria-label="Menu"><i class="fas fa-bars"></i></button>
+    <div class="mobile-title-content">
+      <img src="tradewithcto-logo.png" alt="TradeWithCTO" class="mobile-logo" />
+      <h1 class="mobile-title">LunchEdge</h1>
+    </div>
+  </div>
+  <div class="app-container app-with-left-menu">
+    <div id="left-menu-container"></div>
+    <main class="right-panel main-content-area">
+      <div class="so-page le-wrap">
+        <header class="settings-header so-page-header le-header">
+          <div class="settings-title-section">
+            <h1 class="settings-title so-page-title le-title">
+              <i class="fas fa-utensils" aria-hidden="true"></i> LunchEdge
+            </h1>
+            <p class="settings-subtitle so-subtitle-oneline le-sub">Midday Reversal Trading Strategy</p>
+          </div>
+          <div class="so-header-aside">
+            <button type="button" class="le-btn" id="leRefreshBtn" title="Refresh"><i class="fas fa-sync-alt"></i></button>
+          </div>
+        </header>
+
+        <p class="le-desc">
+          LunchEdge identifies reversal opportunities in stocks that have experienced significant intraday moves.
+          It uses the 1:15 PM reference candle to identify confirmed reversals, with both intraday and next-day execution opportunities.
+        </p>
+
+        <section class="le-section" aria-label="Strategy Overview">
+          <h2>Strategy Overview</h2>
+          <div class="le-grid-kpis" id="leOverview">
+            <div class="le-metric"><span class="le-metric-label">Strategy</span><span class="le-metric-val">LunchEdge</span></div>
+            <div class="le-metric"><span class="le-metric-label">Type</span><span class="le-metric-val">Reversal</span></div>
+            <div class="le-metric"><span class="le-metric-label">Universe</span><span class="le-metric-val">NSE F&amp;O CSV</span></div>
+            <div class="le-metric"><span class="le-metric-label">Reference TF</span><span class="le-metric-val">30 min</span></div>
+            <div class="le-metric"><span class="le-metric-label">Ref candle</span><span class="le-metric-val">1:15–1:45</span></div>
+            <div class="le-metric"><span class="le-metric-label">Entry cutoff</span><span class="le-metric-val">3:00 PM</span></div>
+            <div class="le-metric"><span class="le-metric-label">Square-off</span><span class="le-metric-val">3:15 PM</span></div>
+            <div class="le-metric"><span class="le-metric-label">BTST exit</span><span class="le-metric-val">11:00 AM</span></div>
+          </div>
+        </section>
+
+        <section class="le-section" aria-label="Trade Direction">
+          <h2>Trade Direction</h2>
+          <div class="le-grid-2">
+            <div class="le-panel-dir bull">
+              <h3>BULLISH</h3>
+              <ul>
+                <li>Source: BULL records (top losers)</li>
+                <li>Entry: Break above reference HIGH</li>
+                <li>Intraday SL: Reference LOW</li>
+                <li>Trade: BUY</li>
+              </ul>
+            </div>
+            <div class="le-panel-dir bear">
+              <h3>BEARISH</h3>
+              <ul>
+                <li>Source: BEAR records (top gainers)</li>
+                <li>Entry: Break below reference LOW</li>
+                <li>Intraday SL: Reference HIGH</li>
+                <li>Trade: SELL / SHORT</li>
+              </ul>
+            </div>
+          </div>
+        </section>
+
+        <section class="le-section" aria-label="Configuration">
+          <h2>Strategy Configuration</h2>
+          <div class="le-form-grid" id="leConfigForm">
+            <label class="le-field">Intraday RR
+              <select id="cfg_intraday_rr">
+                <option value="1">1:1</option>
+                <option value="1.5">1:1.5</option>
+                <option value="2" selected>1:2</option>
+              </select>
+            </label>
+            <label class="le-field">BTST RR
+              <select id="cfg_btst_rr">
+                <option value="1">1:1</option>
+                <option value="1.5">1:1.5</option>
+                <option value="2" selected>1:2</option>
+              </select>
+            </label>
+            <label class="le-field">Next-day entry start
+              <input id="cfg_btst_entry_start" type="time" value="09:15" />
+            </label>
+            <label class="le-field">Next-day entry end
+              <input id="cfg_btst_entry_end" type="time" value="10:30" />
+            </label>
+            <label class="le-field">Next-day mandatory exit
+              <input id="cfg_btst_mandatory_exit" type="time" value="11:00" />
+            </label>
+            <label class="le-field">Intraday square-off
+              <input id="cfg_intraday_square_off" type="time" value="15:15" />
+            </label>
+            <label class="le-field">Brokerage %
+              <input id="cfg_brokerage_pct" type="number" step="0.0001" value="0.0003" />
+            </label>
+            <label class="le-field">Slippage %
+              <input id="cfg_slippage_pct" type="number" step="0.0001" value="0.0005" />
+            </label>
+            <label class="le-field">Other charges %
+              <input id="cfg_other_charges_pct" type="number" step="0.0001" value="0.0002" />
+            </label>
+            <label class="le-field">Data provider
+              <select id="cfg_data_provider">
+                <option value="openalgo" selected>OpenAlgo</option>
+              </select>
+            </label>
+          </div>
+          <div class="le-actions">
+            <button type="button" class="le-btn" id="leSaveCfg">Save Configuration</button>
+            <button type="button" class="le-btn" id="leImportPdf">Import Default PDF</button>
+            <button type="button" class="le-btn le-btn-primary" id="leRunBtn"><i class="fas fa-play"></i> Run Backtest</button>
+          </div>
+          <div class="le-progress" id="leProgress" hidden><span id="leProgressBar"></span></div>
+          <div class="le-status" id="leStatus"></div>
+        </section>
+
+        <section class="le-section" aria-label="Universe Summary">
+          <h2>Historical Universe Summary</h2>
+          <div class="le-grid-kpis">
+            <div class="le-metric"><span class="le-metric-label">BULL records</span><span class="le-metric-val" id="uniBull">—</span></div>
+            <div class="le-metric"><span class="le-metric-label">BEAR records</span><span class="le-metric-val" id="uniBear">—</span></div>
+            <div class="le-metric"><span class="le-metric-label">Unique symbols</span><span class="le-metric-val" id="uniSym">—</span></div>
+            <div class="le-metric"><span class="le-metric-label">Trading dates</span><span class="le-metric-val" id="uniDates">—</span></div>
+            <div class="le-metric"><span class="le-metric-label">Import status</span><span class="le-metric-val" id="uniStatus">—</span></div>
+          </div>
+        </section>
+      </div>
+    </main>
+  </div>
+  <script src="left-menu.js?v=3.93"></script>
+  <script src="LunchEdge.js?v=1"></script>
+</body>
+</html>

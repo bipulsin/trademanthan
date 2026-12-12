@@ -93,6 +93,9 @@ data/mtf_swing/*.tmp
 !data/open_high_low/trades.csv
 !data/open_high_low/report.html
 !data/open_high_low/summary.json
+!data/lunchedge/
+!data/lunchedge/Backtest_LunchEdge.pdf
+data/lunchedge/*.json
 data/open_high_low/cache/
 data/open_high_low/cache/**
 data/open_high_low/run.log
