@@ -91,65 +91,123 @@ def _scan_exit(
     square_off_hhmm: Tuple[int, int],
     session: date,
 ) -> Dict[str, Any]:
-    """Walk bars after entry; SL before target on same bar (conservative)."""
+    """Walk bars after entry with trailing stop; SL before target on same bar.
+
+    Trailing stop (tighten-only):
+      - Bullish: SL trails up to the low of the previous completed candle
+      - Bearish: SL trails down to the high of the previous completed candle
+    Initial structural stop (reference / prior-day extreme) is the starting floor/ceiling.
+    """
     sh, sm = square_off_hhmm
     square_dt = IST.localize(datetime(session.year, session.month, session.day, sh, sm))
+    ordered = sorted(
+        [b for b in bars if isinstance(b.get("timestamp"), datetime)],
+        key=lambda b: b["timestamp"],
+    )
+    active_stop = float(stop)
+    final_stop = active_stop
 
-    for bar in bars:
+    for i, bar in enumerate(ordered):
         ts = bar["timestamp"]
         if ts < entry_ts:
             continue
         if ts >= square_dt:
             break
+
+        # Trail using the previous completed candle before evaluating this bar.
+        if i > 0:
+            prev = ordered[i - 1]
+            if direction == DIR_BULLISH:
+                trail = float(prev["low"])
+                if trail > active_stop:
+                    active_stop = trail
+            else:
+                trail = float(prev["high"])
+                if trail < active_stop:
+                    active_stop = trail
+        final_stop = active_stop
+
         o = float(bar["open"])
         h = float(bar["high"])
         l = float(bar["low"])
 
         if direction == DIR_BULLISH:
-            # Gap through stop
-            if o <= stop:
+            if o <= active_stop:
                 return {
                     "exit_price": o,
                     "exit_time": ts,
                     "exit_reason": EXIT_GAP_STOP,
+                    "stop_loss": active_stop,
                 }
-            hit_stop = l <= stop
+            hit_stop = l <= active_stop
             hit_tgt = h >= target
             if hit_stop and hit_tgt:
-                return {"exit_price": stop, "exit_time": ts, "exit_reason": EXIT_STOP}
+                return {
+                    "exit_price": active_stop,
+                    "exit_time": ts,
+                    "exit_reason": EXIT_STOP,
+                    "stop_loss": active_stop,
+                }
             if hit_stop:
-                return {"exit_price": stop, "exit_time": ts, "exit_reason": EXIT_STOP}
+                return {
+                    "exit_price": active_stop,
+                    "exit_time": ts,
+                    "exit_reason": EXIT_STOP,
+                    "stop_loss": active_stop,
+                }
             if hit_tgt:
-                return {"exit_price": target, "exit_time": ts, "exit_reason": EXIT_TARGET}
+                return {
+                    "exit_price": target,
+                    "exit_time": ts,
+                    "exit_reason": EXIT_TARGET,
+                    "stop_loss": active_stop,
+                }
         else:
-            if o >= stop:
+            if o >= active_stop:
                 return {
                     "exit_price": o,
                     "exit_time": ts,
                     "exit_reason": EXIT_GAP_STOP,
+                    "stop_loss": active_stop,
                 }
-            hit_stop = h >= stop
+            hit_stop = h >= active_stop
             hit_tgt = l <= target
             if hit_stop and hit_tgt:
-                return {"exit_price": stop, "exit_time": ts, "exit_reason": EXIT_STOP}
+                return {
+                    "exit_price": active_stop,
+                    "exit_time": ts,
+                    "exit_reason": EXIT_STOP,
+                    "stop_loss": active_stop,
+                }
             if hit_stop:
-                return {"exit_price": stop, "exit_time": ts, "exit_reason": EXIT_STOP}
+                return {
+                    "exit_price": active_stop,
+                    "exit_time": ts,
+                    "exit_reason": EXIT_STOP,
+                    "stop_loss": active_stop,
+                }
             if hit_tgt:
-                return {"exit_price": target, "exit_time": ts, "exit_reason": EXIT_TARGET}
+                return {
+                    "exit_price": target,
+                    "exit_time": ts,
+                    "exit_reason": EXIT_TARGET,
+                    "stop_loss": active_stop,
+                }
 
-    # Mandatory square-off: last bar at/before square-off, else last available.
-    so_bars = [b for b in bars if entry_ts <= b["timestamp"] <= square_dt]
+    so_bars = [b for b in ordered if entry_ts <= b["timestamp"] <= square_dt]
     if so_bars:
         last = so_bars[-1]
         return {
             "exit_price": float(last["close"]),
             "exit_time": last["timestamp"],
             "exit_reason": EXIT_SQUARE_OFF if square_off_hhmm == INTRA_SQUARE_OFF else EXIT_BTST_MANDATORY,
+            "stop_loss": final_stop,
         }
     return {
         "exit_price": entry_price,
         "exit_time": entry_ts,
         "exit_reason": EXIT_SQUARE_OFF if square_off_hhmm == INTRA_SQUARE_OFF else EXIT_BTST_MANDATORY,
+        "stop_loss": final_stop,
     }
 
 
@@ -166,7 +224,7 @@ def simulate_setup(
     cfg = dict(cfg or {})
     intra_rr = float(cfg.get("intraday_rr") or DEFAULT_INTRA_RR)
     btst_rr = float(cfg.get("btst_rr") or DEFAULT_BTST_RR)
-    provider = str(cfg.get("data_provider") or "openalgo")
+    provider = str(cfg.get("data_provider") or "upstox")
     interval = str(cfg.get("bar_interval") or "5m")
 
     btst_start = _parse_hhmm(cfg.get("btst_entry_start"), BTST_ENTRY_START)
@@ -371,6 +429,7 @@ def _finalize_trade(
     direction = base["direction"]
     exit_price = float(exit_info["exit_price"])
     exit_time = exit_info["exit_time"]
+    effective_stop = float(exit_info.get("stop_loss") if exit_info.get("stop_loss") is not None else stop)
     if direction == DIR_BULLISH:
         gross = (exit_price - entry_price) * qty
     else:
@@ -380,7 +439,9 @@ def _finalize_trade(
     net = gross - charges
     risk_amt = abs(entry_price - stop) * qty
     reward_amt = gross if gross > 0 else 0.0
-    actual_rr = (abs(exit_price - entry_price) / abs(entry_price - stop)) if abs(entry_price - stop) > 0 else None
+    actual_rr = (
+        (abs(exit_price - entry_price) / abs(entry_price - stop)) if abs(entry_price - stop) > 0 else None
+    )
     hold_min = None
     if isinstance(exit_time, datetime) and isinstance(entry_time, datetime):
         hold_min = max(0, int((exit_time - entry_time).total_seconds() // 60))
@@ -394,7 +455,8 @@ def _finalize_trade(
             "entry_date": entry_date,
             "entry_time": entry_time,
             "entry_price": round(entry_price, 4),
-            "stop_loss": round(stop, 4),
+            "stop_loss": round(effective_stop, 4),
+            "initial_stop_loss": round(stop, 4),
             "target": round(target, 4),
             "risk_reward": rr,
             "exit_date": exit_time.date() if isinstance(exit_time, datetime) else entry_date,
