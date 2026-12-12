@@ -386,11 +386,43 @@
           setTimeout(load, 2000);
         }
       } else {
-        setStatus("Run " + (data.run && data.run.run_id) + " · completed");
+        var m0 = data.metrics || {};
+        var s0 = data.setups || (m0 && m0.setups) || {};
+        var nTrades = Number(m0.total_trades || 0);
+        var missingLot = Number(s0.missing_lot_size || 0);
+        var missingPx = Number(s0.missing_market_data || 0);
+        if (nTrades === 0) {
+          var why = [];
+          if (missingLot) why.push(missingLot + " missing lot size");
+          if (missingPx) why.push(missingPx + " missing market data");
+          if (s0.setup_expired) why.push(s0.setup_expired + " expired");
+          if (s0.no_breakout) why.push(s0.no_breakout + " no breakout");
+          setStatus(
+            "Run " +
+              (data.run && data.run.run_id) +
+              " completed with 0 trades" +
+              (why.length ? " (" + why.join(", ") + ")" : "") +
+              ". Re-run from LunchEdge after data/config is ready.",
+            true
+          );
+        } else {
+          setStatus(
+            "Run " +
+              (data.run && data.run.run_id) +
+              " · completed · " +
+              nTrades +
+              " trades · Net P&L " +
+              fmt(m0.net_pnl, 2)
+          );
+        }
       }
       renderKpis(data.metrics);
       renderSetups(data.setups || (data.metrics && data.metrics.setups));
-      renderCharts(data.metrics);
+      try {
+        renderCharts(data.metrics);
+      } catch (chartErr) {
+        if (window.console && console.warn) console.warn("LunchEdge charts", chartErr);
+      }
       fillSymbols(data.symbols);
       renderTable(data.trades);
     } catch (e) {
