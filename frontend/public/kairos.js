@@ -149,31 +149,44 @@
   }
 
   function stage2BadgeHtml(row) {
-    var st = String((row && row.stage2_state) || "WAITING").toUpperCase();
+    var st = String((row && row.stage2_state) || "PREOPEN_QUALIFIED").toUpperCase();
     if (st === "CONFIRMED_BUY") return '<span class="kr-stage ready-buy">CONFIRMED BUY</span>';
     if (st === "CONFIRMED_SELL") return '<span class="kr-stage ready-sell">CONFIRMED SELL</span>';
-    if (st === "VOLUME_CONFIRMED") return '<span class="kr-stage vol-confirmed">VOL CONFIRMED</span>';
-    if (st === "BREAKOUT_DETECTED") return '<span class="kr-stage breakout">BREAKOUT</span>';
-    if (st === "FAILED_BREAKOUT") return '<span class="kr-stage failed">FAILED BO</span>';
-    if (st === "INVALIDATED") return '<span class="kr-stage invalid">INVALIDATED</span>';
-    return '<span class="kr-stage watching">WAITING</span>';
+    if (st === "WAITING_FOR_CONFIRMATION_4" || st === "OPENING_CANDLE_QUALIFIED")
+      return '<span class="kr-stage breakout">WAITING C4</span>';
+    if (st === "PREOPEN_QUALIFIED" || st === "WAITING")
+      return '<span class="kr-stage watching">PREOPEN</span>';
+    if (st === "DROPPED_CONFIRMATION_3" || st === "INVALIDATED")
+      return '<span class="kr-stage invalid">DROPPED C3</span>';
+    if (st === "DROPPED_CONFIRMATION_4" || st === "FAILED_BREAKOUT")
+      return '<span class="kr-stage failed">DROPPED C4</span>';
+    if (st === "FROZEN") return '<span class="kr-stage watching">FROZEN</span>';
+    return '<span class="kr-stage watching">' + esc(st) + "</span>";
   }
 
-  function volChipHtml(v) {
-    var s = String(v || "").toUpperCase();
-    if (s === "STRONG") return '<span class="kr-chip kr-chip-strong">STRONG</span>';
-    if (s === "MODERATE") return '<span class="kr-chip kr-chip-mod">MOD</span>';
-    if (s === "WEAK") return '<span class="kr-chip kr-chip-weak">WEAK</span>';
-    if (s === "UNAVAILABLE") return '<span class="kr-chip kr-chip-weak">N/A</span>';
-    return '<span class="kr-sub-val">—</span>';
+  function confChipHtml(v, label) {
+    var s = String(v || "WAITING").toUpperCase();
+    if (s === "PASS") return '<span class="kr-chip kr-chip-acc" title="' + esc(label) + '">PASS</span>';
+    if (s === "FAIL") return '<span class="kr-chip kr-chip-rej" title="' + esc(label) + '">FAIL</span>';
+    return '<span class="kr-chip kr-chip-hold" title="' + esc(label) + '">WAIT</span>';
   }
 
-  function accChipHtml(v) {
-    var s = String(v || "").toUpperCase();
-    if (s === "ACCEPTED") return '<span class="kr-chip kr-chip-acc">ACCEPTED</span>';
-    if (s === "HOLDING") return '<span class="kr-chip kr-chip-hold">HOLDING</span>';
-    if (s === "REJECTED") return '<span class="kr-chip kr-chip-rej">REJECTED</span>';
+  function openStrengthHtml(row) {
+    var s = String((row && row.opening_strength) || "NONE").toUpperCase();
+    var label = row && row.opening_strength_label;
+    if (s === "OPEN_EQ_LOW")
+      return '<span class="kr-chip kr-chip-strong-open-bull" title="' + esc(label || "STRONG OPEN — OPEN = LOW") + '">OPEN=LOW</span>';
+    if (s === "OPEN_EQ_HIGH")
+      return '<span class="kr-chip kr-chip-strong-open-bear" title="' + esc(label || "STRONG OPEN — OPEN = HIGH") + '">OPEN=HIGH</span>';
     return "";
+  }
+
+  function candleColorHtml(color) {
+    var c = String(color || "").toUpperCase();
+    if (c === "GREEN") return '<span class="kr-chip kr-chip-acc">GREEN</span>';
+    if (c === "RED") return '<span class="kr-chip kr-chip-rej">RED</span>';
+    if (c === "NEUTRAL" || c === "DOJI") return '<span class="kr-chip kr-chip-hold">NEUTRAL</span>';
+    return '<span class="kr-sub-val">—</span>';
   }
 
   function renderActiveTrades(activeTrades) {
@@ -283,13 +296,14 @@
       '<tr class="kr-detail-row"><td colspan="7"><div class="kr-detail-box">' +
       '<div class="kr-detail-grid">' +
       '<div class="kr-detail-kv"><span>Contract</span><strong>' + esc(r.fut_symbol || r.symbol) + (r.lot_size ? " · Lot " + intNum(r.lot_size) : "") + "</strong></div>" +
-      '<div class="kr-detail-kv"><span>Stage 1 Rank &amp; Ratio</span><strong>#' + esc(r.stage1_rank || "—") + " · " + (r.qty_ratio_infinite ? "&infin;" : num(r.qty_ratio, 2)) + " (" + (Number(r.pct_change || 0) >= 0 ? "+" : "") + num(r.pct_change, 2) + "%)</strong></div>" +
-      '<div class="kr-detail-kv"><span>9:15 Candle Volume</span><strong>' + intNum(r.first_1m_volume) + "</strong></div>" +
+      '<div class="kr-detail-kv"><span>Display / Stage 1 Rank</span><strong>#' + esc(r.displayed_rank || "—") + " / S1 #" + esc(r.stage1_rank || "—") + (r.promoted ? " · PROMOTED" : "") + "</strong></div>" +
+      '<div class="kr-detail-kv"><span>Pre-open % &amp; Bid/Ask</span><strong>' + (Number(r.pct_change || 0) >= 0 ? "+" : "") + num(r.pct_change, 2) + "% · " + intNum(r.best_bid_qty) + " / " + intNum(r.best_ask_qty) + " (" + (r.qty_ratio_infinite ? "&infin;" : num(r.qty_ratio, 2)) + "x)</strong></div>" +
+      '<div class="kr-detail-kv"><span>9:15 OHLC</span><strong>O ' + num(r.first_1m_open, 2) + " · H " + num(r.first_1m_high, 2) + " · L " + num(r.first_1m_low, 2) + " · C " + num(r.first_1m_close, 2) + "</strong></div>" +
+      '<div class="kr-detail-kv"><span>9:15 Colour / Strength</span><strong>' + candleColorHtml(r.first_1m_color) + " " + openStrengthHtml(r) + "</strong></div>" +
+      '<div class="kr-detail-kv"><span>9:15 Volume</span><strong>' + intNum(r.first_1m_volume) + "</strong></div>" +
+      '<div class="kr-detail-kv"><span>Confirmation 3 / 4</span><strong>' + confChipHtml(r.confirmation_3, "Confirmation 3") + " " + confChipHtml(r.confirmation_4, "Confirmation 4") + "</strong></div>" +
       '<div class="kr-detail-kv"><span>Current 1m Volume</span><strong>' + intNum(r.current_1m_volume) + volNote + "</strong></div>" +
-      '<div class="kr-detail-kv"><span>Breakout Volume</span><strong>' + intNum(r.breakout_volume) + (r.vol_ratio_prev != null ? " (" + num(r.vol_ratio_prev, 2) + "x prev)" : "") + "</strong></div>" +
-      '<div class="kr-detail-kv"><span>Prev Completed 1m L / H</span><strong>' + num(r.prev_1m_low, 2) + " / " + num(r.prev_1m_high, 2) + "</strong></div>" +
-      '<div class="kr-detail-kv"><span>Stage 1 Bid / Ask Qty</span><strong>' + intNum(r.best_bid_qty) + " / " + intNum(r.best_ask_qty) + "</strong></div>" +
-      '<div class="kr-detail-kv"><span>Signal Timestamp (IST)</span><strong>' + formatIstTime(r.signal_at, true) + "</strong></div>" +
+      '<div class="kr-detail-kv"><span>Signal Timestamp (IST)</span><strong>' + formatIstTime(r.signal_at, true) + (r.promoted_at ? " · Promoted " + formatIstTime(r.promoted_at, true) : "") + "</strong></div>" +
       "</div>" +
       (r.stage2_reason ? '<div class="kr-detail-reason">' + esc(r.stage2_reason) + "</div>" : "") +
       '<div class="kr-events-list">' + eventsHtml + "</div>" +
@@ -307,43 +321,53 @@
     }
     tbody.innerHTML = rows
       .map(function (r, idx) {
-        var st = String(r.stage2_state || "WAITING").toUpperCase();
-        var isInvalid = st === "INVALIDATED" || st === "FAILED_BREAKOUT";
+        var st = String(r.stage2_state || "PREOPEN_QUALIFIED").toUpperCase();
+        var isDropped = st.indexOf("DROPPED") === 0 || st === "INVALIDATED" || st === "FAILED_BREAKOUT";
         var isOpen = !!state.expanded[r.symbol];
         var ltp = r.ltp != null ? Number(r.ltp) : null;
         var vwap = r.vwap != null ? Number(r.vwap) : null;
         var vwapCls = ltp != null && vwap != null ? (ltp > vwap ? "pos" : ltp < vwap ? "neg" : "") : "";
-        var orText =
-          r.first_1m_low != null && r.first_1m_high != null
-            ? num(r.first_1m_low, 2) + "–" + num(r.first_1m_high, 2)
+        var ohlcText =
+          r.first_1m_open != null
+            ? num(r.first_1m_open, 2) + " / " + num(r.first_1m_high, 2) + " / " + num(r.first_1m_low, 2) + " / " + num(r.first_1m_close, 2)
             : "—";
-        var boText = r.breakout_level != null ? "BO " + num(r.breakout_level, 2) : "—";
-        var rowCls = isInvalid ? "kr-row-invalid" : r.is_strongest ? "kr-row-strongest" : "";
-        var sigTime = r.signal_at ? formatIstTime(r.signal_at, false) : r.breakout_at ? formatIstTime(r.breakout_at, false) : "—";
+        var rowCls = isDropped
+          ? "kr-row-invalid"
+          : r.is_strong_open
+          ? "kr-row-strong-open"
+          : r.is_strongest
+          ? "kr-row-strongest"
+          : "";
+        var sigTime = r.signal_at
+          ? formatIstTime(r.signal_at, false)
+          : r.promoted
+          ? "↑ " + formatIstTime(r.promoted_at, false)
+          : "—";
 
         var mainRow =
           '<tr' + (rowCls ? ' class="' + rowCls + '"' : "") + ">" +
           '<td><div class="kr-sym-cell">' +
           '<button type="button" class="kr-expand-btn' + (isOpen ? " is-open" : "") + '" data-kr-expand="' + esc(r.symbol) + '" title="Toggle Stage 2 details"><i class="fas fa-chevron-right"></i></button>' +
-          '<span class="kr-rank-tag">#' + esc(r.stage1_rank || idx + 1) + "</span>" +
+          '<span class="kr-rank-tag" title="Display rank / Stage 1 rank">#' + esc(r.displayed_rank || idx + 1) + "<small>S1#" + esc(r.stage1_rank || "—") + "</small></span>" +
           '<button type="button" class="kr-sym-btn" data-kr-side="' + esc(r.bias) + '" data-kr-idx="' + idx + '" title="Open 1m FUT chart">' +
           esc(r.symbol) +
           "</button>" +
-          (r.is_strongest ? '<i class="fas fa-star kr-star" title="Strongest confirmed candidate"></i>' : "") +
+          (r.is_strongest || r.is_strong_open ? '<i class="fas fa-star kr-star" title="' + esc(r.opening_strength_label || "Opening candle strength") + '"></i>' : "") +
+          (r.promoted ? '<span class="kr-chip kr-chip-promoted" title="Promoted from Stage 1 reserve">↑</span>' : "") +
           sectorBadgeHtml(r) +
           "</div></td>" +
-          "<td>" + stage2BadgeHtml(r) + "</td>" +
+          "<td>" + stage2BadgeHtml(r) + openStrengthHtml(r) + "</td>" +
           '<td class="num"><div class="kr-cell-stack">' +
           '<strong class="' + vwapCls + '">' + num(ltp, 2) + "</strong>" +
           '<span class="kr-sub-val">V ' + num(vwap, 2) + "</span>" +
           "</div></td>" +
           '<td class="num"><div class="kr-cell-stack">' +
-          "<span>" + orText + "</span>" +
-          '<span class="kr-sub-val">' + boText + "</span>" +
+          '<span class="kr-ohlc">' + ohlcText + "</span>" +
+          '<span class="kr-chip-row">' + candleColorHtml(r.first_1m_color) + "</span>" +
           "</div></td>" +
           '<td class="num"><div class="kr-cell-stack">' +
-          "<span>" + compactVol(r.current_1m_volume) + "</span>" +
-          '<span class="kr-chip-row">' + volChipHtml(r.vol_confirm_status) + accChipHtml(r.acceptance_status) + "</span>" +
+          '<span class="kr-chip-row">' + confChipHtml(r.confirmation_3, "Confirmation 3") + confChipHtml(r.confirmation_4, "Confirmation 4") + "</span>" +
+          '<span class="kr-sub-val">Vol ' + compactVol(r.first_1m_volume) + "</span>" +
           "</div></td>" +
           '<td class="num"><div class="kr-cell-stack">' +
           "<span>" + num(r.ema_5, 2) + "</span>" +

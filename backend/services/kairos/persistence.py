@@ -19,7 +19,7 @@ from backend.services.kairos.config import (
     BIAS_BEARISH,
     BIAS_BULLISH,
     MAX_STAGE2_CANDIDATES_PER_SIDE,
-    S2_WAITING,
+    S2_PREOPEN_QUALIFIED,
     TRADE_STATUS_ACTIVE,
     TRADE_STATUS_CLOSED,
     TRAIL_EMA5_PREV,
@@ -166,11 +166,22 @@ _ADDITIVE_STOCK_COLS = [
     "ALTER TABLE kairos_preopen_stocks ADD COLUMN IF NOT EXISTS stage2_reason TEXT",
     "ALTER TABLE kairos_preopen_stocks ADD COLUMN IF NOT EXISTS signal_at TIMESTAMPTZ",
     "ALTER TABLE kairos_preopen_stocks ADD COLUMN IF NOT EXISTS stage2_frozen BOOLEAN NOT NULL DEFAULT FALSE",
+    "ALTER TABLE kairos_preopen_stocks ADD COLUMN IF NOT EXISTS displayed_rank INTEGER",
+    "ALTER TABLE kairos_preopen_stocks ADD COLUMN IF NOT EXISTS initial_displayed_rank INTEGER",
+    "ALTER TABLE kairos_preopen_stocks ADD COLUMN IF NOT EXISTS stage2_active BOOLEAN NOT NULL DEFAULT FALSE",
+    "ALTER TABLE kairos_preopen_stocks ADD COLUMN IF NOT EXISTS promoted BOOLEAN NOT NULL DEFAULT FALSE",
+    "ALTER TABLE kairos_preopen_stocks ADD COLUMN IF NOT EXISTS promoted_at TIMESTAMPTZ",
+    "ALTER TABLE kairos_preopen_stocks ADD COLUMN IF NOT EXISTS confirmation_3 VARCHAR(16)",
+    "ALTER TABLE kairos_preopen_stocks ADD COLUMN IF NOT EXISTS confirmation_4 VARCHAR(16)",
+    "ALTER TABLE kairos_preopen_stocks ADD COLUMN IF NOT EXISTS opening_strength VARCHAR(24)",
+    "ALTER TABLE kairos_preopen_stocks ADD COLUMN IF NOT EXISTS opening_strength_label TEXT",
 ]
 
 _STOCK_SELECT_COLS = """
     id, trade_date, upload_id, symbol, instrument_key,
     fut_instrument_key, fut_symbol, lot_size, stage1_rank, stage2_selected,
+    displayed_rank, initial_displayed_rank, stage2_active, promoted, promoted_at,
+    confirmation_3, confirmation_4, opening_strength, opening_strength_label,
     prev_close, best_bid_qty, best_ask_qty, pct_change,
     qty_ratio, qty_ratio_infinite, bias,
     sector_badge, sector_label,
@@ -214,6 +225,7 @@ _TS_FIELDS = (
     "ready_at",
     "breakout_at",
     "signal_at",
+    "promoted_at",
     "last_bar_time",
     "updated_at",
     "uploaded_at",
@@ -302,6 +314,8 @@ def save_upload_batch(
                         trade_date, upload_id, symbol, instrument_key,
                         fut_instrument_key, fut_symbol, lot_size,
                         stage1_rank, stage2_selected,
+                        displayed_rank, initial_displayed_rank, stage2_active,
+                        promoted, confirmation_3, confirmation_4, opening_strength,
                         prev_close, best_bid_qty, best_ask_qty, pct_change,
                         qty_ratio, qty_ratio_infinite, bias,
                         sector_badge, sector_label,
@@ -310,6 +324,8 @@ def save_upload_batch(
                         :trade_date, :upload_id, :symbol, :instrument_key,
                         :fut_instrument_key, :fut_symbol, :lot_size,
                         :stage1_rank, :stage2_selected,
+                        :displayed_rank, :initial_displayed_rank, :stage2_active,
+                        :promoted, :confirmation_3, :confirmation_4, :opening_strength,
                         :prev_close, :best_bid_qty, :best_ask_qty, :pct_change,
                         :qty_ratio, :qty_ratio_infinite, :bias,
                         :sector_badge, :sector_label,
@@ -328,6 +344,13 @@ def save_upload_batch(
                         "lot_size": r.get("lot_size"),
                         "stage1_rank": r.get("stage1_rank"),
                         "stage2_selected": bool(r.get("stage2_selected")),
+                        "displayed_rank": r.get("displayed_rank"),
+                        "initial_displayed_rank": r.get("initial_displayed_rank"),
+                        "stage2_active": bool(r.get("stage2_active")),
+                        "promoted": bool(r.get("promoted")),
+                        "confirmation_3": r.get("confirmation_3"),
+                        "confirmation_4": r.get("confirmation_4"),
+                        "opening_strength": r.get("opening_strength"),
                         "prev_close": r.get("prev_close"),
                         "best_bid_qty": float(r.get("best_bid_qty") or 0.0),
                         "best_ask_qty": float(r.get("best_ask_qty") or 0.0),
@@ -337,7 +360,11 @@ def save_upload_batch(
                         "bias": r.get("bias") or "NONE",
                         "sector_badge": r.get("sector_badge"),
                         "sector_label": r.get("sector_label"),
-                        "stage2_state": S2_WAITING,
+                        "stage2_state": (
+                            S2_PREOPEN_QUALIFIED
+                            if r.get("stage2_selected")
+                            else S2_PREOPEN_QUALIFIED
+                        ),
                     }
                     for r in rows
                 ],
@@ -469,7 +496,7 @@ def mark_stage2_selection(
     trade_date: date,
     selected_rows: List[Dict[str, Any]],
 ) -> None:
-    """Persist Stage 2 top-6 Bullish & top-6 Bearish candidate selection (never replaces later)."""
+    """Persist Stage 2 top-6 Bullish & top-6 Bearish candidate selection."""
     ensure_tables()
     db = SessionLocal()
     try:
@@ -480,6 +507,10 @@ def mark_stage2_selection(
                     UPDATE kairos_preopen_stocks
                     SET stage1_rank = :rank,
                         stage2_selected = TRUE,
+                        displayed_rank = :displayed_rank,
+                        initial_displayed_rank = COALESCE(initial_displayed_rank, :initial_displayed_rank),
+                        stage2_active = TRUE,
+                        stage2_state = COALESCE(NULLIF(stage2_state, ''), :stage2_state),
                         fut_instrument_key = COALESCE(:fut_ik, fut_instrument_key),
                         fut_symbol = COALESCE(:fut_sym, fut_symbol),
                         lot_size = COALESCE(:lot_size, lot_size),
@@ -491,6 +522,9 @@ def mark_stage2_selection(
                     "td": trade_date,
                     "sym": r["symbol"],
                     "rank": int(r["stage1_rank"]),
+                    "displayed_rank": r.get("displayed_rank"),
+                    "initial_displayed_rank": r.get("initial_displayed_rank") or r.get("displayed_rank"),
+                    "stage2_state": r.get("stage2_state") or S2_PREOPEN_QUALIFIED,
                     "fut_ik": r.get("fut_instrument_key"),
                     "fut_sym": r.get("fut_symbol"),
                     "lot_size": r.get("lot_size"),
@@ -500,6 +534,99 @@ def mark_stage2_selection(
     except Exception:
         db.rollback()
         logger.exception("kairos mark_stage2_selection failed")
+        raise
+    finally:
+        db.close()
+
+
+def promote_stage2_candidate(
+    trade_date: date,
+    *,
+    symbol: str,
+    stage1_rank: int,
+    displayed_rank: int,
+    fut_instrument_key: Optional[str] = None,
+    fut_symbol: Optional[str] = None,
+    lot_size: Optional[int] = None,
+    promoted_at: Optional[datetime] = None,
+) -> None:
+    """Promote one Stage 1 reserve symbol into an active Stage 2 display slot."""
+    ensure_tables()
+    db = SessionLocal()
+    try:
+        db.execute(
+            text(
+                """
+                UPDATE kairos_preopen_stocks
+                SET stage1_rank = :rank,
+                    stage2_selected = TRUE,
+                    stage2_active = TRUE,
+                    displayed_rank = :displayed_rank,
+                    initial_displayed_rank = COALESCE(initial_displayed_rank, :displayed_rank),
+                    promoted = TRUE,
+                    promoted_at = COALESCE(:promoted_at, NOW()),
+                    stage2_state = :stage2_state,
+                    stage2_reason = :reason,
+                    confirmation_3 = 'WAITING',
+                    confirmation_4 = 'WAITING',
+                    fut_instrument_key = COALESCE(:fut_ik, fut_instrument_key),
+                    fut_symbol = COALESCE(:fut_sym, fut_symbol),
+                    lot_size = COALESCE(:lot_size, lot_size),
+                    updated_at = NOW()
+                WHERE trade_date = :td AND symbol = :sym
+                """
+            ),
+            {
+                "td": trade_date,
+                "sym": symbol,
+                "rank": int(stage1_rank),
+                "displayed_rank": int(displayed_rank),
+                "promoted_at": promoted_at,
+                "stage2_state": S2_PREOPEN_QUALIFIED,
+                "reason": f"Promoted into top-6 display slot #{int(displayed_rank)} from Stage 1 rank #{int(stage1_rank)}",
+                "fut_ik": fut_instrument_key,
+                "fut_sym": fut_symbol,
+                "lot_size": lot_size,
+            },
+        )
+        db.commit()
+    except Exception:
+        db.rollback()
+        logger.exception("kairos promote_stage2_candidate failed %s", symbol)
+        raise
+    finally:
+        db.close()
+
+
+def assign_stage1_ranks(
+    trade_date: date,
+    ranked_rows: List[Dict[str, Any]],
+) -> None:
+    """Persist absolute Stage 1 ranks for the full reserve pool (selected + unselected)."""
+    ensure_tables()
+    db = SessionLocal()
+    try:
+        for r in ranked_rows:
+            if r.get("stage1_rank") is None:
+                continue
+            db.execute(
+                text(
+                    """
+                    UPDATE kairos_preopen_stocks
+                    SET stage1_rank = :rank, updated_at = NOW()
+                    WHERE trade_date = :td AND symbol = :sym
+                    """
+                ),
+                {
+                    "td": trade_date,
+                    "sym": r["symbol"],
+                    "rank": int(r["stage1_rank"]),
+                },
+            )
+        db.commit()
+    except Exception:
+        db.rollback()
+        logger.exception("kairos assign_stage1_ranks failed")
         raise
     finally:
         db.close()
@@ -552,6 +679,15 @@ def update_stock_live_states(
                         stage2_reason = COALESCE(:stage2_reason, stage2_reason),
                         signal_at = COALESCE(:signal_at, signal_at),
                         stage2_frozen = COALESCE(:stage2_frozen, stage2_frozen),
+                        displayed_rank = COALESCE(:displayed_rank, displayed_rank),
+                        initial_displayed_rank = COALESCE(:initial_displayed_rank, initial_displayed_rank),
+                        stage2_active = COALESCE(:stage2_active, stage2_active),
+                        promoted = COALESCE(:promoted, promoted),
+                        promoted_at = COALESCE(:promoted_at, promoted_at),
+                        confirmation_3 = COALESCE(:confirmation_3, confirmation_3),
+                        confirmation_4 = COALESCE(:confirmation_4, confirmation_4),
+                        opening_strength = COALESCE(:opening_strength, opening_strength),
+                        opening_strength_label = COALESCE(:opening_strength_label, opening_strength_label),
                         signal_stage = COALESCE(:signal_stage, signal_stage),
                         armed_at = COALESCE(:armed_at, armed_at),
                         ready_at = COALESCE(:ready_at, ready_at),
@@ -597,6 +733,15 @@ def update_stock_live_states(
                     "stage2_reason": u.get("stage2_reason"),
                     "signal_at": u.get("signal_at"),
                     "stage2_frozen": u.get("stage2_frozen"),
+                    "displayed_rank": u.get("displayed_rank"),
+                    "initial_displayed_rank": u.get("initial_displayed_rank"),
+                    "stage2_active": u.get("stage2_active"),
+                    "promoted": u.get("promoted"),
+                    "promoted_at": u.get("promoted_at"),
+                    "confirmation_3": u.get("confirmation_3"),
+                    "confirmation_4": u.get("confirmation_4"),
+                    "opening_strength": u.get("opening_strength"),
+                    "opening_strength_label": u.get("opening_strength_label"),
                     "signal_stage": u.get("signal_stage"),
                     "armed_at": u.get("armed_at"),
                     "ready_at": u.get("ready_at"),

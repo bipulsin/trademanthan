@@ -1,25 +1,18 @@
 """Pure Stage 2 live opening-momentum & monotonic exit engine for TWCTO Kairos.
 
-Stage 2 rules:
-  - Operates on NSE F&O futures 1-minute completed candles from 09:15 IST onward.
-  - Cutoff / daily freeze at 09:45:00 IST (09:44 candle closing at 09:45:00 is last scan bar).
-  - Reference candle: 09:15 AM opening range (high, low, individual volume).
-  - Subsequent 1m candles (09:16, 09:17, or later) evaluated for:
-      1. Opening range breakout (close > 09:15 high for Bullish; close < 09:15 low for Bearish).
-      2. Session VWAP alignment (above VWAP for Bullish; below VWAP for Bearish).
-      3. Individual completed 1m candle volume quality (STRONG / MODERATE / WEAK;
-         comparing breakout volume against preceding completed candles, treating 09:15 as reference).
-      4. Multi-candle breakout acceptance (never firing CONFIRMED BUY/SELL on one isolated bar).
-  - Exit methodology (separate for PAPER / ACTUAL tracked trades; monitoring only):
-      - EMA5 and EMA9 update ONLY on completed 1-minute candles.
-      - Before +1.0% favourable move from actual execution price:
-          * Bullish stop = MAX(prev_stop, EMA5, prev_completed_1m_low)
-          * Bearish stop = MIN(prev_stop, EMA5, prev_completed_1m_high)
-      - After +1.0% favourable move from actual execution price:
-          * Permanently switch to EMA9 trailing:
-          * Bullish stop = MAX(prev_stop, EMA9)
-          * Bearish stop = MIN(prev_stop, EMA9)
-      - Stops NEVER loosen. Breach detection is intrabar via live LTP.
+Stage 2 four-confirmation rules (Stage 1 output is consumed as-is):
+  Confirmation 1 — Pre-open % change sign (Stage 1 bias / pct_change).
+  Confirmation 2 — Pre-open bid/ask imbalance (Stage 1 qty_ratio qualification).
+  Confirmation 3 — Completed 09:15 candle colour (GREEN for Bullish, RED for Bearish).
+  Confirmation 4 — 09:16 OR 09:17 completed close beyond 09:15 high/low.
+
+Opening Candle Strength (Open=Low / Open=High) is a quality indicator only.
+
+Exit methodology (PAPER / ACTUAL monitoring only — no broker orders):
+  - Favourable completed candle trail (BUY green low / SELL red high) never loosens.
+  - EMA5 before +1% favourable move; EMA9 after +1% (existing protection retained).
+  - Active stop = tighter of structural candle trail and EMA stop.
+  - Breach detection is intrabar via live LTP.
 """
 
 from __future__ import annotations
@@ -31,20 +24,24 @@ import pytz
 
 from backend.services.kairos.config import (
     ACC_ACCEPTED,
-    ACC_HOLDING,
     ACC_PENDING,
     ACC_REJECTED,
     BIAS_BEARISH,
     BIAS_BULLISH,
+    CONF4_CANDLE_MINUTES,
+    DEFAULT_FUT_TICK,
     MAX_STAGE2_CANDIDATES_PER_SIDE,
+    OPEN_STRENGTH_NONE,
+    OPEN_STRENGTH_OPEN_EQ_HIGH,
+    OPEN_STRENGTH_OPEN_EQ_LOW,
     PROFIT_TRAIL_SWITCH_PCT,
-    S2_BREAKOUT_DETECTED,
     S2_CONFIRMED_BUY,
     S2_CONFIRMED_SELL,
-    S2_FAILED_BREAKOUT,
-    S2_INVALIDATED,
-    S2_VOLUME_CONFIRMED,
-    S2_WAITING,
+    S2_DROPPED_CONFIRMATION_3,
+    S2_DROPPED_CONFIRMATION_4,
+    S2_OPENING_CANDLE_QUALIFIED,
+    S2_PREOPEN_QUALIFIED,
+    S2_WAITING_FOR_CONFIRMATION_4,
     STAGE2_FREEZE_HHMM,
     STAGE_ARMED,
     STAGE_INVALID,
@@ -55,6 +52,7 @@ from backend.services.kairos.config import (
     TRADE_STATUS_STOP_BREACHED,
     TRAIL_EMA5_PREV,
     TRAIL_EMA9,
+    TRAIL_FAVOURABLE_CANDLE,
     VOL_MODERATE,
     VOL_PENDING,
     VOL_STRONG,
@@ -89,16 +87,26 @@ def _round_opt(v: Optional[float], digits: int = 4) -> Optional[float]:
         return None
 
 
-def select_stage2_candidates_from_rows(
-    rows: Sequence[Dict[str, Any]],
-    *,
-    max_per_side: int = MAX_STAGE2_CANDIDATES_PER_SIDE,
-) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
-    """Select top-N Bullish and top-N Bearish Stage 1 rows using Stage 1 ranking order.
+def prices_equal(a: float, b: float, *, tick: float = DEFAULT_FUT_TICK) -> bool:
+    """Tick-aware equality for OPEN=LOW / OPEN=HIGH (avoids float comparison noise)."""
+    try:
+        t = abs(float(tick)) if tick is not None else DEFAULT_FUT_TICK
+    except (TypeError, ValueError):
+        t = DEFAULT_FUT_TICK
+    if t <= 0:
+        t = DEFAULT_FUT_TICK
+    return abs(float(a) - float(b)) <= (t / 2.0 + 1e-9)
 
-    Stage 1 ranking order: qty_ratio_infinite DESC, qty_ratio DESC, symbol ASC.
-    Assigns 1-based ``stage1_rank`` within each direction. Never mutates Stage 1 fields.
+
+def rank_stage1_candidates(
+    rows: Sequence[Dict[str, Any]],
+) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+    """Assign absolute Stage 1 ranks to ALL Bullish / Bearish rows (reserve pool included).
+
+    Stage 1 ranking order is preserved: qty_ratio_infinite DESC, qty_ratio DESC, symbol ASC.
+    Never mutates Stage 1 qualification fields.
     """
+
     def _rank_key(r: Dict[str, Any]) -> Tuple[int, float, str]:
         return (
             0 if r.get("qty_ratio_infinite") else 1,
@@ -109,19 +117,69 @@ def select_stage2_candidates_from_rows(
     bulls = sorted(
         [dict(r) for r in rows if r.get("bias") == BIAS_BULLISH],
         key=_rank_key,
-    )[: max(0, int(max_per_side))]
+    )
     bears = sorted(
         [dict(r) for r in rows if r.get("bias") == BIAS_BEARISH],
         key=_rank_key,
-    )[: max(0, int(max_per_side))]
-
+    )
     for i, r in enumerate(bulls, start=1):
         r["stage1_rank"] = i
-        r["stage2_selected"] = True
     for i, r in enumerate(bears, start=1):
         r["stage1_rank"] = i
-        r["stage2_selected"] = True
     return bulls, bears
+
+
+def select_stage2_candidates_from_rows(
+    rows: Sequence[Dict[str, Any]],
+    *,
+    max_per_side: int = MAX_STAGE2_CANDIDATES_PER_SIDE,
+) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+    """Select top-N Bullish and top-N Bearish Stage 1 rows using Stage 1 ranking order.
+
+    Assigns absolute ``stage1_rank`` within each direction and marks selected rows with
+    ``stage2_selected=True`` and ``displayed_rank`` 1..N.
+    """
+    bulls_all, bears_all = rank_stage1_candidates(rows)
+    bulls = bulls_all[: max(0, int(max_per_side))]
+    bears = bears_all[: max(0, int(max_per_side))]
+
+    for i, r in enumerate(bulls, start=1):
+        r["stage2_selected"] = True
+        r["displayed_rank"] = i
+        r["initial_displayed_rank"] = i
+        r["stage2_active"] = True
+        r["promoted"] = False
+        r["stage2_state"] = S2_PREOPEN_QUALIFIED
+    for i, r in enumerate(bears, start=1):
+        r["stage2_selected"] = True
+        r["displayed_rank"] = i
+        r["initial_displayed_rank"] = i
+        r["stage2_active"] = True
+        r["promoted"] = False
+        r["stage2_state"] = S2_PREOPEN_QUALIFIED
+    return bulls, bears
+
+
+def next_reserve_candidates(
+    ranked_side_rows: Sequence[Dict[str, Any]],
+    *,
+    already_selected_symbols: Sequence[str],
+    limit: int = 1,
+) -> List[Dict[str, Any]]:
+    """Return the next Stage 1-ranked reserve candidates not yet selected (deterministic)."""
+    selected = {str(s).upper() for s in already_selected_symbols}
+    out: List[Dict[str, Any]] = []
+    for r in ranked_side_rows:
+        sym = str(r.get("symbol") or "").upper()
+        if not sym or sym in selected:
+            continue
+        # Confirmation 1+2 already encoded in Stage 1 bias classification.
+        if r.get("bias") not in (BIAS_BULLISH, BIAS_BEARISH):
+            continue
+        out.append(dict(r))
+        if len(out) >= max(0, int(limit)):
+            break
+    return out
 
 
 def _normalize_closed_1m_bars(
@@ -216,17 +274,7 @@ def classify_breakout_volume(
     preceding_vols: Sequence[Optional[float]],
     or_vol: Optional[float],
 ) -> Tuple[str, Optional[float], Optional[float], Optional[float]]:
-    """Classify individual completed 1-minute breakout volume into STRONG / MODERATE / WEAK.
-
-    Rules:
-      - Uses ONLY individual completed 1-minute candle volume (never cumulative volume).
-      - Compares breakout candle volume against the average of preceding completed 1m candles.
-      - Treats 09:15 opening candle volume as a reference, NOT an absolute hurdle.
-      - Guarantees EVERY numeric volume >= 0 receives a valid STRONG / MODERATE / WEAK label.
-        Returns UNAVAILABLE only when broker volume is missing (None).
-
-    Returns: ``(classification, ratio_to_prev, ratio_to_or, avg_prev_vol)``.
-    """
+    """Classify individual completed 1-minute breakout volume (diagnostic display only)."""
     ratio_or: Optional[float] = None
     if breakout_vol is not None and or_vol is not None and float(or_vol) > 0:
         ratio_or = float(breakout_vol) / float(or_vol)
@@ -238,11 +286,9 @@ def classify_breakout_volume(
     if bv <= 0:
         return VOL_WEAK, 0.0, ratio_or, None
 
-    # Preceding completed candles: index 0 is 09:15 (reference), indices 1.. are post-open bars.
     valid_all = [float(v) for v in preceding_vols if v is not None and float(v) >= 0]
     post_open_pos = [float(v) for v in preceding_vols[1:] if v is not None and float(v) > 0]
 
-    # Case A: Delayed breakout (09:17 or later) with post-open completed candles.
     if post_open_pos:
         avg_prev = sum(post_open_pos) / len(post_open_pos)
         ratio_prev = bv / avg_prev
@@ -252,8 +298,6 @@ def classify_breakout_volume(
             return VOL_MODERATE, ratio_prev, ratio_or, avg_prev
         return VOL_WEAK, ratio_prev, ratio_or, avg_prev
 
-    # Case B: 09:16 breakout (only 09:15 precedes it) or all post-open bars had 0 volume.
-    # Treat 09:15 volume as a reference, not an absolute 100% hurdle.
     if or_vol is not None and float(or_vol) > 0:
         avg_prev = float(or_vol)
         ratio_prev = bv / avg_prev
@@ -263,7 +307,6 @@ def classify_breakout_volume(
             return VOL_MODERATE, ratio_prev, ratio_or, avg_prev
         return VOL_WEAK, ratio_prev, ratio_or, avg_prev
 
-    # Case C: Any remaining positive volume when preceding average is 0/absent.
     if valid_all:
         avg_prev = sum(valid_all) / len(valid_all)
         if avg_prev > 0:
@@ -276,18 +319,20 @@ def classify_breakout_volume(
     return VOL_MODERATE, None, ratio_or, 0.0
 
 
-def _is_heavy_rejection(bar: Dict[str, Any], *, is_bull: bool, breakout_mid: float) -> bool:
-    """Detect immediate sharp rejection candle with strong opposite-side pressure."""
-    o = float(bar["open"])
-    h = float(bar["high"])
-    l = float(bar["low"])
-    c = float(bar["close"])
-    body = abs(c - o)
-    if is_bull:
-        upper_wick = h - max(o, c)
-        return c < o and upper_wick > max(body * 1.8, 0.01) and c < breakout_mid
-    lower_wick = min(o, c) - l
-    return c > o and lower_wick > max(body * 1.8, 0.01) and c > breakout_mid
+def opening_candle_strength(
+    *,
+    bias: str,
+    open_px: float,
+    high_px: float,
+    low_px: float,
+    tick: float = DEFAULT_FUT_TICK,
+) -> str:
+    """Quality indicator only: Bullish Open=Low / Bearish Open=High."""
+    if bias == BIAS_BULLISH and prices_equal(open_px, low_px, tick=tick):
+        return OPEN_STRENGTH_OPEN_EQ_LOW
+    if bias == BIAS_BEARISH and prices_equal(open_px, high_px, tick=tick):
+        return OPEN_STRENGTH_OPEN_EQ_HIGH
+    return OPEN_STRENGTH_NONE
 
 
 def _legacy_stage_from_s2(s2_state: str, *, has_0915: bool) -> str:
@@ -296,11 +341,24 @@ def _legacy_stage_from_s2(s2_state: str, *, has_0915: bool) -> str:
         return STAGE_READY_BUY
     if s2_state == S2_CONFIRMED_SELL:
         return STAGE_READY_SELL
-    if s2_state in (S2_INVALIDATED, S2_FAILED_BREAKOUT):
+    if s2_state in (S2_DROPPED_CONFIRMATION_3, S2_DROPPED_CONFIRMATION_4):
         return STAGE_INVALID
-    if s2_state in (S2_VOLUME_CONFIRMED, S2_BREAKOUT_DETECTED):
+    if s2_state in (S2_OPENING_CANDLE_QUALIFIED, S2_WAITING_FOR_CONFIRMATION_4):
         return STAGE_ARMED
     return STAGE_ARMED if has_0915 else STAGE_WATCHING
+
+
+def _normalize_existing_state(prev: Dict[str, Any]) -> str:
+    """Map legacy persisted states onto the four-confirmation state machine."""
+    raw = str(prev.get("stage2_state") or S2_PREOPEN_QUALIFIED).upper()
+    legacy_map = {
+        "WAITING": S2_PREOPEN_QUALIFIED,
+        "BREAKOUT_DETECTED": S2_WAITING_FOR_CONFIRMATION_4,
+        "VOLUME_CONFIRMED": S2_WAITING_FOR_CONFIRMATION_4,
+        "FAILED_BREAKOUT": S2_DROPPED_CONFIRMATION_4,
+        "INVALIDATED": S2_DROPPED_CONFIRMATION_3,
+    }
+    return legacy_map.get(raw, raw)
 
 
 def evaluate_stage2(
@@ -313,20 +371,19 @@ def evaluate_stage2(
     existing_state: Optional[Dict[str, Any]] = None,
     frozen: bool = False,
     cutoff_hhmm: Tuple[int, int] = STAGE2_FREEZE_HHMM,
+    tick: float = DEFAULT_FUT_TICK,
 ) -> Dict[str, Any]:
-    """Evaluate Stage 2 live opening-momentum state on completed 1m NSE_FO futures candles.
+    """Evaluate Stage 2 four-confirmation opening-momentum on completed 1m NSE_FO candles.
 
-    - Strictly enforces ``cutoff_hhmm`` (default 09:45:00 IST): bars ending after cutoff
-      cannot generate new signals or state transitions.
-    - When ``frozen=True``, returns the preserved frozen state verbatim with zero new events.
-    - Computes EMA5 & EMA9 strictly on completed 1-minute candles (never tick-fluctuating).
+    - Strictly enforces ``cutoff_hhmm`` (default 09:45:00 IST).
+    - When ``frozen=True``, preserves classification verbatim (EMA/VWAP still refresh).
+    - Confirmation 4 only considers completed 09:16 and 09:17 candles.
     """
     now = now_ist or datetime.now(IST)
     now = IST.localize(now) if now.tzinfo is None else now.astimezone(IST)
     prev = existing_state or {}
     snap = live_snapshot or {}
 
-    # All completed bars up to now (used for EMA5/EMA9 & prev 1m L/H display even post-09:45).
     all_completed = _normalize_closed_1m_bars(
         candles_1m, session_date=session_date, now_ist=now, cutoff_ist=None
     )
@@ -342,8 +399,6 @@ def evaluate_stage2(
     live_atp = snap.get("atp")
     eff_live_vwap = float(live_atp) if (live_atp is not None and float(live_atp) > 0) else latest_vwap_calc
 
-    # Individual current 1m candle volume: prefer live forming delta vol when complete,
-    # else latest completed bar's individual volume (never cumulative vtt).
     forming_vol = snap.get("forming_vol")
     forming_complete = bool(snap.get("forming_vol_complete")) and forming_vol is not None
     if forming_complete:
@@ -356,46 +411,58 @@ def evaluate_stage2(
         curr_1m_vol = prev.get("current_1m_volume")
         curr_1m_vol_complete = bool(prev.get("current_1m_vol_complete"))
 
-    # If daily Stage 2 session is already frozen, preserve Stage 2 classification verbatim.
-    if frozen or prev.get("stage2_frozen"):
-        preserved_s2 = prev.get("stage2_state") or S2_WAITING
-        return {
-            "first_1m_open": prev.get("first_1m_open"),
-            "first_1m_high": prev.get("first_1m_high"),
-            "first_1m_low": prev.get("first_1m_low"),
-            "first_1m_close": prev.get("first_1m_close"),
-            "first_1m_color": prev.get("first_1m_color"),
-            "first_1m_volume": prev.get("first_1m_volume"),
+    def _base_fields(**extra: Any) -> Dict[str, Any]:
+        out = {
             "current_1m_volume": curr_1m_vol,
             "current_1m_vol_complete": curr_1m_vol_complete,
-            "breakout_level": prev.get("breakout_level"),
-            "breakout_at": _to_ist(prev.get("breakout_at")),
-            "breakout_volume": prev.get("breakout_volume"),
             "vwap": _round_opt(eff_live_vwap, 4),
             "ema_5": _round_opt(latest_ema5, 4),
             "ema_9": _round_opt(latest_ema9, 4),
             "prev_1m_low": latest_bar["low"] if latest_bar else prev.get("prev_1m_low"),
             "prev_1m_high": latest_bar["high"] if latest_bar else prev.get("prev_1m_high"),
-            "vol_confirm_status": prev.get("vol_confirm_status") or VOL_PENDING,
-            "vol_ratio_prev": prev.get("vol_ratio_prev"),
-            "vol_ratio_or": prev.get("vol_ratio_or"),
-            "acceptance_status": prev.get("acceptance_status") or ACC_PENDING,
-            "stage2_state": preserved_s2,
-            "stage2_reason": prev.get("stage2_reason"),
-            "signal_at": _to_ist(prev.get("signal_at")),
-            "stage2_frozen": True,
-            "signal_stage": prev.get("signal_stage") or _legacy_stage_from_s2(
-                preserved_s2, has_0915=prev.get("first_1m_open") is not None
-            ),
-            "armed_at": _to_ist(prev.get("armed_at")),
-            "ready_at": _to_ist(prev.get("ready_at")),
-            "ready_time_hhmm": prev.get("ready_time_hhmm"),
-            "ready_trigger_close": prev.get("ready_trigger_close"),
             "last_bar_time": latest_bar["minute_start"] if latest_bar else _to_ist(prev.get("last_bar_time")),
-            "events": [],
         }
+        out.update(extra)
+        return out
 
-    # Scan bars strictly capped at cutoff (09:45:00 IST -> 09:44 bar is final scan bar).
+    if frozen or prev.get("stage2_frozen"):
+        preserved_s2 = _normalize_existing_state(prev)
+        return _base_fields(
+            first_1m_open=prev.get("first_1m_open"),
+            first_1m_high=prev.get("first_1m_high"),
+            first_1m_low=prev.get("first_1m_low"),
+            first_1m_close=prev.get("first_1m_close"),
+            first_1m_color=prev.get("first_1m_color"),
+            first_1m_volume=prev.get("first_1m_volume"),
+            breakout_level=prev.get("breakout_level"),
+            breakout_at=_to_ist(prev.get("breakout_at")),
+            breakout_volume=prev.get("breakout_volume"),
+            vol_confirm_status=prev.get("vol_confirm_status") or VOL_PENDING,
+            vol_ratio_prev=prev.get("vol_ratio_prev"),
+            vol_ratio_or=prev.get("vol_ratio_or"),
+            acceptance_status=prev.get("acceptance_status") or ACC_PENDING,
+            stage2_state=preserved_s2,
+            stage2_reason=prev.get("stage2_reason"),
+            signal_at=_to_ist(prev.get("signal_at")),
+            stage2_frozen=True,
+            confirmation_3=prev.get("confirmation_3"),
+            confirmation_4=prev.get("confirmation_4"),
+            opening_strength=prev.get("opening_strength") or OPEN_STRENGTH_NONE,
+            opening_strength_label=prev.get("opening_strength_label"),
+            displayed_rank=prev.get("displayed_rank"),
+            initial_displayed_rank=prev.get("initial_displayed_rank"),
+            promoted=bool(prev.get("promoted")),
+            promoted_at=_to_ist(prev.get("promoted_at")),
+            stage2_active=bool(prev.get("stage2_active", True)),
+            signal_stage=prev.get("signal_stage")
+            or _legacy_stage_from_s2(preserved_s2, has_0915=prev.get("first_1m_open") is not None),
+            armed_at=_to_ist(prev.get("armed_at")),
+            ready_at=_to_ist(prev.get("ready_at")),
+            ready_time_hhmm=prev.get("ready_time_hhmm"),
+            ready_trigger_close=prev.get("ready_trigger_close"),
+            events=[],
+        )
+
     cutoff_ist = IST.localize(
         datetime(session_date.year, session_date.month, session_date.day, cutoff_hhmm[0], cutoff_hhmm[1], 0)
     )
@@ -409,45 +476,89 @@ def evaluate_stage2(
         None,
     )
 
+    is_bull = bias == BIAS_BULLISH
+    is_bear = bias == BIAS_BEARISH
+    events: List[Dict[str, Any]] = []
+
+    # Terminal states stay locked (idempotent across restarts / reconnects).
+    prior_state = _normalize_existing_state(prev)
+    if prior_state in (S2_CONFIRMED_BUY, S2_CONFIRMED_SELL, S2_DROPPED_CONFIRMATION_3, S2_DROPPED_CONFIRMATION_4):
+        return _base_fields(
+            first_1m_open=prev.get("first_1m_open"),
+            first_1m_high=prev.get("first_1m_high"),
+            first_1m_low=prev.get("first_1m_low"),
+            first_1m_close=prev.get("first_1m_close"),
+            first_1m_color=prev.get("first_1m_color"),
+            first_1m_volume=prev.get("first_1m_volume"),
+            breakout_level=prev.get("breakout_level"),
+            breakout_at=_to_ist(prev.get("breakout_at")),
+            breakout_volume=prev.get("breakout_volume"),
+            vol_confirm_status=prev.get("vol_confirm_status") or VOL_PENDING,
+            vol_ratio_prev=prev.get("vol_ratio_prev"),
+            vol_ratio_or=prev.get("vol_ratio_or"),
+            acceptance_status=prev.get("acceptance_status") or ACC_PENDING,
+            stage2_state=prior_state,
+            stage2_reason=prev.get("stage2_reason"),
+            signal_at=_to_ist(prev.get("signal_at")),
+            stage2_frozen=False,
+            confirmation_3=prev.get("confirmation_3"),
+            confirmation_4=prev.get("confirmation_4"),
+            opening_strength=prev.get("opening_strength") or OPEN_STRENGTH_NONE,
+            opening_strength_label=prev.get("opening_strength_label"),
+            displayed_rank=prev.get("displayed_rank"),
+            initial_displayed_rank=prev.get("initial_displayed_rank"),
+            promoted=bool(prev.get("promoted")),
+            promoted_at=_to_ist(prev.get("promoted_at")),
+            stage2_active=bool(prev.get("stage2_active", prior_state in (S2_CONFIRMED_BUY, S2_CONFIRMED_SELL))),
+            signal_stage=prev.get("signal_stage")
+            or _legacy_stage_from_s2(prior_state, has_0915=prev.get("first_1m_open") is not None),
+            armed_at=_to_ist(prev.get("armed_at")),
+            ready_at=_to_ist(prev.get("ready_at")),
+            ready_time_hhmm=prev.get("ready_time_hhmm"),
+            ready_trigger_close=prev.get("ready_trigger_close"),
+            events=[],
+        )
+
     if first_idx is None:
         reason = (
             "09:15 opening candle missing / no trades in futures"
             if scan_bars
-            else "Awaiting 09:15 AM opening candle close"
+            else "Awaiting 09:15 AM opening candle close (Confirmation 3)"
         )
-        return {
-            "first_1m_open": None,
-            "first_1m_high": None,
-            "first_1m_low": None,
-            "first_1m_close": None,
-            "first_1m_color": None,
-            "first_1m_volume": None,
-            "current_1m_volume": curr_1m_vol,
-            "current_1m_vol_complete": curr_1m_vol_complete,
-            "breakout_level": None,
-            "breakout_at": None,
-            "breakout_volume": None,
-            "vwap": _round_opt(eff_live_vwap, 4),
-            "ema_5": _round_opt(latest_ema5, 4),
-            "ema_9": _round_opt(latest_ema9, 4),
-            "prev_1m_low": latest_bar["low"] if latest_bar else None,
-            "prev_1m_high": latest_bar["high"] if latest_bar else None,
-            "vol_confirm_status": VOL_PENDING,
-            "vol_ratio_prev": None,
-            "vol_ratio_or": None,
-            "acceptance_status": ACC_PENDING,
-            "stage2_state": S2_WAITING,
-            "stage2_reason": reason,
-            "signal_at": None,
-            "stage2_frozen": False,
-            "signal_stage": STAGE_WATCHING,
-            "armed_at": None,
-            "ready_at": None,
-            "ready_time_hhmm": None,
-            "ready_trigger_close": None,
-            "last_bar_time": latest_bar["minute_start"] if latest_bar else None,
-            "events": [],
-        }
+        return _base_fields(
+            first_1m_open=None,
+            first_1m_high=None,
+            first_1m_low=None,
+            first_1m_close=None,
+            first_1m_color=None,
+            first_1m_volume=None,
+            breakout_level=None,
+            breakout_at=None,
+            breakout_volume=None,
+            vol_confirm_status=VOL_PENDING,
+            vol_ratio_prev=None,
+            vol_ratio_or=None,
+            acceptance_status=ACC_PENDING,
+            stage2_state=S2_PREOPEN_QUALIFIED,
+            stage2_reason=reason,
+            signal_at=None,
+            stage2_frozen=False,
+            confirmation_3="WAITING",
+            confirmation_4="WAITING",
+            opening_strength=OPEN_STRENGTH_NONE,
+            opening_strength_label=None,
+            displayed_rank=prev.get("displayed_rank"),
+            initial_displayed_rank=prev.get("initial_displayed_rank"),
+            promoted=bool(prev.get("promoted")),
+            promoted_at=_to_ist(prev.get("promoted_at")),
+            stage2_active=True if prev.get("stage2_active") is None else bool(prev.get("stage2_active")),
+            signal_stage=STAGE_WATCHING,
+            armed_at=None,
+            ready_at=None,
+            ready_time_hhmm=None,
+            ready_trigger_close=None,
+            events=[],
+        )
 
     or_bar = scan_bars[first_idx]
     or_high = float(or_bar["high"])
@@ -455,25 +566,34 @@ def evaluate_stage2(
     or_open = float(or_bar["open"])
     or_close = float(or_bar["close"])
     or_vol = or_bar.get("volume")
-    or_color = "GREEN" if or_close > or_open else ("RED" if or_close < or_open else "DOJI")
-    is_bull = bias == BIAS_BULLISH
-    is_bear = bias == BIAS_BEARISH
+    or_color = "GREEN" if or_close > or_open else ("RED" if or_close < or_open else "NEUTRAL")
+    strength = opening_candle_strength(
+        bias=bias, open_px=or_open, high_px=or_high, low_px=or_low, tick=tick
+    )
+    strength_label = None
+    if strength == OPEN_STRENGTH_OPEN_EQ_LOW:
+        strength_label = "STRONG OPEN — OPEN = LOW"
+    elif strength == OPEN_STRENGTH_OPEN_EQ_HIGH:
+        strength_label = "STRONG OPEN — OPEN = HIGH"
+
     breakout_level = or_high if is_bull else (or_low if is_bear else None)
 
-    state = S2_WAITING
+    state = S2_PREOPEN_QUALIFIED
+    conf3 = "WAITING"
+    conf4 = "WAITING"
     vol_status = VOL_PENDING
     vol_ratio_prev: Optional[float] = None
     vol_ratio_or: Optional[float] = None
     acc_status = ACC_PENDING
     breakout_at: Optional[datetime] = None
     breakout_vol: Optional[float] = None
-    breakout_close: Optional[float] = None
-    breakout_mid: float = or_high if is_bull else or_low
-    hold_count = 0
     signal_at: Optional[datetime] = None
     ready_trigger_close: Optional[float] = None
-    reason = f"09:15 OR {or_low:.2f}–{or_high:.2f} set; awaiting {'breakout > ' + f'{or_high:.2f}' if is_bull else 'breakdown < ' + f'{or_low:.2f}'} & VWAP"
-    events: List[Dict[str, Any]] = []
+    stage2_active = True if prev.get("stage2_active") is None else bool(prev.get("stage2_active"))
+    reason = (
+        f"C1+C2 OK · 09:15 {or_color} O={or_open:.2f} H={or_high:.2f} L={or_low:.2f} C={or_close:.2f}"
+        + (f" · {strength_label}" if strength_label else "")
+    )
 
     def _transition(new_state: str, bar: Dict[str, Any], bar_vwap: Optional[float], msg: str) -> None:
         nonlocal state, reason
@@ -495,287 +615,189 @@ def evaluate_stage2(
         state = new_state
         reason = msg
 
-    # Replay every completed candle strictly after 09:15 up to 09:44 (closing at 09:45:00).
-    for idx in range(first_idx + 1, len(scan_bars)):
-        bar = scan_bars[idx]
-        bar_vwap = scan_vwap[idx]
-        c = float(bar["close"])
-        o = float(bar["open"])
-        hm = bar["minute_start"].strftime("%H:%M")
+    # ---- Confirmation 3: completed 09:15 candle colour ----
+    c3_pass = (is_bull and or_close > or_open) or (is_bear and or_close < or_open)
+    if c3_pass:
+        conf3 = "PASS"
+        msg = (
+            f"Confirmation 3 PASS: 09:15 {'green' if is_bull else 'red'} candle "
+            f"(O={or_open:.2f} H={or_high:.2f} L={or_low:.2f} C={or_close:.2f})"
+            + (f" · {strength_label}" if strength_label else "")
+        )
+        _transition(S2_OPENING_CANDLE_QUALIFIED, or_bar, scan_vwap[first_idx], msg)
+        _transition(
+            S2_WAITING_FOR_CONFIRMATION_4,
+            or_bar,
+            scan_vwap[first_idx],
+            f"Waiting Confirmation 4: 09:16/09:17 close "
+            f"{'> ' + f'{or_high:.2f}' if is_bull else '< ' + f'{or_low:.2f}'}",
+        )
+    else:
+        conf3 = "FAIL"
+        drop_msg = (
+            "Dropped: 9:15 candle not green."
+            if is_bull
+            else "Dropped: 9:15 candle not red."
+            if is_bear
+            else f"Dropped: 9:15 candle neutral ({or_color})."
+        )
+        if or_color == "NEUTRAL" and is_bull:
+            drop_msg = "Dropped: 9:15 candle not green."
+        elif or_color == "NEUTRAL" and is_bear:
+            drop_msg = "Dropped: 9:15 candle not red."
+        elif is_bull and or_color == "RED":
+            drop_msg = "Dropped: 9:15 candle not green."
+        elif is_bear and or_color == "GREEN":
+            drop_msg = "Dropped: 9:15 candle not red."
+        _transition(S2_DROPPED_CONFIRMATION_3, or_bar, scan_vwap[first_idx], drop_msg)
+        stage2_active = False
+        acc_status = ACC_REJECTED
 
-        # Once CONFIRMED BUY / SELL is locked, never duplicate or alter signal_at.
-        if state in (S2_CONFIRMED_BUY, S2_CONFIRMED_SELL):
-            break
-        if state == S2_INVALIDATED:
-            break
-
-        # Effective VWAP alignment check (requires valid positive session VWAP).
-        above_vwap = bar_vwap is not None and c > bar_vwap
-        below_vwap = bar_vwap is not None and c < bar_vwap
-
-        if is_bull:
-            if state == S2_WAITING:
-                # Decisive opposite break below 09:15 low AND below VWAP invalidates setup.
-                if c < or_low and below_vwap:
-                    acc_status = ACC_REJECTED
-                    _transition(
-                        S2_INVALIDATED,
-                        bar,
-                        bar_vwap,
-                        f"{hm} closed below 09:15 low ({or_low:.2f}) & VWAP ({bar_vwap:.2f})",
-                    )
-                    continue
-
-                # Valid opening range breakout: closed above 09:15 high AND above VWAP.
-                if c > or_high and above_vwap:
-                    preceding_vols = [b.get("volume") for b in scan_bars[first_idx:idx]]
-                    vol_status, vol_ratio_prev, vol_ratio_or, _avg_prev = classify_breakout_volume(
-                        bar.get("volume"), preceding_vols, or_vol
-                    )
-                    breakout_at = bar["bar_end"]
-                    breakout_vol = bar.get("volume")
-                    breakout_close = c
-                    breakout_mid = (o + c) / 2.0
-                    hold_count = 0
-                    acc_status = ACC_HOLDING
-                    if vol_status == VOL_STRONG:
-                        _transition(
-                            S2_VOLUME_CONFIRMED,
-                            bar,
-                            bar_vwap,
-                            f"{hm} breakout > {or_high:.2f} & VWAP with STRONG vol ({int(breakout_vol or 0):,}); awaiting acceptance",
-                        )
-                    else:
-                        _transition(
-                            S2_BREAKOUT_DETECTED,
-                            bar,
-                            bar_vwap,
-                            f"{hm} breakout > {or_high:.2f} & VWAP ({vol_status} vol); awaiting price acceptance",
-                        )
-                elif c > or_high and not above_vwap:
-                    reason = f"{hm} above ORH ({or_high:.2f}) but not above VWAP; waiting"
-
-            elif state in (S2_BREAKOUT_DETECTED, S2_VOLUME_CONFIRMED):
-                # Price falls below VWAP before confirmation -> INVALIDATED.
-                if not above_vwap:
-                    acc_status = ACC_REJECTED
-                    _transition(
-                        S2_INVALIDATED,
-                        bar,
-                        bar_vwap,
-                        f"{hm} closed below VWAP ({bar_vwap:.2f}) before breakout confirmation",
-                    )
-                    continue
-
-                # Price reverses and closes back at/below 09:15 high -> FAILED BREAKOUT.
-                if c <= or_high:
-                    acc_status = ACC_REJECTED
-                    _transition(
-                        S2_FAILED_BREAKOUT,
-                        bar,
-                        bar_vwap,
-                        f"{hm} reversed & lost 09:15 high ({or_high:.2f})",
-                    )
-                    continue
-
-                # Holding above ORH & VWAP -> check rejection pressure & volume-tiered acceptance.
-                if _is_heavy_rejection(bar, is_bull=True, breakout_mid=breakout_mid):
-                    acc_status = ACC_HOLDING
-                    reason = f"{hm} upper-wick rejection near {or_high:.2f}; awaiting cleaner hold"
-                    continue
-
-                hold_count += 1
-                strong_follow_through = (
-                    breakout_close is not None and c > breakout_close and c >= o
+    # ---- Confirmation 4: 09:16 OR 09:17 completed close beyond opening range ----
+    if state == S2_WAITING_FOR_CONFIRMATION_4:
+        bars_by_minute = {
+            b["minute_start"].minute: (idx, b)
+            for idx, b in enumerate(scan_bars)
+            if b["minute_start"].hour == 9
+        }
+        conf4_seen = 0
+        for mm in CONF4_CANDLE_MINUTES:
+            item = bars_by_minute.get(mm)
+            if item is None:
+                continue
+            idx, bar = item
+            conf4_seen += 1
+            bar_vwap = scan_vwap[idx]
+            c = float(bar["close"])
+            hm = bar["minute_start"].strftime("%H:%M")
+            passed = (is_bull and c > or_high) or (is_bear and c < or_low)
+            if passed:
+                preceding_vols = [b.get("volume") for b in scan_bars[first_idx:idx]]
+                vol_status, vol_ratio_prev, vol_ratio_or, _avg = classify_breakout_volume(
+                    bar.get("volume"), preceding_vols, or_vol
                 )
-                if vol_status == VOL_STRONG and hold_count >= 1:
-                    acc_status = ACC_ACCEPTED
-                    signal_at = bar["bar_end"]
-                    ready_trigger_close = c
-                    _transition(
-                        S2_CONFIRMED_BUY,
-                        bar,
-                        bar_vwap,
-                        f"{hm} accepted > {or_high:.2f} & VWAP (STRONG vol confirmed)",
-                    )
-                elif vol_status in (VOL_MODERATE, VOL_WEAK, VOL_UNAVAILABLE) and (
-                    strong_follow_through or hold_count >= 2
-                ):
-                    acc_status = ACC_ACCEPTED
-                    signal_at = bar["bar_end"]
-                    ready_trigger_close = c
-                    _transition(
-                        S2_CONFIRMED_BUY,
-                        bar,
-                        bar_vwap,
-                        f"{hm} strong price acceptance > {or_high:.2f} & VWAP ({vol_status} vol)",
-                    )
-                else:
-                    acc_status = ACC_HOLDING
-                    reason = f"{hm} holding > {or_high:.2f} & VWAP ({hold_count}/2 bars for {vol_status} vol)"
-
-            elif state == S2_FAILED_BREAKOUT:
-                if not above_vwap or c < or_low:
-                    _transition(
-                        S2_INVALIDATED,
-                        bar,
-                        bar_vwap,
-                        f"{hm} lost VWAP/ORL after failed breakout",
-                    )
-
-        elif is_bear:
-            if state == S2_WAITING:
-                # Decisive opposite break above 09:15 high AND above VWAP invalidates setup.
-                if c > or_high and above_vwap:
-                    acc_status = ACC_REJECTED
-                    _transition(
-                        S2_INVALIDATED,
-                        bar,
-                        bar_vwap,
-                        f"{hm} closed above 09:15 high ({or_high:.2f}) & VWAP ({bar_vwap:.2f})",
-                    )
-                    continue
-
-                # Valid opening range breakdown: closed below 09:15 low AND below VWAP.
-                if c < or_low and below_vwap:
-                    preceding_vols = [b.get("volume") for b in scan_bars[first_idx:idx]]
-                    vol_status, vol_ratio_prev, vol_ratio_or, _avg_prev = classify_breakout_volume(
-                        bar.get("volume"), preceding_vols, or_vol
-                    )
-                    breakout_at = bar["bar_end"]
-                    breakout_vol = bar.get("volume")
-                    breakout_close = c
-                    breakout_mid = (o + c) / 2.0
-                    hold_count = 0
-                    acc_status = ACC_HOLDING
-                    if vol_status == VOL_STRONG:
-                        _transition(
-                            S2_VOLUME_CONFIRMED,
-                            bar,
-                            bar_vwap,
-                            f"{hm} breakdown < {or_low:.2f} & VWAP with STRONG vol ({int(breakout_vol or 0):,}); awaiting acceptance",
-                        )
-                    else:
-                        _transition(
-                            S2_BREAKOUT_DETECTED,
-                            bar,
-                            bar_vwap,
-                            f"{hm} breakdown < {or_low:.2f} & VWAP ({vol_status} vol); awaiting price acceptance",
-                        )
-                elif c < or_low and not below_vwap:
-                    reason = f"{hm} below ORL ({or_low:.2f}) but not below VWAP; waiting"
-
-            elif state in (S2_BREAKOUT_DETECTED, S2_VOLUME_CONFIRMED):
-                # Price rises above VWAP before confirmation -> INVALIDATED.
-                if not below_vwap:
-                    acc_status = ACC_REJECTED
-                    _transition(
-                        S2_INVALIDATED,
-                        bar,
-                        bar_vwap,
-                        f"{hm} closed above VWAP ({bar_vwap:.2f}) before breakdown confirmation",
-                    )
-                    continue
-
-                # Price reverses and closes back at/above 09:15 low -> FAILED BREAKOUT.
-                if c >= or_low:
-                    acc_status = ACC_REJECTED
-                    _transition(
-                        S2_FAILED_BREAKOUT,
-                        bar,
-                        bar_vwap,
-                        f"{hm} reversed & reclaimed 09:15 low ({or_low:.2f})",
-                    )
-                    continue
-
-                if _is_heavy_rejection(bar, is_bull=False, breakout_mid=breakout_mid):
-                    acc_status = ACC_HOLDING
-                    reason = f"{hm} lower-wick rejection near {or_low:.2f}; awaiting cleaner hold"
-                    continue
-
-                hold_count += 1
-                strong_follow_through = (
-                    breakout_close is not None and c < breakout_close and c <= o
+                breakout_at = bar["bar_end"]
+                breakout_vol = bar.get("volume")
+                signal_at = bar["bar_end"]
+                ready_trigger_close = c
+                conf4 = "PASS"
+                acc_status = ACC_ACCEPTED
+                target = S2_CONFIRMED_BUY if is_bull else S2_CONFIRMED_SELL
+                side_msg = (
+                    f"{hm} closed above 09:15 high ({or_high:.2f})"
+                    if is_bull
+                    else f"{hm} closed below 09:15 low ({or_low:.2f})"
                 )
-                if vol_status == VOL_STRONG and hold_count >= 1:
-                    acc_status = ACC_ACCEPTED
-                    signal_at = bar["bar_end"]
-                    ready_trigger_close = c
-                    _transition(
-                        S2_CONFIRMED_SELL,
-                        bar,
-                        bar_vwap,
-                        f"{hm} accepted < {or_low:.2f} & VWAP (STRONG vol confirmed)",
-                    )
-                elif vol_status in (VOL_MODERATE, VOL_WEAK, VOL_UNAVAILABLE) and (
-                    strong_follow_through or hold_count >= 2
-                ):
-                    acc_status = ACC_ACCEPTED
-                    signal_at = bar["bar_end"]
-                    ready_trigger_close = c
-                    _transition(
-                        S2_CONFIRMED_SELL,
-                        bar,
-                        bar_vwap,
-                        f"{hm} strong price acceptance < {or_low:.2f} & VWAP ({vol_status} vol)",
-                    )
-                else:
-                    acc_status = ACC_HOLDING
-                    reason = f"{hm} holding < {or_low:.2f} & VWAP ({hold_count}/2 bars for {vol_status} vol)"
+                _transition(
+                    target,
+                    bar,
+                    bar_vwap,
+                    f"Confirmation 4 PASS: {side_msg}",
+                )
+                break
 
-            elif state == S2_FAILED_BREAKOUT:
-                if not below_vwap or c > or_high:
-                    _transition(
-                        S2_INVALIDATED,
-                        bar,
-                        bar_vwap,
-                        f"{hm} reclaimed VWAP/ORH after failed breakdown",
-                    )
+            conf4 = "WAITING"
+            reason = (
+                f"{hm} did not close above 09:15 high ({or_high:.2f}); waiting"
+                if is_bull
+                else f"{hm} did not close below 09:15 low ({or_low:.2f}); waiting"
+            )
 
-    # Preserve immutable signal_at if already confirmed previously.
+        # Both 09:16 and 09:17 completed without a qualifying close → drop.
+        if state == S2_WAITING_FOR_CONFIRMATION_4 and conf4_seen >= len(CONF4_CANDLE_MINUTES):
+            conf4 = "FAIL"
+            acc_status = ACC_REJECTED
+            stage2_active = False
+            last_mm = CONF4_CANDLE_MINUTES[-1]
+            last_item = bars_by_minute.get(last_mm)
+            fail_bar = last_item[1] if last_item else or_bar
+            fail_vwap = scan_vwap[last_item[0]] if last_item else scan_vwap[first_idx]
+            drop_msg = (
+                "Dropped: 9:17 candle failed to close above opening high."
+                if is_bull
+                else "Dropped: 9:17 candle failed to close below opening low."
+            )
+            # Prefer precise messaging from which bars failed.
+            b16 = bars_by_minute.get(16)
+            b17 = bars_by_minute.get(17)
+            if b16 and b17:
+                drop_msg = (
+                    "Dropped: 9:16 and 9:17 candles failed to close above opening high."
+                    if is_bull
+                    else "Dropped: 9:16 and 9:17 candles failed to close below opening low."
+                )
+            _transition(S2_DROPPED_CONFIRMATION_4, fail_bar, fail_vwap, drop_msg)
+
     if prev.get("stage2_state") in (S2_CONFIRMED_BUY, S2_CONFIRMED_SELL) and prev.get("signal_at"):
         signal_at = _to_ist(prev["signal_at"]) or signal_at
 
     ready_hhmm = signal_at.strftime("%H:%M") if signal_at else None
 
-    return {
-        "first_1m_open": or_open,
-        "first_1m_high": or_high,
-        "first_1m_low": or_low,
-        "first_1m_close": or_close,
-        "first_1m_color": or_color,
-        "first_1m_volume": or_vol,
-        "current_1m_volume": curr_1m_vol,
-        "current_1m_vol_complete": curr_1m_vol_complete,
-        "breakout_level": breakout_level,
-        "breakout_at": breakout_at,
-        "breakout_volume": breakout_vol,
-        "vwap": _round_opt(eff_live_vwap, 4),
-        "ema_5": _round_opt(latest_ema5, 4),
-        "ema_9": _round_opt(latest_ema9, 4),
-        "prev_1m_low": latest_bar["low"] if latest_bar else None,
-        "prev_1m_high": latest_bar["high"] if latest_bar else None,
-        "vol_confirm_status": vol_status,
-        "vol_ratio_prev": _round_opt(vol_ratio_prev, 3),
-        "vol_ratio_or": _round_opt(vol_ratio_or, 3),
-        "acceptance_status": acc_status,
-        "stage2_state": state,
-        "stage2_reason": reason,
-        "signal_at": signal_at,
-        "stage2_frozen": False,
-        "signal_stage": _legacy_stage_from_s2(state, has_0915=True),
-        "armed_at": breakout_at,
-        "ready_at": signal_at,
-        "ready_time_hhmm": ready_hhmm,
-        "ready_trigger_close": ready_trigger_close,
-        "last_bar_time": latest_bar["minute_start"] if latest_bar else None,
-        "events": events,
-    }
+    return _base_fields(
+        first_1m_open=or_open,
+        first_1m_high=or_high,
+        first_1m_low=or_low,
+        first_1m_close=or_close,
+        first_1m_color=or_color,
+        first_1m_volume=or_vol,
+        breakout_level=breakout_level,
+        breakout_at=breakout_at,
+        breakout_volume=breakout_vol,
+        vol_confirm_status=vol_status,
+        vol_ratio_prev=_round_opt(vol_ratio_prev, 3),
+        vol_ratio_or=_round_opt(vol_ratio_or, 3),
+        acceptance_status=acc_status,
+        stage2_state=state,
+        stage2_reason=reason,
+        signal_at=signal_at,
+        stage2_frozen=False,
+        confirmation_3=conf3,
+        confirmation_4=conf4,
+        opening_strength=strength,
+        opening_strength_label=strength_label,
+        displayed_rank=prev.get("displayed_rank"),
+        initial_displayed_rank=prev.get("initial_displayed_rank"),
+        promoted=bool(prev.get("promoted")),
+        promoted_at=_to_ist(prev.get("promoted_at")),
+        stage2_active=stage2_active,
+        signal_stage=_legacy_stage_from_s2(state, has_0915=True),
+        armed_at=or_bar["bar_end"] if conf3 == "PASS" else None,
+        ready_at=signal_at,
+        ready_time_hhmm=ready_hhmm,
+        ready_trigger_close=ready_trigger_close,
+        events=events,
+    )
 
 
 # ---------------------------------------------------------------------------
 # Monotonic Trailing-Stop & Intrabar Breach Monitor (PAPER / ACTUAL trades)
 # ---------------------------------------------------------------------------
+
+def favourable_candle_structural_stop(
+    *,
+    side: str,
+    bar_open: Optional[float],
+    bar_high: Optional[float],
+    bar_low: Optional[float],
+    bar_close: Optional[float],
+) -> Optional[float]:
+    """Return structural trail from a favourable completed candle, else None.
+
+    BUY favourable = green (close > open) → trail LOW.
+    SELL favourable = red (close < open) → trail HIGH.
+    Unfavourable candles do NOT change the structural stop and do NOT exit.
+    """
+    if bar_open is None or bar_close is None:
+        return None
+    side_u = str(side or "").strip().upper()
+    o = float(bar_open)
+    c = float(bar_close)
+    if side_u == "BUY" and c > o and bar_low is not None:
+        return float(bar_low)
+    if side_u == "SELL" and c < o and bar_high is not None:
+        return float(bar_high)
+    return None
+
 
 def compute_monotonic_stop(
     *,
@@ -786,15 +808,17 @@ def compute_monotonic_stop(
     prev_completed_1m_low: Optional[float],
     prev_completed_1m_high: Optional[float],
     profit_1pct_reached: bool,
+    favourable_candle_stop: Optional[float] = None,
 ) -> Tuple[Optional[float], Optional[str]]:
     """Compute monotonic protective/trailing stop (stops NEVER loosen).
 
     - Before +1% favourable move:
-        * BUY:  MAX(prev_stop, EMA5, prev_completed_1m_low)
-        * SELL: MIN(prev_stop, EMA5, prev_completed_1m_high)
-    - After +1% favourable move (permanent EMA9 trailing):
-        * BUY:  MAX(prev_stop, EMA9)
-        * SELL: MIN(prev_stop, EMA9)
+        * BUY:  MAX(prev_stop, EMA5, favourable_candle_low, prev_completed_1m_low)
+        * SELL: MIN(prev_stop, EMA5, favourable_candle_high, prev_completed_1m_high)
+    - After +1% favourable move:
+        * BUY:  MAX(prev_stop, EMA9, favourable_candle_low)
+        * SELL: MIN(prev_stop, EMA9, favourable_candle_high)
+    Active stop is always the tighter valid stop across EMA and candle trail.
     """
     side_u = str(side or "").strip().upper()
     candidates: List[Tuple[float, str]] = []
@@ -812,12 +836,14 @@ def compute_monotonic_stop(
         elif side_u == "SELL" and prev_completed_1m_high is not None:
             candidates.append((float(prev_completed_1m_high), "PREV_1M_HIGH"))
 
+    if favourable_candle_stop is not None:
+        candidates.append((float(favourable_candle_stop), TRAIL_FAVOURABLE_CANDLE))
+
     if not candidates:
         return None, None
 
     if side_u == "BUY":
         best_val, best_src = max(candidates, key=lambda x: x[0])
-        # If tied with prior stop, prefer the active indicator name if it equals best_val.
         for val, src in candidates:
             if src != "PRIOR_STOP" and abs(val - best_val) < 1e-9:
                 best_src = src
@@ -844,11 +870,14 @@ def update_trade_on_completed_bar(
     prev_completed_1m_high: Optional[float],
     completed_bar_high: Optional[float] = None,
     completed_bar_low: Optional[float] = None,
+    completed_bar_open: Optional[float] = None,
+    completed_bar_close: Optional[float] = None,
     now_ist: Optional[datetime] = None,
 ) -> Dict[str, Any]:
     """Update completed-bar EMAs & tighten monotonic stop for an ACTIVE trade.
 
     EMA5/EMA9 ONLY change here (completed 1m candles), never on intrabar ticks.
+    Favourable candle trail updates only on green (BUY) / red (SELL) completed candles.
     """
     out = dict(trade)
     if out.get("status") != TRADE_STATUS_ACTIVE:
@@ -859,7 +888,6 @@ def update_trade_on_completed_bar(
     side_u = str(out.get("side") or "").upper()
     entry = float(out["entry_price"])
 
-    # Check if completed bar itself reached +1% favourable move.
     profit_1pct = bool(out.get("profit_1pct_reached"))
     peak = out.get("peak_favorable_price")
     if side_u == "BUY" and completed_bar_high is not None:
@@ -873,22 +901,55 @@ def update_trade_on_completed_bar(
             profit_1pct = True
             out["profit_1pct_at"] = now
 
+    # Structural favourable-candle trail (monotonic; unfavourable candles ignored).
+    fav_stop = favourable_candle_structural_stop(
+        side=side_u,
+        bar_open=completed_bar_open,
+        bar_high=completed_bar_high,
+        bar_low=completed_bar_low,
+        bar_close=completed_bar_close,
+    )
+    struct_low = out.get("last_prev_1m_low")
+    struct_high = out.get("last_prev_1m_high")
+    if side_u == "BUY":
+        if fav_stop is not None:
+            struct_low = max(float(struct_low), fav_stop) if struct_low is not None else fav_stop
+        elif prev_completed_1m_low is not None and not profit_1pct:
+            # Fallback: retain prior prev-bar low behaviour when OHLC incomplete.
+            struct_low = (
+                max(float(struct_low), float(prev_completed_1m_low))
+                if struct_low is not None
+                else float(prev_completed_1m_low)
+            )
+    elif side_u == "SELL":
+        if fav_stop is not None:
+            struct_high = min(float(struct_high), fav_stop) if struct_high is not None else fav_stop
+        elif prev_completed_1m_high is not None and not profit_1pct:
+            struct_high = (
+                min(float(struct_high), float(prev_completed_1m_high))
+                if struct_high is not None
+                else float(prev_completed_1m_high)
+            )
+
     out["peak_favorable_price"] = _round_opt(peak, 4)
     out["profit_1pct_reached"] = profit_1pct
     out["trailing_mode"] = TRAIL_EMA9 if profit_1pct else TRAIL_EMA5_PREV
     out["last_ema_5"] = _round_opt(ema_5, 4)
     out["last_ema_9"] = _round_opt(ema_9, 4)
-    out["last_prev_1m_low"] = _round_opt(prev_completed_1m_low, 4)
-    out["last_prev_1m_high"] = _round_opt(prev_completed_1m_high, 4)
+    out["last_prev_1m_low"] = _round_opt(struct_low, 4)
+    out["last_prev_1m_high"] = _round_opt(struct_high, 4)
 
     new_stop, stop_src = compute_monotonic_stop(
         side=side_u,
         prev_stop=out.get("active_stop"),
         ema_5=ema_5,
         ema_9=ema_9,
-        prev_completed_1m_low=prev_completed_1m_low,
-        prev_completed_1m_high=prev_completed_1m_high,
+        prev_completed_1m_low=struct_low,
+        prev_completed_1m_high=struct_high,
         profit_1pct_reached=profit_1pct,
+        favourable_candle_stop=fav_stop if fav_stop is not None else (
+            struct_low if side_u == "BUY" else struct_high
+        ),
     )
     out["active_stop"] = new_stop
     out["stop_source"] = stop_src
@@ -920,7 +981,6 @@ def evaluate_trade_intrabar_tick(
     changed = False
     out["last_ltp"] = round(ltp, 4)
 
-    # 1. Update peak favourable price & check +1.0% threshold from execution price.
     prev_peak = out.get("peak_favorable_price")
     profit_1pct = bool(out.get("profit_1pct_reached"))
     if side_u == "BUY":
@@ -932,7 +992,6 @@ def evaluate_trade_intrabar_tick(
             out["profit_1pct_reached"] = True
             out["profit_1pct_at"] = now
             out["trailing_mode"] = TRAIL_EMA9
-            # Permanently switch stop to MAX(prev_stop, completed_ema_9) — never loosens.
             new_stop, stop_src = compute_monotonic_stop(
                 side="BUY",
                 prev_stop=out.get("active_stop"),
@@ -941,6 +1000,7 @@ def evaluate_trade_intrabar_tick(
                 prev_completed_1m_low=out.get("last_prev_1m_low"),
                 prev_completed_1m_high=out.get("last_prev_1m_high"),
                 profit_1pct_reached=True,
+                favourable_candle_stop=out.get("last_prev_1m_low"),
             )
             out["active_stop"] = new_stop
             out["stop_source"] = stop_src
@@ -962,12 +1022,12 @@ def evaluate_trade_intrabar_tick(
                 prev_completed_1m_low=out.get("last_prev_1m_low"),
                 prev_completed_1m_high=out.get("last_prev_1m_high"),
                 profit_1pct_reached=True,
+                favourable_candle_stop=out.get("last_prev_1m_high"),
             )
             out["active_stop"] = new_stop
             out["stop_source"] = stop_src
             changed = True
 
-    # 2. Intrabar stop breach check (monitoring alert only; no automated broker exit).
     active_stop = out.get("active_stop")
     if active_stop is not None:
         stop_f = float(active_stop)

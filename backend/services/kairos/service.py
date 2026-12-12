@@ -19,17 +19,20 @@ from backend.services.kairos.config import (
     BIAS_BEARISH,
     BIAS_BULLISH,
     MAX_STAGE2_CANDIDATES_PER_SIDE,
+    OPEN_STRENGTH_NONE,
+    OPEN_STRENGTH_OPEN_EQ_HIGH,
+    OPEN_STRENGTH_OPEN_EQ_LOW,
     PRIORITY_LOCK_END_HHMM,
     PRIORITY_PROVIDER_NAME,
+    S2_ACTIVE_SLOT_STATES,
     S2_AWAITING_STATES,
-    S2_BREAKOUT_DETECTED,
     S2_CONFIRMED_BUY,
     S2_CONFIRMED_SELL,
     S2_CONFIRMED_STATES,
-    S2_FAILED_BREAKOUT,
-    S2_INVALIDATED,
-    S2_VOLUME_CONFIRMED,
-    S2_WAITING,
+    S2_DROPPED_CONFIRMATION_3,
+    S2_DROPPED_CONFIRMATION_4,
+    S2_PREOPEN_QUALIFIED,
+    S2_TERMINAL_REJECT_STATES,
     STAGE2_FREEZE_HHMM,
     TRADE_STATUS_ACTIVE,
     TRADE_STATUS_STOP_BREACHED,
@@ -43,10 +46,13 @@ from backend.services.kairos.engine import (
     compute_monotonic_stop,
     evaluate_stage2,
     evaluate_trade_intrabar_tick,
+    next_reserve_candidates,
+    rank_stage1_candidates,
     select_stage2_candidates_from_rows,
     update_trade_on_completed_bar,
 )
 from backend.services.kairos.persistence import (
+    assign_stage1_ranks,
     close_kairos_trade,
     create_kairos_trade,
     ensure_tables,
@@ -60,6 +66,7 @@ from backend.services.kairos.persistence import (
     list_stocks_for_date,
     mark_stage2_selection,
     persist_stage2_freeze,
+    promote_stage2_candidate,
     record_stage2_events,
     save_upload_batch,
     update_kairos_trade_state,
@@ -228,26 +235,26 @@ def _priority_lock_seconds(now: datetime) -> float:
 
 
 # ---------------------------------------------------------------------------
-# Stage 2 Candidate Selection (Max 6 Bullish + Max 6 Bearish, No Replacements)
+# Stage 2 Candidate Selection (Max 6 Bullish + Max 6 Bearish + C3 Replenishment)
 # ---------------------------------------------------------------------------
 
 def ensure_stage2_selection(trade_date: date) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
-    """Ensure top-6 Bullish & top-6 Bearish candidates are selected once per trade_date.
+    """Ensure initial top-6 Bullish & top-6 Bearish candidates are selected once per trade_date.
 
-    - Never replaces invalidated candidates.
-    - Never modifies selection once a session is frozen.
+    Initial selection is one-shot. Confirmation-3 failures are replenished later via
+    ``replenish_stage2_slots`` from the Stage 1 ranked reserve pool.
+    Never modifies selection once a session is frozen.
     """
     ensure_tables()
     session = get_stage2_session(trade_date)
     selected = list_stocks_for_date(trade_date, filtered_only=True, stage2_selected_only=True)
 
-    # If already frozen or already selected for this date, return as-is (no replacements!).
     if session and session.get("frozen"):
         return selected, session
     if selected:
         if session is None:
-            bull_n = sum(1 for r in selected if r.get("bias") == BIAS_BULLISH)
-            bear_n = sum(1 for r in selected if r.get("bias") == BIAS_BEARISH)
+            bull_n = sum(1 for r in selected if r.get("bias") == BIAS_BULLISH and r.get("stage2_active", True))
+            bear_n = sum(1 for r in selected if r.get("bias") == BIAS_BEARISH and r.get("stage2_active", True))
             session = upsert_stage2_session(
                 trade_date,
                 selected_bullish_count=bull_n,
@@ -266,6 +273,9 @@ def ensure_stage2_selection(trade_date: date) -> Tuple[List[Dict[str, Any]], Dic
             max_per_side=MAX_STAGE2_CANDIDATES_PER_SIDE,
         )
         return [], sess
+
+    bulls_all, bears_all = rank_stage1_candidates(all_filtered)
+    assign_stage1_ranks(trade_date, bulls_all + bears_all)
 
     bulls, bears = select_stage2_candidates_from_rows(
         all_filtered, max_per_side=MAX_STAGE2_CANDIDATES_PER_SIDE
@@ -286,6 +296,123 @@ def ensure_stage2_selection(trade_date: date) -> Tuple[List[Dict[str, Any]], Dic
         max_per_side=MAX_STAGE2_CANDIDATES_PER_SIDE,
     )
     return list_stocks_for_date(trade_date, filtered_only=True, stage2_selected_only=True), session
+
+
+def _active_slot_rows(selected: List[Dict[str, Any]], bias: str) -> List[Dict[str, Any]]:
+    """Candidates currently occupying a display slot for ``bias`` (max 6)."""
+    out = []
+    for r in selected:
+        if r.get("bias") != bias:
+            continue
+        st = str(r.get("stage2_state") or S2_PREOPEN_QUALIFIED).upper()
+        if st in S2_TERMINAL_REJECT_STATES:
+            continue
+        if r.get("stage2_active") is False:
+            continue
+        if st in S2_ACTIVE_SLOT_STATES or r.get("stage2_active"):
+            out.append(r)
+    return out
+
+
+def replenish_stage2_slots(
+    trade_date: date,
+    *,
+    now_ist: Optional[datetime] = None,
+    allow_rest_fallback: bool = True,
+) -> Dict[str, Any]:
+    """Promote next Stage 1-ranked reserves into empty top-6 slots after Confirmation 3 drops.
+
+    Deterministic, no duplicates, never exceeds 6 active per side, never after freeze.
+    Promoted candidates are evaluated immediately against their own completed 09:15 candle.
+    """
+    ensure_tables()
+    now = now_ist or _now_ist()
+    now = IST.localize(now) if now.tzinfo is None else now.astimezone(IST)
+    session = get_stage2_session(trade_date)
+    if session and session.get("frozen"):
+        return {"promoted": 0, "frozen": True}
+
+    all_filtered = list_stocks_for_date(trade_date, filtered_only=True)
+    bulls_all, bears_all = rank_stage1_candidates(all_filtered)
+    # Ensure absolute ranks exist for the reserve pool.
+    missing_ranks = [r for r in (bulls_all + bears_all) if r.get("stage1_rank") is None]
+    if missing_ranks or any(r.get("stage1_rank") is None for r in all_filtered):
+        assign_stage1_ranks(trade_date, bulls_all + bears_all)
+        all_filtered = list_stocks_for_date(trade_date, filtered_only=True)
+        bulls_all, bears_all = rank_stage1_candidates(all_filtered)
+
+    promoted_total = 0
+    for bias, ranked in ((BIAS_BULLISH, bulls_all), (BIAS_BEARISH, bears_all)):
+        # Loop until 6 active slots or reserve exhausted. Each promote is evaluated immediately
+        # so a C3-failing promote frees the slot again in the same cycle.
+        safety = 0
+        while safety < 64:
+            safety += 1
+            selected = list_stocks_for_date(trade_date, filtered_only=True, stage2_selected_only=True)
+            active = _active_slot_rows(selected, bias)
+            if len(active) >= MAX_STAGE2_CANDIDATES_PER_SIDE:
+                break
+            already = [str(r.get("symbol") or "").upper() for r in selected]
+            # Also exclude opposite-bias symbols that somehow share names (defensive).
+            already.extend(
+                str(r.get("symbol") or "").upper()
+                for r in all_filtered
+                if r.get("bias") != bias and r.get("stage2_selected")
+            )
+            nxt = next_reserve_candidates(
+                ranked,
+                already_selected_symbols=already,
+                limit=1,
+            )
+            if not nxt:
+                break
+            cand = nxt[0]
+            slot = len(active) + 1
+            fut_map = resolve_futures_contracts([cand["symbol"]])
+            fm = fut_map.get(cand["symbol"]) or {}
+            promote_stage2_candidate(
+                trade_date,
+                symbol=cand["symbol"],
+                stage1_rank=int(cand["stage1_rank"]),
+                displayed_rank=slot,
+                fut_instrument_key=fm.get("fut_instrument_key"),
+                fut_symbol=fm.get("fut_symbol"),
+                lot_size=fm.get("lot_size"),
+                promoted_at=now,
+            )
+            promoted_total += 1
+            # Immediate evaluation of the promoted candidate (own 09:15 candle).
+            promoted_row = next(
+                (
+                    r
+                    for r in list_stocks_for_date(trade_date, filtered_only=True, stage2_selected_only=True)
+                    if r.get("symbol") == cand["symbol"]
+                ),
+                None,
+            )
+            if promoted_row:
+                _evaluate_and_persist_selected(
+                    trade_date,
+                    [promoted_row],
+                    now_ist=now,
+                    allow_rest_fallback=allow_rest_fallback,
+                )
+
+    if promoted_total:
+        try:
+            arm_kairos_ws(trade_date=trade_date)
+        except Exception:
+            logger.debug("kairos WS re-arm after promotion skipped", exc_info=True)
+        selected = list_stocks_for_date(trade_date, filtered_only=True, stage2_selected_only=True)
+        bull_n = len(_active_slot_rows(selected, BIAS_BULLISH))
+        bear_n = len(_active_slot_rows(selected, BIAS_BEARISH))
+        upsert_stage2_session(
+            trade_date,
+            selected_bullish_count=bull_n,
+            selected_bearish_count=bear_n,
+            max_per_side=MAX_STAGE2_CANDIDATES_PER_SIDE,
+        )
+    return {"promoted": promoted_total, "frozen": False}
 
 
 # ---------------------------------------------------------------------------
@@ -333,7 +460,10 @@ def arm_kairos_ws(
                 ],
             )
         for r in selected:
-            if r.get("stage2_state") == S2_INVALIDATED:
+            st = str(r.get("stage2_state") or "").upper()
+            if st in S2_TERMINAL_REJECT_STATES:
+                continue
+            if r.get("stage2_active") is False and st not in S2_CONFIRMED_STATES:
                 continue
             fm = fut_map.get(r["symbol"]) or {}
             ik = _normalize_ik(r.get("fut_instrument_key") or fm.get("fut_instrument_key"))
@@ -666,6 +796,8 @@ def run_active_trades_1m_update(
                 prev_completed_1m_high=last_b["high"],
                 completed_bar_high=last_b["high"],
                 completed_bar_low=last_b["low"],
+                completed_bar_open=last_b["open"],
+                completed_bar_close=last_b["close"],
                 now_ist=now,
             )
         # Also apply latest live LTP check if available.
@@ -815,8 +947,9 @@ def _evaluate_and_persist_selected(
             updates.append(
                 {
                     "symbol": sym,
-                    "stage2_state": S2_WAITING,
+                    "stage2_state": S2_PREOPEN_QUALIFIED,
                     "stage2_reason": "No active NSE_FO futures contract mapped",
+                    "stage2_active": False,
                 }
             )
             continue
@@ -966,6 +1099,10 @@ def run_1m_cycle(
         eval_res = _evaluate_and_persist_selected(
             td, selected, now_ist=now, allow_rest_fallback=allow_rest_fallback
         )
+        # After Confirmation 3 evaluation, refill empty top-6 slots from Stage 1 reserve.
+        replenish_res = replenish_stage2_slots(
+            td, now_ist=now, allow_rest_fallback=allow_rest_fallback
+        )
         trade_info = run_active_trades_1m_update(
             td, now_ist=now, allow_rest_fallback=allow_rest_fallback
         )
@@ -974,6 +1111,7 @@ def run_1m_cycle(
             "trade_date": td.isoformat(),
             "frozen": False,
             **eval_res,
+            "promoted": replenish_res.get("promoted", 0),
             "active_trades": trade_info,
             "at": now.isoformat(),
             "error": None,
@@ -1012,14 +1150,18 @@ def process_csv_upload(
     eq_keys = resolve_equity_keys(filtered_syms)
     badges = sector_badges_for_symbols(filtered_syms)
 
-    # Select top 6 Bullish & top 6 Bearish using existing Stage 1 ranking order.
+    # Rank ALL Stage 1 qualified rows, then select top 6/side for initial display.
+    bulls_all, bears_all = rank_stage1_candidates(parsed)
+    rank_map: Dict[str, int] = {
+        r["symbol"]: int(r["stage1_rank"]) for r in (bulls_all + bears_all)
+    }
     bulls, bears = select_stage2_candidates_from_rows(
         parsed, max_per_side=MAX_STAGE2_CANDIDATES_PER_SIDE
     )
-    selected_map: Dict[str, int] = {
-        r["symbol"]: int(r["stage1_rank"]) for r in (bulls + bears)
+    selected_meta: Dict[str, Dict[str, Any]] = {
+        r["symbol"]: r for r in (bulls + bears)
     }
-    fut_map = resolve_futures_contracts(selected_map.keys())
+    fut_map = resolve_futures_contracts(selected_meta.keys())
 
     for r in parsed:
         sym = r["symbol"]
@@ -1028,16 +1170,28 @@ def process_csv_upload(
             sec = badges.get(sym) or {}
             r["sector_badge"] = sec.get("sector_badge")
             r["sector_label"] = sec.get("sector_label")
-        if sym in selected_map:
-            r["stage1_rank"] = selected_map[sym]
+            r["stage1_rank"] = rank_map.get(sym)
+        if sym in selected_meta:
+            meta = selected_meta[sym]
             r["stage2_selected"] = True
+            r["stage2_active"] = True
+            r["displayed_rank"] = meta.get("displayed_rank")
+            r["initial_displayed_rank"] = meta.get("initial_displayed_rank")
+            r["promoted"] = False
+            r["stage2_state"] = S2_PREOPEN_QUALIFIED
+            r["confirmation_3"] = "WAITING"
+            r["confirmation_4"] = "WAITING"
+            r["opening_strength"] = OPEN_STRENGTH_NONE
             fm = fut_map.get(sym) or {}
             r["fut_instrument_key"] = fm.get("fut_instrument_key")
             r["fut_symbol"] = fm.get("fut_symbol")
             r["lot_size"] = fm.get("lot_size")
         else:
-            r["stage1_rank"] = None
             r["stage2_selected"] = False
+            r["stage2_active"] = False
+            r["displayed_rank"] = None
+            r["initial_displayed_rank"] = None
+            r["promoted"] = False
 
     upload_meta = save_upload_batch(
         trade_date=td,
@@ -1209,31 +1363,36 @@ def manual_close_tracked_trade(
 # Live Dashboard Payload
 # ---------------------------------------------------------------------------
 
-def _stage2_sort_key(x: Dict[str, Any]) -> Tuple[int, int, int, str]:
-    """Sort Bullish/Bearish rows cleanly:
-       0: CONFIRMED BUY/SELL (strongest volume & highest Stage 1 rank first)
-       1: VOLUME_CONFIRMED
-       2: BREAKOUT_DETECTED
-       3: WAITING
-       4: FAILED_BREAKOUT
-       5: INVALIDATED
+def _stage2_sort_key(x: Dict[str, Any]) -> Tuple[int, int, int, int, str]:
+    """Sort Bullish/Bearish rows:
+       0: CONFIRMED BUY/SELL (opening-strength first, then Stage 1 rank)
+       1: WAITING_FOR_CONFIRMATION_4 / OPENING_CANDLE_QUALIFIED
+       2: PREOPEN_QUALIFIED
+       3: DROPPED_CONFIRMATION_4
+       4: DROPPED_CONFIRMATION_3
+    Opening strength is precedence among equals only — never overrides confirmations.
     """
-    st = str(x.get("stage2_state") or S2_WAITING).upper()
+    from backend.services.kairos.config import (
+        S2_OPENING_CANDLE_QUALIFIED,
+        S2_WAITING_FOR_CONFIRMATION_4,
+    )
+
+    st = str(x.get("stage2_state") or S2_PREOPEN_QUALIFIED).upper()
     tier_map = {
         S2_CONFIRMED_BUY: 0,
         S2_CONFIRMED_SELL: 0,
-        S2_VOLUME_CONFIRMED: 1,
-        S2_BREAKOUT_DETECTED: 2,
-        S2_WAITING: 3,
-        S2_FAILED_BREAKOUT: 4,
-        S2_INVALIDATED: 5,
+        S2_WAITING_FOR_CONFIRMATION_4: 1,
+        S2_OPENING_CANDLE_QUALIFIED: 1,
+        S2_PREOPEN_QUALIFIED: 2,
+        S2_DROPPED_CONFIRMATION_4: 3,
+        S2_DROPPED_CONFIRMATION_3: 4,
     }
-    tier = tier_map.get(st, 3)
-    vol_rank = 0 if x.get("vol_confirm_status") == "STRONG" else (
-        1 if x.get("vol_confirm_status") == "MODERATE" else 2
-    )
+    tier = tier_map.get(st, 2)
+    strength = str(x.get("opening_strength") or OPEN_STRENGTH_NONE).upper()
+    strength_rank = 0 if strength in (OPEN_STRENGTH_OPEN_EQ_LOW, OPEN_STRENGTH_OPEN_EQ_HIGH) else 1
     s1_rank = int(x.get("stage1_rank") or 999)
-    return (tier, vol_rank, s1_rank, str(x.get("symbol") or ""))
+    disp = int(x.get("displayed_rank") or s1_rank)
+    return (tier, strength_rank, disp, s1_rank, str(x.get("symbol") or ""))
 
 
 def get_live_payload(*, trade_date: Optional[date] = None) -> Dict[str, Any]:
@@ -1313,10 +1472,14 @@ def get_live_payload(*, trade_date: Optional[date] = None) -> Dict[str, Any]:
         item["events"] = events_by_sym.get(sym, [])
         item["paper_trade"] = (trades_by_sym.get(sym) or {}).get("paper_trade")
         item["actual_trade"] = (trades_by_sym.get(sym) or {}).get("actual_trade")
-        item["is_strongest"] = (
-            item.get("stage2_state") in S2_CONFIRMED_STATES
-            and item.get("vol_confirm_status") == "STRONG"
-            and int(item.get("stage1_rank") or 99) <= 3
+        strength = str(item.get("opening_strength") or OPEN_STRENGTH_NONE).upper()
+        item["is_strongest"] = item.get("stage2_state") in S2_CONFIRMED_STATES and strength in (
+            OPEN_STRENGTH_OPEN_EQ_LOW,
+            OPEN_STRENGTH_OPEN_EQ_HIGH,
+        )
+        item["is_strong_open"] = strength in (
+            OPEN_STRENGTH_OPEN_EQ_LOW,
+            OPEN_STRENGTH_OPEN_EQ_HIGH,
         )
         if item.get("bias") == BIAS_BULLISH:
             bullish.append(item)
@@ -1325,6 +1488,20 @@ def get_live_payload(*, trade_date: Optional[date] = None) -> Dict[str, Any]:
 
     bullish.sort(key=_stage2_sort_key)
     bearish.sort(key=_stage2_sort_key)
+
+    # Never display more than six candidates per direction (active slots first).
+    def _cap_display(rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        active = [
+            r
+            for r in rows
+            if str(r.get("stage2_state") or "").upper() not in S2_TERMINAL_REJECT_STATES
+            and r.get("stage2_active") is not False
+        ]
+        # Never display more than six active candidates per direction.
+        return active[:MAX_STAGE2_CANDIDATES_PER_SIDE]
+
+    bullish = _cap_display(bullish)
+    bearish = _cap_display(bearish)
 
     stage1_bull_total = sum(1 for r in all_stage1 if r.get("bias") == BIAS_BULLISH)
     stage1_bear_total = sum(1 for r in all_stage1 if r.get("bias") == BIAS_BEARISH)
@@ -1359,8 +1536,14 @@ def get_live_payload(*, trade_date: Optional[date] = None) -> Dict[str, Any]:
             "confirmed_buy": sum(1 for x in bullish if x.get("stage2_state") == S2_CONFIRMED_BUY),
             "confirmed_sell": sum(1 for x in bearish if x.get("stage2_state") == S2_CONFIRMED_SELL),
             "awaiting": sum(1 for x in all_selected if x.get("stage2_state") in S2_AWAITING_STATES),
+            "dropped_c3": sum(
+                1 for x in all_selected if x.get("stage2_state") == S2_DROPPED_CONFIRMATION_3
+            ),
+            "dropped_c4": sum(
+                1 for x in all_selected if x.get("stage2_state") == S2_DROPPED_CONFIRMATION_4
+            ),
             "invalidated": sum(
-                1 for x in all_selected if x.get("stage2_state") in (S2_FAILED_BREAKOUT, S2_INVALIDATED)
+                1 for x in all_selected if x.get("stage2_state") in S2_TERMINAL_REJECT_STATES
             ),
             "active_trades": sum(1 for t in active_trades if t.get("status") == TRADE_STATUS_ACTIVE),
             "breached_trades": sum(
