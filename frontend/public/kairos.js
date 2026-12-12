@@ -293,7 +293,7 @@
       : "";
 
     return (
-      '<tr class="kr-detail-row"><td colspan="7"><div class="kr-detail-box">' +
+      '<tr class="kr-detail-row"><td colspan="5"><div class="kr-detail-box">' +
       '<div class="kr-detail-grid">' +
       '<div class="kr-detail-kv"><span>Contract</span><strong>' + esc(r.fut_symbol || r.symbol) + (r.lot_size ? " · Lot " + intNum(r.lot_size) : "") + "</strong></div>" +
       '<div class="kr-detail-kv"><span>Display / Stage 1 Rank</span><strong>#' + esc(r.displayed_rank || "—") + " / S1 #" + esc(r.stage1_rank || "—") + (r.promoted ? " · PROMOTED" : "") + "</strong></div>" +
@@ -316,7 +316,7 @@
     var tbody = document.getElementById(tbodyId);
     if (!tbody) return;
     if (!rows || !rows.length) {
-      tbody.innerHTML = '<tr class="kr-empty-row"><td colspan="7">' + esc(emptyMsg) + "</td></tr>";
+      tbody.innerHTML = '<tr class="kr-empty-row"><td colspan="5">' + esc(emptyMsg) + "</td></tr>";
       return;
     }
     tbody.innerHTML = rows
@@ -324,13 +324,10 @@
         var st = String(r.stage2_state || "PREOPEN_QUALIFIED").toUpperCase();
         var isDropped = st.indexOf("DROPPED") === 0 || st === "INVALIDATED" || st === "FAILED_BREAKOUT";
         var isOpen = !!state.expanded[r.symbol];
-        var ltp = r.ltp != null ? Number(r.ltp) : null;
-        var vwap = r.vwap != null ? Number(r.vwap) : null;
-        var vwapCls = ltp != null && vwap != null ? (ltp > vwap ? "pos" : ltp < vwap ? "neg" : "") : "";
-        var ohlcText =
-          r.first_1m_open != null
-            ? num(r.first_1m_open, 2) + " / " + num(r.first_1m_high, 2) + " / " + num(r.first_1m_low, 2) + " / " + num(r.first_1m_close, 2)
-            : "—";
+        var pct = Number(r.pct_change || 0);
+        var pctCls = pct > 0 ? "pos" : pct < 0 ? "neg" : "";
+        var pctText = (pct >= 0 ? "+" : "") + num(r.pct_change, 2) + "%";
+        var ratioText = r.qty_ratio_infinite ? "∞" : num(r.qty_ratio, 2);
         var rowCls = isDropped
           ? "kr-row-invalid"
           : r.is_strong_open
@@ -357,22 +354,8 @@
           sectorBadgeHtml(r) +
           "</div></td>" +
           "<td>" + stage2BadgeHtml(r) + openStrengthHtml(r) + "</td>" +
-          '<td class="num"><div class="kr-cell-stack">' +
-          '<strong class="' + vwapCls + '">' + num(ltp, 2) + "</strong>" +
-          '<span class="kr-sub-val">V ' + num(vwap, 2) + "</span>" +
-          "</div></td>" +
-          '<td class="num"><div class="kr-cell-stack">' +
-          '<span class="kr-ohlc">' + ohlcText + "</span>" +
-          '<span class="kr-chip-row">' + candleColorHtml(r.first_1m_color) + "</span>" +
-          "</div></td>" +
-          '<td class="num"><div class="kr-cell-stack">' +
-          '<span class="kr-chip-row">' + confChipHtml(r.confirmation_3, "Confirmation 3") + confChipHtml(r.confirmation_4, "Confirmation 4") + "</span>" +
-          '<span class="kr-sub-val">Vol ' + compactVol(r.first_1m_volume) + "</span>" +
-          "</div></td>" +
-          '<td class="num"><div class="kr-cell-stack">' +
-          "<span>" + num(r.ema_5, 2) + "</span>" +
-          '<span class="kr-sub-val">' + num(r.ema_9, 2) + "</span>" +
-          "</div></td>" +
+          '<td class="num"><strong class="' + pctCls + '">' + pctText + "</strong></td>" +
+          '<td class="num">' + esc(ratioText) + "</td>" +
           '<td class="num kr-ready-time">' + esc(sigTime) + "</td>" +
           "</tr>";
 
