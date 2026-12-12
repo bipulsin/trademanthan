@@ -91,42 +91,22 @@ def _scan_exit(
     square_off_hhmm: Tuple[int, int],
     session: date,
 ) -> Dict[str, Any]:
-    """Walk bars after entry with trailing stop; SL before target on same bar.
+    """Walk bars after entry; fixed SL; SL before target on same bar (conservative).
 
-    Trailing stop (tighten-only):
-      - Bullish: SL trails up to the low of the previous completed candle
-      - Bearish: SL trails down to the high of the previous completed candle
-    Initial structural stop (reference / prior-day extreme) is the starting floor/ceiling.
+    Stop levels (set by caller):
+      - Intraday: opposite side of 13:15–13:45 reference candle
+      - BTST: prior session day high/low
     """
     sh, sm = square_off_hhmm
     square_dt = IST.localize(datetime(session.year, session.month, session.day, sh, sm))
-    ordered = sorted(
-        [b for b in bars if isinstance(b.get("timestamp"), datetime)],
-        key=lambda b: b["timestamp"],
-    )
     active_stop = float(stop)
-    final_stop = active_stop
 
-    for i, bar in enumerate(ordered):
+    for bar in bars:
         ts = bar["timestamp"]
         if ts < entry_ts:
             continue
         if ts >= square_dt:
             break
-
-        # Trail using the previous completed candle before evaluating this bar.
-        if i > 0:
-            prev = ordered[i - 1]
-            if direction == DIR_BULLISH:
-                trail = float(prev["low"])
-                if trail > active_stop:
-                    active_stop = trail
-            else:
-                trail = float(prev["high"])
-                if trail < active_stop:
-                    active_stop = trail
-        final_stop = active_stop
-
         o = float(bar["open"])
         h = float(bar["high"])
         l = float(bar["low"])
@@ -194,20 +174,20 @@ def _scan_exit(
                     "stop_loss": active_stop,
                 }
 
-    so_bars = [b for b in ordered if entry_ts <= b["timestamp"] <= square_dt]
+    so_bars = [b for b in bars if entry_ts <= b["timestamp"] <= square_dt]
     if so_bars:
         last = so_bars[-1]
         return {
             "exit_price": float(last["close"]),
             "exit_time": last["timestamp"],
             "exit_reason": EXIT_SQUARE_OFF if square_off_hhmm == INTRA_SQUARE_OFF else EXIT_BTST_MANDATORY,
-            "stop_loss": final_stop,
+            "stop_loss": active_stop,
         }
     return {
         "exit_price": entry_price,
         "exit_time": entry_ts,
         "exit_reason": EXIT_SQUARE_OFF if square_off_hhmm == INTRA_SQUARE_OFF else EXIT_BTST_MANDATORY,
-        "stop_loss": final_stop,
+        "stop_loss": active_stop,
     }
 
 
@@ -258,6 +238,7 @@ def simulate_setup(
             end=nxt,
             interval=interval,
             provider=provider,
+            instrument_mode=str(cfg.get("instrument_mode") or "futures"),
         )
 
     day_bars = [b for b in bars if b["timestamp"].date() == trade_date]

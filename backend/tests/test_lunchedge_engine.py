@@ -140,13 +140,7 @@ def test_intraday_target():
 
 def test_mandatory_square_off():
     d = date(2024, 1, 2)
-    # Keep price above trailing SL (prior candle lows) until square-off.
-    bars = [
-        _bar(d, 13, 15, 105, 110, 100, 105),
-        _bar(d, 13, 50, 111, 112, 110.5, 111.5),  # entry
-        _bar(d, 14, 20, 111.5, 113, 111.0, 112),
-        _bar(d, 15, 10, 112, 112.5, 111.2, 111.8),  # square-off bar above trail
-    ]
+    bars = _session_bars(d, breakout="bull")
     res = simulate_setup(
         trade_date=d, symbol="TEST", direction=DIR_BULLISH, lot_size=100, cfg=CFG, bars=bars
     )
@@ -190,17 +184,17 @@ def test_btst_stop_uses_prev_day_extreme():
     d = date(2024, 1, 2)
     nxt = date(2024, 1, 3)
     bars = _session_bars(d, ref_h=110, ref_l=100, breakout=None)
-    # Initial BTST stop = prior day low (~100); trail then tightens to entry candle low.
+    # BTST stop = prior day low (~100).
     bars += [
         _bar(nxt, 9, 20, 111, 112, 110.5, 111.5),
-        _bar(nxt, 9, 40, 111, 111.5, 99, 100),  # hits trailed stop from prior candle low
+        _bar(nxt, 9, 40, 111, 111.5, 99, 100),  # hits prior-day low stop
     ]
     res = simulate_setup(
         trade_date=d, symbol="TEST", direction=DIR_BULLISH, lot_size=10, cfg=CFG, bars=bars
     )
     assert res["status"] == STATUS_EXECUTED
     assert res["trade_type"] == TRADE_BTST
-    assert res["initial_stop_loss"] <= 100.01
+    assert res["stop_loss"] <= 100.01
     assert res["exit_reason"] in (EXIT_STOP, EXIT_GAP_STOP)
 
 
@@ -238,7 +232,7 @@ def test_same_candle_sl_before_target():
     bars = [
         _bar(d, 13, 15, 105, 110, 100, 105),
         _bar(d, 13, 50, 111, 111.5, 110.5, 111),  # entry
-        # Trail tightens to entry-candle low 110.5; same bar hits trail + target — SL first
+        # same candle touches fixed ref SL (100) and huge target — SL first
         _bar(d, 14, 0, 111, 200, 99, 150),
         _bar(d, 15, 10, 105, 106, 104, 105),
     ]
@@ -246,8 +240,8 @@ def test_same_candle_sl_before_target():
         trade_date=d, symbol="TEST", direction=DIR_BULLISH, lot_size=10, cfg=CFG, bars=bars
     )
     assert res["exit_reason"] == EXIT_STOP
-    assert res["stop_loss"] == 110.5
-    assert res["exit_price"] == 110.5
+    assert res["stop_loss"] == 100
+    assert res["exit_price"] == 100
 
 
 def test_gap_through_stop():
@@ -255,7 +249,7 @@ def test_gap_through_stop():
     bars = [
         _bar(d, 13, 15, 105, 110, 100, 105),
         _bar(d, 13, 50, 111, 112, 110.5, 111),
-        _bar(d, 14, 0, 98, 99, 97, 98),  # open below trailed stop
+        _bar(d, 14, 0, 98, 99, 97, 98),  # open below fixed SL 100
         _bar(d, 15, 10, 98, 99, 97, 98),
     ]
     res = simulate_setup(
@@ -265,40 +259,24 @@ def test_gap_through_stop():
     assert res["exit_price"] == 98
 
 
-def test_trailing_sl_bullish_previous_candle_low():
+def test_bearish_no_trade_when_ref_low_not_broken():
+    """Bearish setup expires if price never breaks below 13:15 reference low."""
     d = date(2024, 1, 2)
+    nxt = date(2024, 1, 3)
     bars = [
-        _bar(d, 13, 15, 105, 110, 100, 105),
-        _bar(d, 13, 50, 111, 112, 110.8, 111.5),  # entry
-        _bar(d, 14, 0, 112, 115, 112.0, 114),  # completes; trail -> 112
-        _bar(d, 14, 20, 113, 114, 111.5, 112),  # hits trailed SL 112
-        _bar(d, 15, 10, 112, 113, 111, 112),
-    ]
-    res = simulate_setup(
-        trade_date=d, symbol="TEST", direction=DIR_BULLISH, lot_size=10, cfg=CFG, bars=bars
-    )
-    assert res["status"] == STATUS_EXECUTED
-    assert res["exit_reason"] == EXIT_STOP
-    assert res["stop_loss"] == 112.0
-    assert res["exit_price"] == 112.0
-
-
-def test_trailing_sl_bearish_previous_candle_high():
-    d = date(2024, 1, 2)
-    bars = [
-        _bar(d, 13, 15, 105, 110, 100, 105),
-        _bar(d, 13, 50, 99, 99.5, 98, 98.5),  # bearish entry below 100
-        _bar(d, 14, 0, 98, 98.5, 96, 97),  # completes; trail -> 98.5
-        _bar(d, 14, 20, 97.5, 99.2, 97, 98),  # hits trailed SL 98.5
-        _bar(d, 15, 10, 98, 99, 97, 98),
+        _bar(d, 13, 15, 105, 110, 100, 108),  # ref low=100
+        _bar(d, 13, 50, 108, 109, 106, 107),
+        _bar(d, 14, 20, 107, 109, 105, 106),
+        _bar(d, 15, 10, 106, 107, 105, 106),
+        _bar(nxt, 9, 20, 106, 108, 104, 105),  # never below 100
+        _bar(nxt, 10, 0, 105, 107, 103, 104),
+        _bar(nxt, 10, 45, 104, 105, 102, 103),
     ]
     res = simulate_setup(
         trade_date=d, symbol="TEST", direction=DIR_BEARISH, lot_size=10, cfg=CFG, bars=bars
     )
-    assert res["status"] == STATUS_EXECUTED
-    assert res["exit_reason"] == EXIT_STOP
-    assert res["stop_loss"] == 98.5
-    assert res["exit_price"] == 98.5
+    assert res["status"] == STATUS_EXPIRED
+    assert res.get("trade_type") is None
 
 
 def test_weekend_next_trading_day():

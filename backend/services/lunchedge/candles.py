@@ -14,8 +14,9 @@ import pytz
 logger = logging.getLogger(__name__)
 IST = pytz.timezone("Asia/Kolkata")
 
-_CACHE: Dict[Tuple[str, str, str, str], List[Dict[str, Any]]] = {}
+_CACHE: Dict[Tuple[str, ...], List[Dict[str, Any]]] = {}
 _EQ_KEY_CACHE: Dict[str, Optional[str]] = {}
+_FUT_KEY_CACHE: Dict[str, Optional[str]] = {}
 
 
 def _load_dotenv_keys() -> Dict[str, str]:
@@ -106,6 +107,29 @@ def resolve_equity_instrument_key(symbol: str) -> Optional[str]:
             logger.debug("Upstox get_instrument_key failed for %s", sym, exc_info=True)
 
     _EQ_KEY_CACHE[sym] = ik
+    return ik
+
+
+def resolve_futures_instrument_key(symbol: str) -> Optional[str]:
+    """Resolve near-month NSE_FO futures instrument key for LunchEdge OHLC."""
+    sym = str(symbol or "").strip().upper()
+    if not sym:
+        return None
+    if sym in _FUT_KEY_CACHE:
+        return _FUT_KEY_CACHE[sym]
+
+    ik: Optional[str] = None
+    try:
+        from backend.services.chart_instrument_resolver import resolve_chart_instrument
+
+        meta = resolve_chart_instrument(sym, "FUT")
+        cand = str(meta.get("instrument_key") or "").strip().replace(":", "|")
+        if cand.upper().startswith("NSE_FO|"):
+            ik = cand
+    except Exception:
+        logger.debug("futures instrument resolve failed for %s", sym, exc_info=True)
+
+    _FUT_KEY_CACHE[sym] = ik
     return ik
 
 
@@ -204,11 +228,29 @@ def _normalize_bars(raw_rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     return bars
 
 
-def _fetch_upstox_bars(symbol: str, *, start: date, end: date, interval: str) -> List[Dict[str, Any]]:
-    ik = resolve_equity_instrument_key(symbol)
-    if not ik:
-        logger.warning("LunchEdge: no NSE_EQ instrument key for %s", symbol)
-        return []
+def _fetch_upstox_bars(
+    symbol: str,
+    *,
+    start: date,
+    end: date,
+    interval: str,
+    instrument_mode: str = "futures",
+) -> List[Dict[str, Any]]:
+    mode = str(instrument_mode or "futures").strip().lower()
+    if mode in ("equity", "eq", "nse_eq"):
+        ik = resolve_equity_instrument_key(symbol)
+        if not ik:
+            logger.warning("LunchEdge: no NSE_EQ instrument key for %s", symbol)
+            return []
+    else:
+        # Default: near-month futures — matches F&O universe / Upstox futures charts.
+        ik = resolve_futures_instrument_key(symbol)
+        if not ik:
+            logger.warning("LunchEdge: no NSE_FO futures key for %s; falling back to equity", symbol)
+            ik = resolve_equity_instrument_key(symbol)
+        if not ik:
+            logger.warning("LunchEdge: no Upstox instrument key for %s", symbol)
+            return []
 
     ux_interval = _interval_to_upstox(interval)
     days_back = max(2, (end - start).days + 3)
@@ -293,18 +335,26 @@ def fetch_equity_bars(
     end: date,
     interval: str = "5m",
     provider: str = "upstox",
+    instrument_mode: str = "futures",
 ) -> List[Dict[str, Any]]:
-    """Fetch NSE equity OHLCV bars for [start, end] inclusive."""
+    """Fetch NSE OHLCV bars for [start, end] inclusive.
+
+    Default ``instrument_mode=futures`` uses near-month NSE_FO futures candles
+    (aligned with F&O charts). Pass ``equity`` for NSE_EQ cash candles.
+    """
     sym = str(symbol or "").strip().upper()
     if not sym:
         return []
     provider = str(provider or "upstox").strip().lower()
-    key = (provider, sym, interval, f"{start.isoformat()}_{end.isoformat()}")
+    mode = str(instrument_mode or "futures").strip().lower()
+    key = (provider, mode, sym, interval, f"{start.isoformat()}_{end.isoformat()}")
     if key in _CACHE:
         return list(_CACHE[key])
 
     if provider in ("upstox", "ux"):
-        bars = _fetch_upstox_bars(sym, start=start, end=end, interval=interval)
+        bars = _fetch_upstox_bars(
+            sym, start=start, end=end, interval=interval, instrument_mode=mode
+        )
     elif provider in ("openalgo", "oa"):
         bars = _fetch_openalgo_bars(sym, start=start, end=end, interval=interval)
     else:

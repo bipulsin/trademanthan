@@ -62,6 +62,7 @@ DEFAULT_CONFIG = {
     "slippage_pct": DEFAULT_SLIPPAGE_PCT,
     "other_charges_pct": DEFAULT_OTHER_CHARGES_PCT,
     "data_provider": "upstox",
+    "instrument_mode": "futures",
     "bar_interval": "5m",
 }
 
