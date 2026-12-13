@@ -24,7 +24,6 @@ from backend.services.kairos.config import (
     OPEN_STRENGTH_OPEN_EQ_LOW,
     PRIORITY_LOCK_END_HHMM,
     PRIORITY_PROVIDER_NAME,
-    S2_ACTIVE_SLOT_STATES,
     S2_AWAITING_STATES,
     S2_CONFIRMED_BUY,
     S2_CONFIRMED_SELL,
@@ -47,6 +46,7 @@ from backend.services.kairos.engine import (
     evaluate_stage2,
     evaluate_trade_intrabar_tick,
     next_reserve_candidates,
+    occupies_stage2_display_slot,
     rank_stage1_candidates,
     select_stage2_candidates_from_rows,
     update_trade_on_completed_bar,
@@ -304,12 +304,7 @@ def _active_slot_rows(selected: List[Dict[str, Any]], bias: str) -> List[Dict[st
     for r in selected:
         if r.get("bias") != bias:
             continue
-        st = str(r.get("stage2_state") or S2_PREOPEN_QUALIFIED).upper()
-        if st in S2_TERMINAL_REJECT_STATES:
-            continue
-        if r.get("stage2_active") is False:
-            continue
-        if st in S2_ACTIVE_SLOT_STATES or r.get("stage2_active"):
+        if occupies_stage2_display_slot(r):
             out.append(r)
     return out
 
@@ -404,6 +399,17 @@ def replenish_stage2_slots(
         except Exception:
             logger.debug("kairos WS re-arm after promotion skipped", exc_info=True)
         selected = list_stocks_for_date(trade_date, filtered_only=True, stage2_selected_only=True)
+        rank_updates: List[Dict[str, Any]] = []
+        for bias in (BIAS_BULLISH, BIAS_BEARISH):
+            occupying = sorted(
+                _active_slot_rows(selected, bias),
+                key=lambda r: (int(r.get("stage1_rank") or 999), str(r.get("symbol") or "")),
+            )
+            for i, r in enumerate(occupying[:MAX_STAGE2_CANDIDATES_PER_SIDE], start=1):
+                if r.get("displayed_rank") != i:
+                    rank_updates.append({"symbol": r["symbol"], "displayed_rank": i})
+        if rank_updates:
+            update_stock_live_states(trade_date, rank_updates)
         bull_n = len(_active_slot_rows(selected, BIAS_BULLISH))
         bear_n = len(_active_slot_rows(selected, BIAS_BEARISH))
         upsert_stage2_session(
@@ -1373,6 +1379,7 @@ def _stage2_sort_key(x: Dict[str, Any]) -> Tuple[int, int, int, int, str]:
     Opening strength is precedence among equals only — never overrides confirmations.
     """
     from backend.services.kairos.config import (
+        S2_FROZEN,
         S2_OPENING_CANDLE_QUALIFIED,
         S2_WAITING_FOR_CONFIRMATION_4,
     )
@@ -1385,6 +1392,7 @@ def _stage2_sort_key(x: Dict[str, Any]) -> Tuple[int, int, int, int, str]:
         S2_OPENING_CANDLE_QUALIFIED: 1,
         S2_PREOPEN_QUALIFIED: 2,
         S2_DROPPED_CONFIRMATION_4: 3,
+        S2_FROZEN: 3,
         S2_DROPPED_CONFIRMATION_3: 4,
     }
     tier = tier_map.get(st, 2)
@@ -1489,16 +1497,10 @@ def get_live_payload(*, trade_date: Optional[date] = None) -> Dict[str, Any]:
     bullish.sort(key=_stage2_sort_key)
     bearish.sort(key=_stage2_sort_key)
 
-    # Never display more than six candidates per direction (active slots first).
+    # Never display more than six candidates per direction (C3 drops are replaced).
     def _cap_display(rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-        active = [
-            r
-            for r in rows
-            if str(r.get("stage2_state") or "").upper() not in S2_TERMINAL_REJECT_STATES
-            and r.get("stage2_active") is not False
-        ]
-        # Never display more than six active candidates per direction.
-        return active[:MAX_STAGE2_CANDIDATES_PER_SIDE]
+        occupying = [r for r in rows if occupies_stage2_display_slot(r)]
+        return occupying[:MAX_STAGE2_CANDIDATES_PER_SIDE]
 
     bullish = _cap_display(bullish)
     bearish = _cap_display(bearish)

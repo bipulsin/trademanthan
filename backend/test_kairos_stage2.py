@@ -33,6 +33,7 @@ from backend.services.kairos.config import (
     S2_CONFIRMED_SELL,
     S2_DROPPED_CONFIRMATION_3,
     S2_DROPPED_CONFIRMATION_4,
+    S2_FROZEN,
     S2_PREOPEN_QUALIFIED,
     S2_WAITING_FOR_CONFIRMATION_4,
     TRADE_STATUS_ACTIVE,
@@ -44,7 +45,9 @@ from backend.services.kairos.engine import (
     compute_monotonic_stop,
     evaluate_stage2,
     evaluate_trade_intrabar_tick,
+    fill_stage2_display_slots,
     next_reserve_candidates,
+    occupies_stage2_display_slot,
     opening_candle_strength,
     prices_equal,
     rank_stage1_candidates,
@@ -165,6 +168,7 @@ def test_c_bullish_rejection_neither_0916_nor_0917():
     assert res["confirmation_4"] == "FAIL"
     assert res["stage2_state"] == S2_DROPPED_CONFIRMATION_4
     assert "failed to close above opening high" in (res["stage2_reason"] or "").lower()
+    assert occupies_stage2_display_slot(res) is True
 
 
 def test_d_bearish_qualification_c4_at_0916():
@@ -240,6 +244,21 @@ def test_f_confirmation_3_replenishment_no_duplicates_max_six():
     refilled = selected_syms_after_drop + [n["symbol"] for n in nxt]
     assert len(refilled) == 6
     assert len(set(refilled)) == 6
+
+    # Progressive walk: C3 FAIL on BULL2 and BULL4 must be replaced from reserve.
+    ranked, _ = rank_stage1_candidates(rows)
+    c3 = {f"BULL{i}": "PASS" for i in range(1, 12)}
+    c3["BULL2"] = "FAIL"
+    c3["BULL4"] = "FAIL"
+    c3["BULL7"] = "FAIL"  # next reserve also fails → skip to BULL8
+    displayed, dropped = fill_stage2_display_slots(ranked, c3_outcome=c3, max_per_side=6)
+    assert [d["symbol"] for d in displayed] == ["BULL1", "BULL3", "BULL5", "BULL6", "BULL8", "BULL9"]
+    assert len(displayed) == 6
+    assert len(set(d["symbol"] for d in displayed)) == 6
+    assert "BULL2" not in [d["symbol"] for d in displayed]
+    assert {d["symbol"] for d in dropped} >= {"BULL2", "BULL4", "BULL7"}
+    assert all(occupies_stage2_display_slot(d) for d in displayed)
+    assert all(not occupies_stage2_display_slot(d) for d in dropped)
 
 
 # ---------------------------------------------------------------------------
@@ -396,6 +415,24 @@ def test_i_daily_freeze_and_trade_monitoring_continues():
     assert frozen["stage2_state"] == S2_CONFIRMED_BUY
     assert frozen["events"] == []
     assert frozen["stage2_frozen"] is True
+
+    waiting = evaluate_stage2(
+        BIAS_BULLISH,
+        [_bar(td, 9, 15, 100.0, 101.0, 99.5, 100.8, 5000)],
+        session_date=td,
+        now_ist=_ist(td, 9, 16, 0),
+    )
+    assert waiting["stage2_state"] == S2_WAITING_FOR_CONFIRMATION_4
+    frozen_wait = evaluate_stage2(
+        BIAS_BULLISH,
+        [_bar(td, 9, 15, 100.0, 101.0, 99.5, 100.8, 5000)],
+        session_date=td,
+        now_ist=_ist(td, 9, 50, 0),
+        existing_state=waiting,
+        frozen=True,
+    )
+    assert frozen_wait["stage2_state"] == S2_FROZEN
+    assert frozen_wait["stage2_frozen"] is True
 
     # Active trade monitoring still updates stops after freeze time.
     tr = {

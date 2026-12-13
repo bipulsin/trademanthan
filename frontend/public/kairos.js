@@ -160,7 +160,7 @@
       return '<span class="kr-stage invalid">DROPPED C3</span>';
     if (st === "DROPPED_CONFIRMATION_4" || st === "FAILED_BREAKOUT")
       return '<span class="kr-stage failed">DROPPED C4</span>';
-    if (st === "FROZEN") return '<span class="kr-stage watching">FROZEN</span>';
+    if (st === "FROZEN") return '<span class="kr-stage watching" title="Daily scan frozen at 09:45 AM">FROZEN</span>';
     return '<span class="kr-stage watching">' + esc(st) + "</span>";
   }
 
@@ -293,14 +293,16 @@
       : "";
 
     return (
-      '<tr class="kr-detail-row"><td colspan="5"><div class="kr-detail-box">' +
+      '<tr class="kr-detail-row"><td colspan="9"><div class="kr-detail-box">' +
       '<div class="kr-detail-grid">' +
       '<div class="kr-detail-kv"><span>Contract</span><strong>' + esc(r.fut_symbol || r.symbol) + (r.lot_size ? " · Lot " + intNum(r.lot_size) : "") + "</strong></div>" +
       '<div class="kr-detail-kv"><span>Display / Stage 1 Rank</span><strong>#' + esc(r.displayed_rank || "—") + " / S1 #" + esc(r.stage1_rank || "—") + (r.promoted ? " · PROMOTED" : "") + "</strong></div>" +
-      '<div class="kr-detail-kv"><span>Pre-open % &amp; Bid/Ask</span><strong>' + (Number(r.pct_change || 0) >= 0 ? "+" : "") + num(r.pct_change, 2) + "% · " + intNum(r.best_bid_qty) + " / " + intNum(r.best_ask_qty) + " (" + (r.qty_ratio_infinite ? "&infin;" : num(r.qty_ratio, 2)) + "x)</strong></div>" +
+      '<div class="kr-detail-kv"><span>Pre-open % &amp; Bid/Ask</span><strong>' + (Number(r.pct_change || 0) >= 0 ? "+" : "") + num(r.pct_change, 2) + "% · Bid " + intNum(r.best_bid_qty) + " / Ask " + intNum(r.best_ask_qty) + " (" + (r.qty_ratio_infinite ? "&infin;" : num(r.qty_ratio, 2)) + "x)</strong></div>" +
       '<div class="kr-detail-kv"><span>9:15 OHLC</span><strong>O ' + num(r.first_1m_open, 2) + " · H " + num(r.first_1m_high, 2) + " · L " + num(r.first_1m_low, 2) + " · C " + num(r.first_1m_close, 2) + "</strong></div>" +
       '<div class="kr-detail-kv"><span>9:15 Colour / Strength</span><strong>' + candleColorHtml(r.first_1m_color) + " " + openStrengthHtml(r) + "</strong></div>" +
-      '<div class="kr-detail-kv"><span>9:15 Volume</span><strong>' + intNum(r.first_1m_volume) + "</strong></div>" +
+      '<div class="kr-detail-kv"><span>9:15 Volume (1m)</span><strong>' + intNum(r.first_1m_volume) + "</strong></div>" +
+      '<div class="kr-detail-kv"><span>LTP / VWAP</span><strong>' + num(r.ltp, 2) + " / " + num(r.vwap, 2) + "</strong></div>" +
+      '<div class="kr-detail-kv"><span>EMA5 / EMA9</span><strong>' + num(r.ema_5, 2) + " / " + num(r.ema_9, 2) + "</strong></div>" +
       '<div class="kr-detail-kv"><span>Confirmation 3 / 4</span><strong>' + confChipHtml(r.confirmation_3, "Confirmation 3") + " " + confChipHtml(r.confirmation_4, "Confirmation 4") + "</strong></div>" +
       '<div class="kr-detail-kv"><span>Current 1m Volume</span><strong>' + intNum(r.current_1m_volume) + volNote + "</strong></div>" +
       '<div class="kr-detail-kv"><span>Signal Timestamp (IST)</span><strong>' + formatIstTime(r.signal_at, true) + (r.promoted_at ? " · Promoted " + formatIstTime(r.promoted_at, true) : "") + "</strong></div>" +
@@ -316,7 +318,7 @@
     var tbody = document.getElementById(tbodyId);
     if (!tbody) return;
     if (!rows || !rows.length) {
-      tbody.innerHTML = '<tr class="kr-empty-row"><td colspan="5">' + esc(emptyMsg) + "</td></tr>";
+      tbody.innerHTML = '<tr class="kr-empty-row"><td colspan="9">' + esc(emptyMsg) + "</td></tr>";
       return;
     }
     tbody.innerHTML = rows
@@ -355,7 +357,11 @@
           "</div></td>" +
           "<td>" + stage2BadgeHtml(r) + openStrengthHtml(r) + "</td>" +
           '<td class="num"><strong class="' + pctCls + '">' + pctText + "</strong></td>" +
-          '<td class="num">' + esc(ratioText) + "</td>" +
+          '<td class="num" title="Bid ' + intNum(r.best_bid_qty) + " / Ask " + intNum(r.best_ask_qty) + '">' + esc(ratioText) + "</td>" +
+          "<td>" + candleColorHtml(r.first_1m_color) + "</td>" +
+          "<td>" + confChipHtml(r.confirmation_3, "Confirmation 3") + "</td>" +
+          "<td>" + confChipHtml(r.confirmation_4, "Confirmation 4") + "</td>" +
+          '<td class="num" title="VWAP ' + num(r.vwap, 2) + " · EMA5 " + num(r.ema_5, 2) + " · EMA9 " + num(r.ema_9, 2) + '">' + num(r.ltp, 2) + "</td>" +
           '<td class="num kr-ready-time">' + esc(sigTime) + "</td>" +
           "</tr>";
 

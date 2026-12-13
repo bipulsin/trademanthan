@@ -35,10 +35,12 @@ from backend.services.kairos.config import (
     OPEN_STRENGTH_OPEN_EQ_HIGH,
     OPEN_STRENGTH_OPEN_EQ_LOW,
     PROFIT_TRAIL_SWITCH_PCT,
+    S2_AWAITING_STATES,
     S2_CONFIRMED_BUY,
     S2_CONFIRMED_SELL,
     S2_DROPPED_CONFIRMATION_3,
     S2_DROPPED_CONFIRMATION_4,
+    S2_FROZEN,
     S2_OPENING_CANDLE_QUALIFIED,
     S2_PREOPEN_QUALIFIED,
     S2_WAITING_FOR_CONFIRMATION_4,
@@ -180,6 +182,49 @@ def next_reserve_candidates(
         if len(out) >= max(0, int(limit)):
             break
     return out
+
+
+def fill_stage2_display_slots(
+    ranked_side_rows: Sequence[Dict[str, Any]],
+    *,
+    c3_outcome: Dict[str, str],
+    max_per_side: int = MAX_STAGE2_CANDIDATES_PER_SIDE,
+) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+    """Walk Stage 1 order to fill up to ``max_per_side`` display slots after C3.
+
+    ``c3_outcome`` maps SYMBOL → ``PASS`` / ``FAIL`` / ``WAITING``.
+    C3 FAIL never occupies a slot (replenish from the next Stage 1 reserve).
+    C3 PASS and WAITING occupy a slot. Never duplicates; never exceeds max.
+    Returns ``(displayed, dropped_c3)``.
+    """
+    displayed: List[Dict[str, Any]] = []
+    dropped: List[Dict[str, Any]] = []
+    seen: set[str] = set()
+    for r in ranked_side_rows:
+        if len(displayed) >= max(0, int(max_per_side)):
+            break
+        sym = str(r.get("symbol") or "").upper()
+        if not sym or sym in seen:
+            continue
+        if r.get("bias") not in (BIAS_BULLISH, BIAS_BEARISH):
+            continue
+        seen.add(sym)
+        outcome = str(c3_outcome.get(sym) or "WAITING").upper()
+        item = dict(r)
+        item["symbol"] = sym
+        if outcome == "FAIL":
+            item["stage2_state"] = S2_DROPPED_CONFIRMATION_3
+            item["confirmation_3"] = "FAIL"
+            item["stage2_active"] = False
+            item["promoted"] = bool(len(displayed) + len(dropped) >= int(max_per_side))
+            dropped.append(item)
+            continue
+        item["displayed_rank"] = len(displayed) + 1
+        item["stage2_active"] = True
+        item["confirmation_3"] = "PASS" if outcome == "PASS" else "WAITING"
+        item["promoted"] = bool(item.get("stage1_rank") and int(item["stage1_rank"]) > int(max_per_side))
+        displayed.append(item)
+    return displayed, dropped
 
 
 def _normalize_closed_1m_bars(
@@ -335,6 +380,24 @@ def opening_candle_strength(
     return OPEN_STRENGTH_NONE
 
 
+def occupies_stage2_display_slot(row: Dict[str, Any]) -> bool:
+    """True when the row should occupy one of the max-6 display slots.
+
+    Confirmation-3 drops free the slot (replenished). Confirmation-4 drops keep
+    the slot (grey, with reason). Frozen awaiting names stay visible.
+    """
+    st = str(row.get("stage2_state") or S2_PREOPEN_QUALIFIED).upper()
+    if st == S2_DROPPED_CONFIRMATION_3:
+        return False
+    if st == S2_DROPPED_CONFIRMATION_4:
+        return True
+    if st == S2_FROZEN:
+        return True
+    if row.get("stage2_active") is False:
+        return False
+    return True
+
+
 def _legacy_stage_from_s2(s2_state: str, *, has_0915: bool) -> str:
     """Map Stage 2 state cleanly to legacy signal_stage column for compatibility."""
     if s2_state == S2_CONFIRMED_BUY:
@@ -343,6 +406,8 @@ def _legacy_stage_from_s2(s2_state: str, *, has_0915: bool) -> str:
         return STAGE_READY_SELL
     if s2_state in (S2_DROPPED_CONFIRMATION_3, S2_DROPPED_CONFIRMATION_4):
         return STAGE_INVALID
+    if s2_state == S2_FROZEN:
+        return STAGE_WATCHING
     if s2_state in (S2_OPENING_CANDLE_QUALIFIED, S2_WAITING_FOR_CONFIRMATION_4):
         return STAGE_ARMED
     return STAGE_ARMED if has_0915 else STAGE_WATCHING
@@ -427,6 +492,10 @@ def evaluate_stage2(
 
     if frozen or prev.get("stage2_frozen"):
         preserved_s2 = _normalize_existing_state(prev)
+        frozen_reason = prev.get("stage2_reason")
+        if preserved_s2 in S2_AWAITING_STATES:
+            preserved_s2 = S2_FROZEN
+            frozen_reason = "DAILY SCAN COMPLETED — FROZEN AT 09:45 AM"
         return _base_fields(
             first_1m_open=prev.get("first_1m_open"),
             first_1m_high=prev.get("first_1m_high"),
@@ -442,7 +511,7 @@ def evaluate_stage2(
             vol_ratio_or=prev.get("vol_ratio_or"),
             acceptance_status=prev.get("acceptance_status") or ACC_PENDING,
             stage2_state=preserved_s2,
-            stage2_reason=prev.get("stage2_reason"),
+            stage2_reason=frozen_reason,
             signal_at=_to_ist(prev.get("signal_at")),
             stage2_frozen=True,
             confirmation_3=prev.get("confirmation_3"),
@@ -482,7 +551,13 @@ def evaluate_stage2(
 
     # Terminal states stay locked (idempotent across restarts / reconnects).
     prior_state = _normalize_existing_state(prev)
-    if prior_state in (S2_CONFIRMED_BUY, S2_CONFIRMED_SELL, S2_DROPPED_CONFIRMATION_3, S2_DROPPED_CONFIRMATION_4):
+    if prior_state in (
+        S2_CONFIRMED_BUY,
+        S2_CONFIRMED_SELL,
+        S2_DROPPED_CONFIRMATION_3,
+        S2_DROPPED_CONFIRMATION_4,
+        S2_FROZEN,
+    ):
         return _base_fields(
             first_1m_open=prev.get("first_1m_open"),
             first_1m_high=prev.get("first_1m_high"),
@@ -707,7 +782,7 @@ def evaluate_stage2(
         if state == S2_WAITING_FOR_CONFIRMATION_4 and conf4_seen >= len(CONF4_CANDLE_MINUTES):
             conf4 = "FAIL"
             acc_status = ACC_REJECTED
-            stage2_active = False
+            stage2_active = True
             last_mm = CONF4_CANDLE_MINUTES[-1]
             last_item = bars_by_minute.get(last_mm)
             fail_bar = last_item[1] if last_item else or_bar
@@ -727,6 +802,8 @@ def evaluate_stage2(
                     else "Dropped: 9:16 and 9:17 candles failed to close below opening low."
                 )
             _transition(S2_DROPPED_CONFIRMATION_4, fail_bar, fail_vwap, drop_msg)
+            # C4 drops keep the display slot (no C3-style replenishment).
+            stage2_active = True
 
     if prev.get("stage2_state") in (S2_CONFIRMED_BUY, S2_CONFIRMED_SELL) and prev.get("signal_at"):
         signal_at = _to_ist(prev["signal_at"]) or signal_at

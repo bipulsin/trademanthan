@@ -897,7 +897,22 @@ def persist_stage2_freeze(
             text(
                 """
                 UPDATE kairos_preopen_stocks
-                SET stage2_frozen = TRUE, updated_at = NOW()
+                SET stage2_frozen = TRUE,
+                    stage2_state = CASE
+                        WHEN stage2_state IN (
+                            'CONFIRMED_BUY', 'CONFIRMED_SELL',
+                            'DROPPED_CONFIRMATION_3', 'DROPPED_CONFIRMATION_4'
+                        ) THEN stage2_state
+                        ELSE 'FROZEN'
+                    END,
+                    stage2_reason = CASE
+                        WHEN stage2_state IN (
+                            'CONFIRMED_BUY', 'CONFIRMED_SELL',
+                            'DROPPED_CONFIRMATION_3', 'DROPPED_CONFIRMATION_4'
+                        ) THEN stage2_reason
+                        ELSE 'DAILY SCAN COMPLETED — FROZEN AT 09:45 AM'
+                    END,
+                    updated_at = NOW()
                 WHERE trade_date = :td AND stage2_selected = TRUE
                 """
             ),
