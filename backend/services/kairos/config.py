@@ -125,6 +125,17 @@ FREEZE_ON_TIME_GRACE_SEC = 90
 # Postgres advisory lock keys for multi-worker cycle / freeze guards.
 PG_LOCK_KAIROS_1M_CYCLE = 81452001
 PG_LOCK_KAIROS_FREEZE = 81452002
+# Serialises ensure_tables DDL across workers (concurrent ALTER / CREATE INDEX can deadlock).
+PG_LOCK_KAIROS_DDL = 81452004
+# Morning Setup upload: (namespace, trade_date ordinal) transaction lock serialises uploads per day.
+PG_LOCK_KAIROS_UPLOAD_NS = 81452003
+UPLOAD_LOCK_TIMEOUT_MS = 15000
+MAX_UPLOAD_BYTES = 10 * 1024 * 1024
+
+# Morning Setup upload outcomes (upload safety only — not strategy).
+UPLOAD_OUTCOME_CREATED = "CREATED"
+UPLOAD_OUTCOME_REPLACED = "REPLACED"
+UPLOAD_OUTCOME_IDEMPOTENT = "IDEMPOTENT_EXISTING"
 
 # Opening candle strength (quality indicator only — NOT a mandatory confirmation).
 OPEN_STRENGTH_NONE = "NONE"

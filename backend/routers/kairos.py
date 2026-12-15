@@ -8,7 +8,7 @@ import logging
 from datetime import date
 from typing import Any, Dict, Optional
 
-from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
+from fastapi import APIRouter, BackgroundTasks, Depends, File, Form, HTTPException, UploadFile
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
@@ -43,27 +43,165 @@ def live_trade(
     return get_live_payload(trade_date=_parse_date(trade_date))
 
 
+def _upload_error(
+    status_code: int,
+    *,
+    code: str,
+    message: str,
+    request_id: str,
+    stage: Dict[str, Optional[str]],
+    **extra: Any,
+) -> HTTPException:
+    detail: Dict[str, Any] = {
+        "code": code,
+        "message": message,
+        "request_id": request_id,
+        "status": {"csv": None, "stage1": None, "session": None, "ws": None, **stage},
+    }
+    detail.update(extra)
+    return HTTPException(status_code=status_code, detail=detail)
+
+
+def _upload_ws_followup(result: Dict[str, Any], background_tasks: BackgroundTasks, td: date) -> None:
+    """Queue WS arming after the response (never blocks / fails the upload)."""
+    from backend.services.kairos.config import UPLOAD_OUTCOME_IDEMPOTENT
+    from backend.services.kairos.service import (
+        arm_kairos_ws_tracked,
+        get_ws_arm_state,
+        mark_ws_arm_pending,
+    )
+
+    ws_state = get_ws_arm_state(td)
+    needs_arm = result.get("outcome") != UPLOAD_OUTCOME_IDEMPOTENT or ws_state.get("status") not in (
+        "OK",
+        "IN_PROGRESS",
+        "PENDING",
+    )
+    if needs_arm:
+        mark_ws_arm_pending(td, source="upload", request_id=result.get("request_id"))
+        background_tasks.add_task(
+            arm_kairos_ws_tracked,
+            trade_date=td,
+            source="upload",
+            request_id=result.get("request_id"),
+        )
+        result["status"]["ws"] = "PENDING"
+    else:
+        result["status"]["ws"] = ws_state.get("status")
+    result["ws_arm"] = get_ws_arm_state(td)
+
+
 @router.post("/upload")
-async def upload_morning_csv(
+def upload_morning_csv(
+    background_tasks: BackgroundTasks,
     file: UploadFile = File(...),
     trade_date: Optional[str] = Form(default=None),
     user: User = Depends(_auth_user),
 ) -> Dict[str, Any]:
-    from backend.services.kairos.csv_processor import KairosCsvError
-    from backend.services.kairos.service import process_csv_upload
+    """Morning Setup upload. Sync handler (runs in the threadpool, never on the event loop).
 
-    raw = await file.read()
-    if len(raw) > 10 * 1024 * 1024:
-        raise HTTPException(status_code=413, detail="CSV file too large (max 10 MB)")
+    Owns CSV parse + Stage 1 + durable session persistence only; WS arming is queued after
+    the response and Stage 2 cycles are owned by the scheduler.
+    """
+    import uuid
+
+    from backend.services.kairos.config import MAX_UPLOAD_BYTES
+    from backend.services.kairos.csv_processor import KairosCsvError
+    from backend.services.kairos.ops_log import ops_event
+    from backend.services.kairos.persistence import KairosUploadConflict
+    from backend.services.kairos.service import (
+        _today_ist,
+        find_persisted_upload,
+        process_csv_upload,
+    )
+
+    rid = uuid.uuid4().hex[:16]
+    td = _parse_date(trade_date) or _today_ist()
+    raw = file.file.read(MAX_UPLOAD_BYTES + 1)
+    if len(raw) > MAX_UPLOAD_BYTES:
+        ops_event("upload_http", rid=rid, td=td.isoformat(), http=413, code="CSV_TOO_LARGE")
+        raise _upload_error(
+            413,
+            code="CSV_TOO_LARGE",
+            message="CSV file too large (max 10 MB). Nothing was saved.",
+            request_id=rid,
+            stage={"csv": "REJECTED"},
+        )
     try:
-        return process_csv_upload(
+        result = process_csv_upload(
             raw_bytes=raw,
             filename=file.filename or "preopen.csv",
-            trade_date=_parse_date(trade_date),
+            trade_date=td,
             uploaded_by=getattr(user, "id", None),
+            request_id=rid,
         )
     except KairosCsvError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
+        ops_event("upload_http", rid=rid, td=td.isoformat(), http=400, code="CSV_INVALID", error=str(exc))
+        raise _upload_error(
+            400,
+            code="CSV_INVALID",
+            message=str(exc),
+            request_id=rid,
+            stage={"csv": "INVALID"},
+        ) from exc
+    except KairosUploadConflict as exc:
+        ops_event(
+            "upload_http",
+            rid=rid,
+            td=td.isoformat(),
+            http=409,
+            code=exc.code,
+            existing_upload_id=(exc.existing_upload or {}).get("id"),
+            evidence=",".join(f"{k}:{v}" for k, v in exc.evidence.items()),
+        )
+        raise _upload_error(
+            409,
+            code=exc.code,
+            message=exc.message,
+            request_id=rid,
+            stage={"csv": "PARSED", "stage1": "EXISTING_KEPT", "session": "EXISTING_KEPT"},
+            trade_date=td.isoformat(),
+            existing_upload=exc.existing_upload,
+            stage2_evidence=exc.evidence,
+        ) from exc
+    except Exception as exc:
+        logger.exception("kairos upload failed rid=%s td=%s", rid, td)
+        persisted = find_persisted_upload(td, raw)
+        if not persisted:
+            ops_event("upload_http", rid=rid, td=td.isoformat(), http=500, code="UPLOAD_FAILED", error=str(exc))
+            raise _upload_error(
+                500,
+                code="UPLOAD_FAILED",
+                message="Upload failed before Stage 1 was saved. It is safe to upload the same CSV again.",
+                request_id=rid,
+                stage={"csv": "UNKNOWN", "stage1": "NOT_SAVED", "session": "NOT_SAVED"},
+            ) from exc
+        from backend.services.kairos.config import UPLOAD_OUTCOME_IDEMPOTENT
+        from backend.services.kairos.service import _upload_result, get_stage2_session
+
+        result = _upload_result(
+            outcome=UPLOAD_OUTCOME_IDEMPOTENT,
+            td=td,
+            sha=persisted.get("csv_sha256") or "",
+            request_id=rid,
+            upload=persisted,
+            session=get_stage2_session(td),
+            timings={},
+        )
+        result["warning"] = "Stage 1 was saved, but the server hit an error afterwards."
+
+    _upload_ws_followup(result, background_tasks, td)
+    ops_event(
+        "upload_http",
+        rid=rid,
+        td=td.isoformat(),
+        http=200,
+        outcome=result.get("outcome"),
+        upload_id=result.get("upload_id"),
+        ws=result["status"].get("ws"),
+        total_ms=(result.get("timings_ms") or {}).get("total"),
+    )
+    return result
 
 
 @router.post("/arm-ws")
@@ -71,9 +209,37 @@ def arm_ws(
     trade_date: Optional[str] = None,
     _user: User = Depends(_auth_user),
 ) -> Dict[str, Any]:
-    from backend.services.kairos.service import arm_kairos_ws
+    """Retry / (re)arm the Kairos FUT WebSocket independently of CSV upload (idempotent)."""
+    from backend.services.kairos.service import arm_kairos_ws_tracked, get_ws_arm_state
 
-    return arm_kairos_ws(trade_date=_parse_date(trade_date))
+    td = _parse_date(trade_date)
+    res = arm_kairos_ws_tracked(trade_date=td, source="manual_retry")
+    res["state"] = get_ws_arm_state(td)
+    if res.get("status") == "IN_PROGRESS":
+        raise HTTPException(
+            status_code=409,
+            detail={"code": "WS_ARM_IN_PROGRESS", "message": "A WS arm is already in progress.", **res},
+        )
+    if not res.get("ok"):
+        raise HTTPException(
+            status_code=503,
+            detail={
+                "code": "WS_ARM_FAILED",
+                "message": "WS arming failed: " + str(res.get("error") or "unknown error"),
+                **res,
+            },
+        )
+    return res
+
+
+@router.get("/ws-state")
+def ws_state(
+    trade_date: Optional[str] = None,
+    _user: User = Depends(_auth_user),
+) -> Dict[str, Any]:
+    from backend.services.kairos.service import get_ws_arm_state
+
+    return {"ok": True, "state": get_ws_arm_state(_parse_date(trade_date))}
 
 
 @router.post("/refresh")

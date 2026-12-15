@@ -15,7 +15,11 @@
     activeTab: "live",
     logLoaded: false,
     logPayload: null,
+    setupRun: null, // last successful /upload response
+    wsArming: false,
   };
+
+  var S = window.kairosSetupStatus;
 
   function apiBase() {
     if (typeof trademanthanApiBase === "function") return trademanthanApiBase();
@@ -93,9 +97,36 @@
     }
     if (!res.ok) {
       var detail = (data && (data.detail || data.error)) || res.statusText || "Request failed";
-      throw new Error(typeof detail === "string" ? detail : JSON.stringify(detail));
+      throw new Error(typeof detail === "string" ? detail : S.detailMessage(detail, "Request failed"));
     }
     return data;
+  }
+
+  async function fetchWithTimeout(path, opts, timeoutMs) {
+    var ctrl = typeof AbortController === "function" ? new AbortController() : null;
+    var timer = ctrl ? setTimeout(function () { ctrl.abort(); }, timeoutMs) : null;
+    try {
+      return await fetch(apiBase() + path, Object.assign({ cache: "no-store" }, opts || {}, ctrl ? { signal: ctrl.signal } : {}));
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  }
+
+  async function safeJson(res) {
+    try {
+      return await res.json();
+    } catch (e) {
+      return null;
+    }
+  }
+
+  async function sha256Hex(file) {
+    if (!(window.crypto && window.crypto.subtle && file && typeof file.arrayBuffer === "function")) return null;
+    var buf = await file.arrayBuffer();
+    var digest = await window.crypto.subtle.digest("SHA-256", buf);
+    return Array.prototype.map
+      .call(new Uint8Array(digest), function (b) { return ("0" + b.toString(16)).slice(-2); })
+      .join("");
   }
 
   function setBanner(msg, isError) {
@@ -450,6 +481,55 @@
     }
   }
 
+  var CHIP_TONE = {
+    UPLOADED: "is-ok", COMPLETE: "is-ok", PERSISTED: "is-ok", PARSED: "is-ok", ARMED: "is-ok", OBSERVATION: "is-ok",
+    FAILED: "is-bad", INVALID: "is-bad", DISCONNECTED: "is-bad", NOT_SAVED: "is-bad", REJECTED: "is-bad",
+    PENDING: "is-wait", ARMING: "is-wait", UPLOADING: "is-wait", CHECKING: "is-wait", UNKNOWN: "is-wait",
+    NOT_ARMED: "is-warn", EXISTING_KEPT: "is-warn", LIVE: "is-warn",
+  };
+
+  function setSetupChips(chips) {
+    Object.keys(chips).forEach(function (k) {
+      var el = document.querySelector('[data-kr-chip="' + k + '"] .kr-setup-chip-val');
+      if (!el) return;
+      var v = String(chips[k] == null ? "—" : chips[k]).toUpperCase();
+      el.textContent = v.replace(/_/g, " ");
+      el.parentNode.className = "kr-setup-chip " + (CHIP_TONE[v] || "");
+    });
+  }
+
+  function setSetupHeadline(msg, tone) {
+    var el = document.getElementById("krSetupHeadline");
+    if (!el) return;
+    el.hidden = !msg;
+    el.textContent = msg || "";
+    el.className = "kr-setup-headline" + (tone ? " is-" + tone : "");
+  }
+
+  function setWsRetryVisible(visible) {
+    ["krSetupWsRetry", "krOpsWsRetry"].forEach(function (id) {
+      var b = document.getElementById(id);
+      if (!b) return;
+      b.hidden = !visible;
+      b.disabled = !!state.wsArming;
+    });
+  }
+
+  function renderSetupStatus(data) {
+    var d = S.deriveSetupStatus(data, state.setupRun);
+    var opsWs = document.getElementById("krOpsWs");
+    if (opsWs) {
+      opsWs.textContent = d.ws === "ARMED" ? "ARMED " + d.wsKeys : d.ws.replace(/_/g, " ");
+      opsWs.className = "kr-ops-val" + (d.ws === "ARMED" ? " is-ok" : d.ws === "PENDING" || d.ws === "ARMING" ? "" : " is-bad");
+      opsWs.title = d.wsError ? "Last WS arm error: " + d.wsError : "Kairos FUT WebSocket";
+    }
+    setWsRetryVisible(d.offerWsRetry);
+    if (state.uploading) return d;
+    setSetupChips({ csv: d.csv, stage1: d.stage1, session: d.session, ws: d.ws, mode: d.mode });
+    setSetupHeadline(d.headline, d.tone);
+    return d;
+  }
+
   function renderPayload(data) {
     state.payload = data;
     var bull = (data && data.bullish) || [];
@@ -493,6 +573,7 @@
     }
 
     renderOpsBar(data);
+    renderSetupStatus(data);
 
     // Selected candidate counts (e.g. Bullish 6/6, Bearish 4/6)
     var bullBadge = document.getElementById("krBullBadgeCount");
@@ -656,9 +737,21 @@
       var data = await apiJson("/api/kairos/live", { headers: authHeaders(false) });
       setBanner("");
       renderPayload(data);
+      return data;
     } catch (err) {
       setBanner(err.message || "Failed to load Kairos live data", true);
+      return null;
     }
+  }
+
+  async function fetchLiveOnce(timeoutMs) {
+    var res = await fetchWithTimeout("/api/kairos/live", { headers: authHeaders(false) }, timeoutMs || 20000);
+    if (!res.ok) throw new Error("HTTP " + res.status);
+    return await res.json();
+  }
+
+  function sleep(ms) {
+    return new Promise(function (r) { setTimeout(r, ms); });
   }
 
   async function refreshNow() {
@@ -788,6 +881,7 @@
     var er = document.getElementById("krUploadError");
     if (er) { er.hidden = true; er.textContent = ""; }
     modal.hidden = false;
+    if (state.payload) renderSetupStatus(state.payload);
   }
 
   function closeSetupModal() {
@@ -797,7 +891,7 @@
   }
 
   function pickFile(file) {
-    if (!file) return;
+    if (!file || state.uploading) return;
     state.selectedFile = file;
     var lbl = document.getElementById("krFileLabel");
     if (lbl) lbl.textContent = "Selected: " + file.name + " (" + Math.max(1, Math.round(file.size / 1024)) + " KB)";
@@ -807,48 +901,151 @@
     if (er) { er.hidden = true; er.textContent = ""; }
   }
 
+  function setUploadMessage(msg) {
+    var st = document.getElementById("krUploadStatus");
+    if (!st) return;
+    st.hidden = !msg;
+    st.textContent = msg || "";
+  }
+
+  function setUploadError(msg) {
+    var er = document.getElementById("krUploadError");
+    if (!er) return;
+    er.hidden = !msg;
+    er.textContent = msg || "";
+  }
+
+  function setUploadControlsBusy(busy) {
+    var sub = document.getElementById("krUploadSubmit");
+    if (sub) sub.disabled = busy || !state.selectedFile;
+    ["krSetupClose", "krSetupCancel"].forEach(function (id) {
+      var b = document.getElementById(id);
+      if (b) b.disabled = !!busy;
+    });
+    var drop = document.getElementById("krDropzone");
+    if (drop) drop.classList.toggle("is-busy", !!busy);
+  }
+
+  /* Timeout / network / 5xx / 409: never re-send the upload; ask the server what it has. */
+  async function reconcileAfterUpload(failure, localSha) {
+    setSetupChips({ csv: "UNKNOWN", stage1: "CHECKING", session: "CHECKING", ws: "CHECKING" });
+    var attempts = failure.kind === "CONFLICT" ? 1 : 4;
+    var live = null;
+    for (var i = 0; i < attempts; i++) {
+      try {
+        live = await fetchLiveOnce(20000);
+      } catch (e) {
+        live = null;
+      }
+      if (live && ((live.setup && live.setup.csv_uploaded) || live.upload)) break;
+      if (i < attempts - 1) await sleep(5000);
+    }
+    if (!live) {
+      setUploadError(failure.message + " Could not reach the server to confirm — the dashboard will keep refreshing; do not re-upload until it shows the result.");
+      return;
+    }
+    var rec = S.reconcileOutcome(live, localSha);
+    state.uploading = false;
+    renderPayload(live);
+    if (failure.kind === "CONFLICT") {
+      setUploadError(failure.message);
+      setUploadMessage(rec.found ? "Showing the existing session for this trade date." : "");
+      return;
+    }
+    if (rec.found && rec.sameCsv !== false) {
+      setUploadError("");
+      setUploadMessage(rec.message);
+    } else {
+      setUploadError(failure.message + " " + rec.message);
+    }
+  }
+
   async function uploadSelectedFile() {
     if (!state.selectedFile || state.uploading) return;
+    var file = state.selectedFile;
     state.uploading = true;
-    var sub = document.getElementById("krUploadSubmit");
-    var st = document.getElementById("krUploadStatus");
-    var er = document.getElementById("krUploadError");
-    if (sub) sub.disabled = true;
-    if (er) { er.hidden = true; er.textContent = ""; }
-    if (st) {
-      st.hidden = false;
-      st.textContent = "Uploading CSV, screening Stage 1, selecting top 6/side, and arming NSE_FO Futures WS…";
-    }
+    setUploadControlsBusy(true);
+    setUploadError("");
+    setUploadMessage("Uploading CSV and saving Stage 1… (WS arming runs separately afterwards)");
+    setSetupHeadline("", null);
+    setSetupChips({ csv: "UPLOADING", stage1: "PENDING", session: "PENDING", ws: "—" });
+    var localSha = null;
     try {
+      try {
+        localSha = await sha256Hex(file);
+      } catch (e) {
+        localSha = null;
+      }
       var fd = new FormData();
-      fd.append("file", state.selectedFile);
-      var data = await apiJson("/api/kairos/upload", {
-        method: "POST",
-        headers: authHeaders(false),
-        body: fd,
-      });
-      renderPayload(data);
-      var ur = (data && data.upload_result) || {};
-      var up = ur.upload || {};
-      var ws = ur.ws_arm || {};
-      if (st) {
-        st.textContent =
-          "Uploaded " + intNum(up.total_rows) + " rows (" +
-          intNum(up.bullish_count) + " Bullish, " + intNum(up.bearish_count) +
-          " Bearish Stage 1). Stage 2 armed " + intNum(ws.keys) + " NSE_FO FUT keys.";
+      fd.append("file", file);
+      var res;
+      try {
+        res = await fetchWithTimeout(
+          "/api/kairos/upload",
+          { method: "POST", headers: authHeaders(false), body: fd },
+          S.UPLOAD_TIMEOUT_MS
+        );
+      } catch (e) {
+        var aborted = !!(e && e.name === "AbortError");
+        var f = S.classifyUploadFailure({ aborted: aborted, networkError: !aborted });
+        setUploadMessage(f.message);
+        await reconcileAfterUpload(f, localSha);
+        return;
       }
-      setTimeout(function () {
+      var data = await safeJson(res);
+      if (res.ok && data && data.ok) {
+        state.setupRun = data;
+        var st = data.status || {};
         state.uploading = false;
-        closeSetupModal();
-      }, 900);
-    } catch (err) {
-      state.uploading = false;
-      if (st) st.hidden = true;
-      if (er) {
-        er.hidden = false;
-        er.textContent = err.message || "CSV upload failed";
+        setSetupChips({ csv: st.csv, stage1: st.stage1, session: st.session, ws: st.ws, mode: st.mode });
+        setUploadMessage(S.uploadSuccessMessage(data) + (data.warning ? " " + data.warning : ""));
+        await loadLive();
+        setTimeout(loadLive, 2500);
+        return;
       }
-      if (sub) sub.disabled = false;
+      var detail = data && data.detail;
+      var f2 = S.classifyUploadFailure({ httpStatus: res.status, detail: detail });
+      setUploadMessage("");
+      setUploadError(f2.message);
+      if (detail && detail.status) {
+        setSetupChips({ csv: detail.status.csv, stage1: detail.status.stage1, session: detail.status.session, ws: detail.status.ws });
+      }
+      if (f2.reconcile) await reconcileAfterUpload(f2, localSha);
+    } finally {
+      state.uploading = false;
+      setUploadControlsBusy(false);
+    }
+  }
+
+  async function retryWsArm() {
+    if (state.wsArming) return;
+    state.wsArming = true;
+    setWsRetryVisible(true);
+    var td = state.payload && state.payload.trade_date;
+    try {
+      var res = await fetchWithTimeout(
+        "/api/kairos/arm-ws" + (td ? "?trade_date=" + encodeURIComponent(td) : ""),
+        { method: "POST", headers: authHeaders(false) },
+        30000
+      );
+      var data = await safeJson(res);
+      if (res.ok) {
+        setBanner("Kairos WS armed: " + intNum(data && data.keys) + " FUT keys subscribed.", false);
+      } else if (res.status === 409) {
+        setBanner("A WS arm is already in progress — status will refresh automatically.", false);
+      } else {
+        setBanner(S.detailMessage(data && data.detail, "WS arm failed (HTTP " + res.status + ")"), true);
+      }
+    } catch (e) {
+      setBanner(
+        e && e.name === "AbortError"
+          ? "WS arm request timed out — status will refresh automatically."
+          : "Network error while arming WS — status will refresh automatically.",
+        true
+      );
+    } finally {
+      state.wsArming = false;
+      await loadLive();
     }
   }
 
@@ -897,7 +1094,7 @@
     var drop = document.getElementById("krDropzone");
     var inp = document.getElementById("krCsvInput");
     if (drop && inp) {
-      drop.addEventListener("click", function () { inp.click(); });
+      drop.addEventListener("click", function () { if (!state.uploading) inp.click(); });
       drop.addEventListener("keydown", function (e) {
         if (e.key === "Enter" || e.key === " ") { e.preventDefault(); inp.click(); }
       });
@@ -915,6 +1112,11 @@
 
     var uploadBtn = document.getElementById("krUploadSubmit");
     if (uploadBtn) uploadBtn.addEventListener("click", uploadSelectedFile);
+
+    ["krSetupWsRetry", "krOpsWsRetry"].forEach(function (id) {
+      var b = document.getElementById(id);
+      if (b) b.addEventListener("click", retryWsArm);
+    });
 
     // Delegated clicks for symbol chart, expand drawer, paper/actual trade actions, and close trade.
     document.addEventListener("click", function (e) {

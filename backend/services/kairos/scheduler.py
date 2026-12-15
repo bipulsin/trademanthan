@@ -53,10 +53,10 @@ def _job_arm_0914() -> None:
     if should_skip_scheduled_market_jobs_ist():
         return
     try:
-        from backend.services.kairos.service import arm_kairos_ws, sync_active_trades_cache
+        from backend.services.kairos.service import arm_kairos_ws_tracked, sync_active_trades_cache
 
         sync_active_trades_cache()
-        res = arm_kairos_ws()
+        res = arm_kairos_ws_tracked(source="scheduler_0914")
         logger.info("kairos 09:14 WS arm: %s", res)
     except Exception:
         logger.exception("kairos 09:14 WS arm failed")

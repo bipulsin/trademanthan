@@ -5,8 +5,11 @@ Stage 1 (CSV parsing, pre-open filtering, ranking) is untouched and never modifi
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import threading
+import time as time_mod
+import uuid
 from datetime import date, datetime, time as dt_time, timedelta
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
@@ -19,6 +22,7 @@ from backend.services.kairos.config import (
     BIAS_BEARISH,
     BIAS_BULLISH,
     FREEZE_ON_TIME_GRACE_SEC,
+    MARKET_OPEN_HHMM,
     MAX_STAGE2_CANDIDATES_PER_SIDE,
     OPEN_STRENGTH_NONE,
     OPEN_STRENGTH_OPEN_EQ_HIGH,
@@ -41,9 +45,11 @@ from backend.services.kairos.config import (
     TRADE_STATUS_STOP_BREACHED,
     TRADE_TYPE_ACTUAL,
     TRADE_TYPE_PAPER,
+    UPLOAD_OUTCOME_IDEMPOTENT,
     kairos_auto_broker_orders_enabled,
 )
 from backend.services.kairos.csv_processor import parse_preopen_csv
+from backend.services.kairos.ops_log import ops_event, redact
 from backend.services.kairos.engine import (
     _normalize_closed_1m_bars,
     compute_ema_series,
@@ -57,24 +63,28 @@ from backend.services.kairos.engine import (
     update_trade_on_completed_bar,
 )
 from backend.services.kairos.persistence import (
+    KairosUploadConflict,
     advisory_unlock,
     assign_stage1_ranks,
     close_kairos_trade,
     create_kairos_trade,
     ensure_tables,
+    find_active_upload_by_hash,
     get_kairos_trade,
     get_latest_trade_date,
     get_latest_upload,
     get_stage2_session,
+    inspect_stage1_upload_state,
     list_kairos_trades,
     list_qualified_trade_log,
     list_stage2_events,
     list_stocks_for_date,
     mark_stage2_selection,
+    persist_stage1_upload,
     persist_stage2_freeze,
     promote_stage2_candidate,
     record_stage2_events,
-    save_upload_batch,
+    stage2_has_started,
     try_advisory_lock,
     update_kairos_trade_state,
     update_stock_live_states,
@@ -97,7 +107,22 @@ _last_cycle: Dict[str, Any] = {
     "missing_official_0915": 0,
     "status": None,
 }
-_last_ws_arm: Dict[str, Any] = {"at": None, "ok": None, "keys": 0, "priority_lock": False}
+_last_ws_arm: Dict[str, Any] = {
+    "at": None,
+    "ok": None,
+    "keys": 0,
+    "priority_lock": False,
+    "status": "NOT_ARMED",  # NOT_ARMED | PENDING | IN_PROGRESS | OK | FAILED
+    "error": None,
+    "trade_date": None,
+    "source": None,
+    "request_id": None,
+    "started_at": None,
+    "duration_ms": None,
+    "attempts": 0,
+}
+# Serialises operator/upload-triggered WS arms so retries never overlap.
+_ws_arm_lock = threading.Lock()
 _last_freeze_attempt: Dict[str, Any] = {
     "at": None,
     "ok": None,
@@ -458,9 +483,26 @@ def arm_kairos_ws(
     """Subscribe Stage 2 NSE_FO FUT keys (and any active-trade FUT keys post-freeze) at top priority.
 
     WebSocket reconnection NEVER reactivates or unfreezes a frozen Stage 2 session.
+    Failures are recorded in the WS arm state (then re-raised for existing callers).
     """
-    ensure_tables()
     td = trade_date or _today_ist()
+    try:
+        return _arm_kairos_ws_impl(td, force_lock_sec=force_lock_sec)
+    except Exception as exc:
+        _last_ws_arm.update(
+            {
+                "ok": False,
+                "status": "FAILED",
+                "error": redact(exc),
+                "trade_date": td.isoformat(),
+                "at": _now_ist().isoformat(),
+            }
+        )
+        raise
+
+
+def _arm_kairos_ws_impl(td: date, *, force_lock_sec: Optional[float] = None) -> Dict[str, Any]:
+    ensure_tables()
     now = _now_ist()
     selected, session = ensure_stage2_selection(td)
     is_frozen = bool(session and session.get("frozen"))
@@ -519,8 +561,11 @@ def arm_kairos_ws(
         keys,
         lock_sec=lock_sec,
     )
+    ok = bool(res.get("ok"))
     info = {
-        "ok": bool(res.get("ok")),
+        "ok": ok,
+        "status": "OK" if ok else "FAILED",
+        "error": None if ok else redact(res.get("reason") or "WS arm rejected"),
         "trade_date": td.isoformat(),
         "keys": len(keys),
         "frozen": is_frozen,
@@ -531,6 +576,139 @@ def arm_kairos_ws(
     }
     _last_ws_arm.update(info)
     return info
+
+
+def mark_ws_arm_pending(trade_date: date, *, source: str, request_id: Optional[str] = None) -> None:
+    """Record that a WS arm has been queued (shown as PENDING until it runs)."""
+    if _ws_arm_lock.locked():
+        return
+    _last_ws_arm.update(
+        {
+            "status": "PENDING",
+            "error": None,
+            "trade_date": trade_date.isoformat(),
+            "source": source,
+            "request_id": request_id,
+        }
+    )
+
+
+def arm_kairos_ws_tracked(
+    *,
+    trade_date: Optional[date] = None,
+    source: str = "manual",
+    request_id: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Arm Kairos WS independently of CSV upload; never raises, never runs two arms at once.
+
+    Uses the persisted Stage 2 FUT keys via ``arm_kairos_ws`` (instrument selection unchanged).
+    Re-arming is idempotent: provider keys are replaced as a de-duplicated set.
+    """
+    td = trade_date or _today_ist()
+    if not _ws_arm_lock.acquire(blocking=False):
+        ops_event("ws_arm_skipped", td=td.isoformat(), source=source, rid=request_id, reason="in_progress")
+        return {
+            "ok": False,
+            "status": "IN_PROGRESS",
+            "skipped": True,
+            "trade_date": td.isoformat(),
+            "state": get_ws_arm_state(td),
+        }
+    t0 = time_mod.perf_counter()
+    try:
+        _last_ws_arm.update(
+            {
+                "status": "IN_PROGRESS",
+                "error": None,
+                "trade_date": td.isoformat(),
+                "source": source,
+                "request_id": request_id,
+                "started_at": _now_ist().isoformat(),
+                "attempts": int(_last_ws_arm.get("attempts") or 0) + 1,
+            }
+        )
+        try:
+            info = dict(arm_kairos_ws(trade_date=td))
+        except Exception as exc:
+            logger.exception("kairos tracked WS arm failed td=%s source=%s", td, source)
+            info = {
+                "ok": False,
+                "status": "FAILED",
+                "error": redact(exc),
+                "trade_date": td.isoformat(),
+                "keys": 0,
+            }
+        dur = int((time_mod.perf_counter() - t0) * 1000)
+        info.setdefault("status", "OK" if info.get("ok") else "FAILED")
+        _last_ws_arm.update(
+            {
+                "ok": bool(info.get("ok")),
+                "status": info["status"],
+                "error": info.get("error"),
+                "trade_date": td.isoformat(),
+                "duration_ms": dur,
+                "source": source,
+                "request_id": request_id,
+            }
+        )
+        if not _last_ws_arm.get("at") or not info.get("ok"):
+            _last_ws_arm["at"] = info.get("at") or _now_ist().isoformat()
+        info["duration_ms"] = dur
+        info["source"] = source
+        ops_event(
+            "ws_arm",
+            level=logging.INFO if info.get("ok") else logging.WARNING,
+            td=td.isoformat(),
+            source=source,
+            rid=request_id,
+            status=info.get("status"),
+            keys=info.get("keys"),
+            total=info.get("total_subscribed"),
+            ms=dur,
+            error=info.get("error"),
+        )
+        return info
+    finally:
+        _ws_arm_lock.release()
+
+
+def get_ws_arm_state(
+    trade_date: Optional[date] = None,
+    *,
+    ws_diag: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Operator-facing WS arm / connection state for ``trade_date`` (no secrets)."""
+    td = trade_date or _today_ist()
+    diag = ws_diag
+    if diag is None:
+        try:
+            from backend.services.upstox_market_feed import feed_status
+
+            diag = feed_status()
+        except Exception:
+            diag = {}
+    last = dict(_last_ws_arm)
+    same_day = last.get("trade_date") == td.isoformat()
+    status = (last.get("status") or "NOT_ARMED") if same_day else "NOT_ARMED"
+    thread_alive = bool(diag.get("thread_alive"))
+    kairos_keys = int((diag.get("provider_keys") or {}).get(PRIORITY_PROVIDER_NAME, 0) or 0)
+    return {
+        "trade_date": td.isoformat(),
+        "status": status,
+        "connection": "CONNECTED" if thread_alive else "DISCONNECTED",
+        "thread_alive": thread_alive,
+        "feed_enabled": diag.get("enabled"),
+        "kairos_keys": kairos_keys,
+        "total_subscribed": diag.get("universe_keys"),
+        "last_arm_at": last.get("at") if same_day else None,
+        "last_arm_keys": last.get("keys") if same_day else None,
+        "last_arm_source": last.get("source") if same_day else None,
+        "last_arm_duration_ms": last.get("duration_ms") if same_day else None,
+        "attempts": last.get("attempts") or 0,
+        "error": last.get("error") if same_day else None,
+        "feed_last_error": redact(diag.get("last_error")),
+        "arm_in_progress": _ws_arm_lock.locked(),
+    }
 
 
 def disarm_kairos_ws() -> None:
@@ -1413,20 +1591,158 @@ def freeze_trigger_hint(value: Optional[str] = None) -> str:
 # Stage 1 CSV Upload Entrypoint (Stage 1 parsing untouched; Stage 2 selects top 6/side)
 # ---------------------------------------------------------------------------
 
+def csv_content_sha256(raw_bytes: bytes) -> str:
+    return hashlib.sha256(raw_bytes or b"").hexdigest()
+
+
+def upload_replace_window_open(trade_date: date, now_ist: datetime) -> bool:
+    """A different CSV may replace the day's Stage 1 only pre-market (before 09:15 IST)."""
+    today = now_ist.date()
+    if trade_date > today:
+        return True
+    if trade_date < today:
+        return False
+    return (now_ist.hour, now_ist.minute) < MARKET_OPEN_HHMM
+
+
+def _upload_conflict_precheck(
+    td: date, sha: str, now: datetime
+) -> Optional[Dict[str, Any]]:
+    """Fast read-only path: return the existing upload when this exact CSV is already active,
+    or raise KairosUploadConflict before any enrichment work when replacement is unsafe.
+    The authoritative decision is re-made under the per-date lock in ``persist_stage1_upload``."""
+    state = inspect_stage1_upload_state(td)
+    active = state.get("active_upload")
+    if active and active.get("csv_sha256") == sha:
+        return active
+    has_existing = bool(active) or int(state.get("stage1_rows") or 0) > 0
+    evidence = state.get("evidence") or {}
+    if stage2_has_started(evidence):
+        raise KairosUploadConflict(
+            "STAGE2_STARTED",
+            "Stage 2 has already started for this trade date. The existing Stage 1 / "
+            "Stage 2 session was kept unchanged; a different CSV cannot replace it.",
+            existing_upload=active,
+            evidence=evidence,
+        )
+    if has_existing and not upload_replace_window_open(td, now):
+        raise KairosUploadConflict(
+            "DIFFERENT_CSV_EXISTS",
+            "A different pre-open CSV is already stored for this trade date and the "
+            "pre-market replace window (before 09:15 IST) has closed. Existing data kept.",
+            existing_upload=active,
+            evidence=evidence,
+        )
+    return None
+
+
+def _upload_result(
+    *,
+    outcome: str,
+    td: date,
+    sha: str,
+    request_id: str,
+    upload: Dict[str, Any],
+    session: Optional[Dict[str, Any]],
+    timings: Dict[str, int],
+    replaced_upload_id: Optional[int] = None,
+) -> Dict[str, Any]:
+    from backend.services.kairos.version import build_version_info
+
+    sess = session or {}
+    return {
+        "ok": True,
+        "outcome": outcome,
+        "idempotent": outcome == UPLOAD_OUTCOME_IDEMPOTENT,
+        "request_id": request_id,
+        "trade_date": td.isoformat(),
+        "csv_sha256": sha,
+        "upload": upload,
+        "upload_id": upload.get("id"),
+        "replaced_upload_id": replaced_upload_id,
+        "stage1": {
+            "total_rows": upload.get("total_rows"),
+            "bullish": upload.get("bullish_count"),
+            "bearish": upload.get("bearish_count"),
+            "selected_bullish": sess.get("selected_bullish_count"),
+            "selected_bearish": sess.get("selected_bearish_count"),
+        },
+        "session": {
+            "trade_date": td.isoformat(),
+            "persisted": True,
+            "frozen": bool(sess.get("frozen")),
+        },
+        "status": {
+            "csv": "PARSED",
+            "stage1": "COMPLETE",
+            "session": "PERSISTED",
+            "ws": None,  # filled by the router (PENDING / OK / ...)
+            "mode": build_version_info()["execution_mode"],
+        },
+        "timings_ms": timings,
+    }
+
+
 def process_csv_upload(
     *,
     raw_bytes: bytes,
     filename: str,
     trade_date: Optional[date] = None,
     uploaded_by: Optional[int] = None,
+    request_id: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Parse Stage 1 CSV (unmodified), persist, select top-6/side for Stage 2, arm FUT WS."""
+    """Morning Setup: parse Stage 1 CSV (rules unmodified), rank, select top-6/side, and durably
+    persist Stage 1 + the day's Stage 2 session. Returns right after the commit.
+
+    Does NOT arm WS (see ``arm_kairos_ws_tracked``), run Stage 2 cycles (the scheduler owns
+    them), or build the live payload. Same CSV + trade date is idempotent; replacing a day
+    whose Stage 2 has started raises ``KairosUploadConflict``.
+    """
+    t0 = time_mod.perf_counter()
     ensure_tables()
     now = _now_ist()
     td = trade_date or now.date()
+    rid = request_id or uuid.uuid4().hex[:16]
+    sha = csv_content_sha256(raw_bytes)
+    ops_event(
+        "upload_start",
+        rid=rid,
+        td=td.isoformat(),
+        sha=sha[:16],
+        bytes=len(raw_bytes or b""),
+        filename=(filename or "")[:80],
+        user=uploaded_by,
+    )
 
     # Stage 1 CSV parsing — completely unmodified.
     parsed = parse_preopen_csv(raw_bytes)
+    t_parse = time_mod.perf_counter()
+
+    existing = _upload_conflict_precheck(td, sha, now)
+    if existing:
+        sess = get_stage2_session(td)
+        timings = {
+            "parse": int((t_parse - t0) * 1000),
+            "total": int((time_mod.perf_counter() - t0) * 1000),
+        }
+        ops_event(
+            "upload_idempotent",
+            rid=rid,
+            td=td.isoformat(),
+            sha=sha[:16],
+            upload_id=existing.get("id"),
+            path="precheck",
+            total_ms=timings["total"],
+        )
+        return _upload_result(
+            outcome=UPLOAD_OUTCOME_IDEMPOTENT,
+            td=td,
+            sha=sha,
+            request_id=rid,
+            upload=existing,
+            session=sess,
+            timings=timings,
+        )
 
     filtered_syms = [r["symbol"] for r in parsed if r["bias"] in (BIAS_BULLISH, BIAS_BEARISH)]
     eq_keys = resolve_equity_keys(filtered_syms)
@@ -1475,32 +1791,66 @@ def process_csv_upload(
             r["initial_displayed_rank"] = None
             r["promoted"] = False
 
-    upload_meta = save_upload_batch(
+    t_enrich = time_mod.perf_counter()
+
+    res = persist_stage1_upload(
         trade_date=td,
         filename=filename,
         rows=parsed,
+        csv_sha256=sha,
+        request_id=rid,
         uploaded_by=uploaded_by,
+        replace_window_open=upload_replace_window_open(td, _now_ist()),
+        selected_bullish=len(bulls),
+        selected_bearish=len(bears),
     )
-    upsert_stage2_session(
-        td,
-        selected_bullish_count=len(bulls),
-        selected_bearish_count=len(bears),
-        max_per_side=MAX_STAGE2_CANDIDATES_PER_SIDE,
-    )
-
-    ws_arm = arm_kairos_ws(trade_date=td)
-
-    cycle = None
-    if td < now.date() or (now.hour, now.minute) >= (9, 15):
-        cycle = run_1m_cycle(trade_date=td, allow_rest_fallback=True, now_ist=now)
-
-    payload = get_live_payload(trade_date=td)
-    payload["upload_result"] = {
-        "upload": upload_meta,
-        "ws_arm": ws_arm,
-        "initial_cycle": cycle,
+    t_persist = time_mod.perf_counter()
+    timings = {
+        "parse": int((t_parse - t0) * 1000),
+        "enrich": int((t_enrich - t_parse) * 1000),
+        "persist": int((t_persist - t_enrich) * 1000),
+        "total": int((t_persist - t0) * 1000),
     }
-    return payload
+    upload_meta = res.get("upload") or {}
+    session = res.get("session") or (get_stage2_session(td) if res["outcome"] == UPLOAD_OUTCOME_IDEMPOTENT else None)
+    ops_event(
+        "upload_persisted",
+        rid=rid,
+        td=td.isoformat(),
+        sha=sha[:16],
+        outcome=res["outcome"],
+        upload_id=upload_meta.get("id"),
+        replaced_upload_id=res.get("replaced_upload_id"),
+        rows=upload_meta.get("total_rows"),
+        bull=upload_meta.get("bullish_count"),
+        bear=upload_meta.get("bearish_count"),
+        sel_bull=len(bulls),
+        sel_bear=len(bears),
+        parse_ms=timings["parse"],
+        enrich_ms=timings["enrich"],
+        persist_ms=timings["persist"],
+        total_ms=timings["total"],
+    )
+    return _upload_result(
+        outcome=res["outcome"],
+        td=td,
+        sha=sha,
+        request_id=rid,
+        upload=upload_meta,
+        session=session,
+        timings=timings,
+        replaced_upload_id=res.get("replaced_upload_id"),
+    )
+
+
+def find_persisted_upload(trade_date: Optional[date], raw_bytes: bytes) -> Optional[Dict[str, Any]]:
+    """Reconcile after an unexpected server error: is this exact CSV already persisted?"""
+    td = trade_date or _today_ist()
+    try:
+        return find_active_upload_by_hash(td, csv_content_sha256(raw_bytes))
+    except Exception:
+        logger.exception("kairos find_persisted_upload failed")
+        return None
 
 
 # ---------------------------------------------------------------------------
@@ -1792,12 +2142,24 @@ def get_live_payload(*, trade_date: Optional[date] = None) -> Dict[str, Any]:
     all_selected = bullish + bearish
 
     provider_keys = (ws_diag.get("provider_keys") or {}).get(PRIORITY_PROVIDER_NAME, 0)
+    ops = build_ops_status(trade_date=td, session=session, ws_diag=ws_diag)
+    stage2_started = is_frozen or bool(events) or any(r.get("evaluated_at") for r in selected)
 
     return {
         "ok": True,
         "trade_date": td.isoformat(),
         "latest_trade_date": latest_td.isoformat() if latest_td else None,
         "upload": upload,
+        "setup": {
+            "csv_uploaded": bool(upload),
+            "upload_id": (upload or {}).get("id"),
+            "csv_sha256": (upload or {}).get("csv_sha256"),
+            "uploaded_at": (upload or {}).get("uploaded_at"),
+            "stage1_complete": bool(upload) and bool(all_stage1 or (upload or {}).get("total_rows")),
+            "session_persisted": session is not None,
+            "stage2_started": stage2_started,
+            "mode": ops.get("execution_mode"),
+        },
         "bullish": bullish,
         "bearish": bearish,
         "stage2_session": {
@@ -1824,7 +2186,7 @@ def get_live_payload(*, trade_date: Optional[date] = None) -> Dict[str, Any]:
                 )
             ),
         },
-        "ops": build_ops_status(trade_date=td, session=session, ws_diag=ws_diag),
+        "ops": ops,
         "active_trades": active_trades,
         "trades": trades,
         "counts": {
@@ -1853,6 +2215,7 @@ def get_live_payload(*, trade_date: Optional[date] = None) -> Dict[str, Any]:
             "priority": PRIORITY_PROVIDER_NAME in (ws_diag.get("priority_providers") or []),
             "priority_lock_active": ws_diag.get("priority_lock_provider") == PRIORITY_PROVIDER_NAME,
             "last_arm": dict(_last_ws_arm),
+            "state": get_ws_arm_state(td, ws_diag=ws_diag),
         },
         "last_cycle": dict(_last_cycle),
         "server_time": now.isoformat(),
@@ -1952,6 +2315,7 @@ def get_status() -> Dict[str, Any]:
         "ws": ws,
         "stage2_session": sess,
         "last_arm": dict(_last_ws_arm),
+        "ws_arm": get_ws_arm_state(td, ws_diag=ws),
         "last_cycle": dict(_last_cycle),
         "last_freeze_attempt": dict(_last_freeze_attempt),
         "ops": ops,

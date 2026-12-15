@@ -181,6 +181,13 @@ logging.basicConfig(
 
 # Note: All child loggers will inherit from root logger and use the same handler
 
+try:
+    from backend.services.kairos.ops_log import configure_ops_log_file
+
+    configure_ops_log_file(log_dir)
+except Exception as _kairos_log_exc:  # never block startup on an ops log file
+    logging.getLogger(__name__).warning("kairos ops log file not configured: %s", _kairos_log_exc)
+
 logger = logging.getLogger(__name__)
 logger.info("🚀 TradeManthan backend starting...")
 

@@ -17,7 +17,7 @@
   <link rel="stylesheet" href="left-menu.css?v=3.48" />
   <link rel="stylesheet" href="theme.css?v=1.4" />
   <link rel="stylesheet" href="stockOptions.css?v=28" />
-  <link rel="stylesheet" href="kairos.css?v=9" />
+  <link rel="stylesheet" href="kairos.css?v=10" />
 </head>
 <body class="kr-page stock-options-page theme-page left-menu-web-hamburger stock-options-body" data-theme="dark">
   <div class="mobile-title-bar">
@@ -90,6 +90,11 @@
           <span class="kr-ops-item" title="09:45 freeze">
             <span class="kr-ops-label">Freeze</span>
             <span class="kr-ops-val" id="krOpsFreeze">—</span>
+          </span>
+          <span class="kr-ops-item" title="Kairos FUT WebSocket arm">
+            <span class="kr-ops-label">WS</span>
+            <span class="kr-ops-val" id="krOpsWs">—</span>
+            <button type="button" class="kr-btn kr-btn-xs" id="krOpsWsRetry" hidden>Retry WS Arm</button>
           </span>
           <span class="kr-ops-warn" id="krOpsWarn" hidden></span>
         </div>
@@ -238,10 +243,21 @@
         <div><strong class="warn">STAGE 2:</strong> Four confirmations · Top 6/side with C3 replenishment · Freeze 09:45 AM IST (active trade exits stay monitored).</div>
       </div>
 
+      <div class="kr-setup-chips" id="krSetupChips" aria-live="polite">
+        <span class="kr-setup-chip" data-kr-chip="csv"><b>CSV</b><span class="kr-setup-chip-val">—</span></span>
+        <span class="kr-setup-chip" data-kr-chip="stage1"><b>STAGE 1</b><span class="kr-setup-chip-val">—</span></span>
+        <span class="kr-setup-chip" data-kr-chip="session"><b>SESSION</b><span class="kr-setup-chip-val">—</span></span>
+        <span class="kr-setup-chip" data-kr-chip="ws"><b>WS</b><span class="kr-setup-chip-val">—</span></span>
+        <span class="kr-setup-chip" data-kr-chip="mode"><b>MODE</b><span class="kr-setup-chip-val">—</span></span>
+      </div>
+      <div class="kr-setup-headline" id="krSetupHeadline" hidden></div>
       <div class="kr-modal-status" id="krUploadStatus" hidden></div>
       <div class="kr-modal-error" id="krUploadError" hidden></div>
 
       <div class="kr-modal-actions">
+        <button type="button" class="kr-btn" id="krSetupWsRetry" hidden>
+          <i class="fas fa-plug" aria-hidden="true"></i> Retry WS Arm
+        </button>
         <button type="button" class="kr-btn" id="krSetupCancel">Close</button>
         <button type="button" class="kr-btn kr-btn-primary" id="krUploadSubmit" disabled>
           <i class="fas fa-upload" aria-hidden="true"></i> Upload &amp; Arm WS
@@ -287,6 +303,7 @@
   </div>
 
   <script src="left-menu.js?v=3.92"></script>
-  <script src="kairos.js?v=9"></script>
+  <script src="kairosSetupStatus.js?v=1"></script>
+  <script src="kairos.js?v=10"></script>
 </body>
 </html>
