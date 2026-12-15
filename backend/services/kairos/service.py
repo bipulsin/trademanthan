@@ -18,16 +18,20 @@ from backend.database import SessionLocal
 from backend.services.kairos.config import (
     BIAS_BEARISH,
     BIAS_BULLISH,
+    FREEZE_ON_TIME_GRACE_SEC,
     MAX_STAGE2_CANDIDATES_PER_SIDE,
     OPEN_STRENGTH_NONE,
     OPEN_STRENGTH_OPEN_EQ_HIGH,
     OPEN_STRENGTH_OPEN_EQ_LOW,
+    PG_LOCK_KAIROS_1M_CYCLE,
+    PG_LOCK_KAIROS_FREEZE,
     PRIORITY_LOCK_END_HHMM,
     PRIORITY_PROVIDER_NAME,
     S2_AWAITING_STATES,
     S2_CONFIRMED_BUY,
     S2_CONFIRMED_SELL,
     S2_CONFIRMED_STATES,
+    S2_DATA_INCOMPLETE,
     S2_DROPPED_CONFIRMATION_3,
     S2_DROPPED_CONFIRMATION_4,
     S2_PREOPEN_QUALIFIED,
@@ -37,6 +41,7 @@ from backend.services.kairos.config import (
     TRADE_STATUS_STOP_BREACHED,
     TRADE_TYPE_ACTUAL,
     TRADE_TYPE_PAPER,
+    kairos_auto_broker_orders_enabled,
 )
 from backend.services.kairos.csv_processor import parse_preopen_csv
 from backend.services.kairos.engine import (
@@ -52,6 +57,7 @@ from backend.services.kairos.engine import (
     update_trade_on_completed_bar,
 )
 from backend.services.kairos.persistence import (
+    advisory_unlock,
     assign_stage1_ranks,
     close_kairos_trade,
     create_kairos_trade,
@@ -69,6 +75,7 @@ from backend.services.kairos.persistence import (
     promote_stage2_candidate,
     record_stage2_events,
     save_upload_batch,
+    try_advisory_lock,
     update_kairos_trade_state,
     update_stock_live_states,
     upsert_stage2_session,
@@ -78,8 +85,26 @@ logger = logging.getLogger(__name__)
 IST = pytz.timezone("Asia/Kolkata")
 
 _cycle_lock = threading.Lock()
-_last_cycle: Dict[str, Any] = {"at": None, "ok": None, "error": None, "evaluated": 0}
+_last_cycle: Dict[str, Any] = {
+    "at": None,
+    "started_at": None,
+    "ended_at": None,
+    "duration_ms": None,
+    "ok": None,
+    "error": None,
+    "evaluated": 0,
+    "rest_fallbacks": 0,
+    "missing_official_0915": 0,
+    "status": None,
+}
 _last_ws_arm: Dict[str, Any] = {"at": None, "ok": None, "keys": 0, "priority_lock": False}
+_last_freeze_attempt: Dict[str, Any] = {
+    "at": None,
+    "ok": None,
+    "trigger": None,
+    "on_time": None,
+    "error": None,
+}
 
 # In-memory cache of ACTIVE trades indexed by normalized fut_instrument_key for sub-second intrabar checks.
 _ACTIVE_TRADES_LOCK = threading.Lock()
@@ -559,34 +584,59 @@ def _fetch_ws_1m_from_db(instrument_keys: List[str], session_date: date) -> Dict
     return grouped
 
 
+def _tag_rest_bars(bars: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Mark Upstox REST historical candles as official complete ``rest_v3`` bars."""
+    out: List[Dict[str, Any]] = []
+    for b in bars or []:
+        if not isinstance(b, dict):
+            continue
+        row = dict(b)
+        row["candle_source"] = "rest_v3"
+        row["source"] = "rest_v3"
+        row["candle_complete"] = True
+        out.append(row)
+    return out
+
+
+def _bar_ts_ist(bar: Dict[str, Any]) -> Optional[datetime]:
+    ts = bar.get("timestamp") or bar.get("candle_time") or bar.get("minute_start")
+    if isinstance(ts, str):
+        try:
+            dt = datetime.fromisoformat(ts.replace("Z", "+00:00"))
+            return IST.localize(dt) if dt.tzinfo is None else dt.astimezone(IST)
+        except ValueError:
+            return None
+    if isinstance(ts, datetime):
+        return IST.localize(ts) if ts.tzinfo is None else ts.astimezone(IST)
+    return None
+
+
 def _merge_1m_candles(
     mem_bars: List[Dict[str, Any]],
     db_bars: List[Dict[str, Any]],
     rest_bars: List[Dict[str, Any]],
 ) -> List[Dict[str, Any]]:
-    """Merge 1m bars preserving official individual exchange candle volume (V3 REST / WS I1).
+    """Merge 1m bars. Official I1 / REST OHLC always beat tick-sampled ``ltp_vtt``.
 
-    REST V3 ``minutes/1`` and WS ``i1`` carry exact exchange individual 1m candle volumes;
-    tick-sampled ``ltp_ltq`` bars only fill when official volume is unavailable.
+    Tick bars may contribute volume only when no official volume exists; they never
+    overwrite official open/high/low/close used by C3/C4.
     """
+    from backend.services.kairos.engine import candle_source_of, is_official_complete_candle
+
     merged: Dict[datetime, Dict[str, Any]] = {}
 
     def _ingest(bars: List[Dict[str, Any]], priority: int) -> None:
         for bar in bars or []:
-            ts = bar.get("timestamp")
-            if isinstance(ts, str):
-                try:
-                    dt = datetime.fromisoformat(ts.replace("Z", "+00:00"))
-                    ts = IST.localize(dt) if dt.tzinfo is None else dt.astimezone(IST)
-                except ValueError:
-                    continue
-            elif isinstance(ts, datetime):
-                ts = IST.localize(ts) if ts.tzinfo is None else ts.astimezone(IST)
-            else:
+            ts = _bar_ts_ist(bar)
+            if ts is None:
                 continue
             ms = ts.replace(second=0, microsecond=0)
-            src = str(bar.get("source") or bar.get("candle_source") or "").lower()
-            is_official_vol = priority == 3 or src in ("i1", "ws_i1", "rest_v3")
+            src = candle_source_of(bar)
+            if priority == 3 and not src:
+                src = "rest_v3"
+            tagged = {**bar, "candle_source": src}
+            # Fail-closed: only approved tagged sources are official (never untagged / unknown).
+            official = is_official_complete_candle(tagged)
             existing = merged.get(ms)
             if existing is None:
                 merged[ms] = {
@@ -596,29 +646,52 @@ def _merge_1m_candles(
                     "low": bar.get("low"),
                     "close": bar.get("close"),
                     "volume": bar.get("volume"),
-                    "_official_vol": is_official_vol,
+                    "candle_source": src or "unknown",
+                    "candle_complete": official,
+                    "instrument_key": bar.get("instrument_key") or bar.get("fut_instrument_key"),
+                    "_official": official,
                 }
-            else:
-                # Prefer official exchange volume (REST V3 or WS I1) over tick-sampled ltq.
-                if is_official_vol and bar.get("volume") is not None:
-                    existing["volume"] = bar.get("volume")
-                    existing["_official_vol"] = True
-                elif not existing.get("_official_vol") and bar.get("volume") is not None:
-                    existing["volume"] = bar.get("volume")
-                # Keep freshest OHLC from higher priority or official REST.
-                if is_official_vol or priority >= 2:
-                    existing["open"] = bar.get("open") or existing["open"]
-                    existing["high"] = bar.get("high") or existing["high"]
-                    existing["low"] = bar.get("low") or existing["low"]
-                    existing["close"] = bar.get("close") or existing["close"]
+                continue
+            # Volume: prefer official.
+            if official and bar.get("volume") is not None:
+                existing["volume"] = bar.get("volume")
+            elif not existing.get("_official") and bar.get("volume") is not None:
+                existing["volume"] = bar.get("volume")
+            # OHLC: never let tick overwrite official; always let REST/I1 overwrite tick.
+            if official:
+                existing["open"] = bar.get("open") if bar.get("open") is not None else existing["open"]
+                existing["high"] = bar.get("high") if bar.get("high") is not None else existing["high"]
+                existing["low"] = bar.get("low") if bar.get("low") is not None else existing["low"]
+                existing["close"] = bar.get("close") if bar.get("close") is not None else existing["close"]
+                existing["candle_source"] = src or existing.get("candle_source")
+                existing["candle_complete"] = True
+                existing["_official"] = True
+            elif not existing.get("_official") and priority >= 2:
+                existing["open"] = bar.get("open") or existing["open"]
+                existing["high"] = bar.get("high") or existing["high"]
+                existing["low"] = bar.get("low") or existing["low"]
+                existing["close"] = bar.get("close") or existing["close"]
+                existing["candle_source"] = src or existing.get("candle_source")
 
     _ingest(db_bars, priority=1)
     _ingest(mem_bars, priority=2)
-    _ingest(rest_bars, priority=3)
+    _ingest(_tag_rest_bars(rest_bars), priority=3)
     return [
         {k: v for k, v in merged[m].items() if not k.startswith("_")}
         for m in sorted(merged.keys())
     ]
+
+
+def _has_official_0915(ws_bars: List[Dict[str, Any]], session_date: date) -> bool:
+    from backend.services.kairos.engine import is_official_complete_candle
+
+    for b in ws_bars or []:
+        ts = _bar_ts_ist(b)
+        if ts is None or ts.date() != session_date:
+            continue
+        if ts.hour == 9 and ts.minute == 15 and is_official_complete_candle(b):
+            return True
+    return False
 
 
 def _needs_rest_1m_fallback(
@@ -627,20 +700,22 @@ def _needs_rest_1m_fallback(
     session_date: date,
     now_ist: datetime,
 ) -> bool:
-    """True if market is past 09:16 and WS bars lack the 09:15 bar, official volumes, or recent bars."""
-    if session_date < now_ist.date():
-        return not any(
-            b["timestamp"].hour == 9 and b["timestamp"].minute == 15 for b in ws_bars
-        )
-    if (now_ist.hour, now_ist.minute) < (9, 16):
+    """True when official 09:15 is missing or WS bars are stale — never trust tick OR alone."""
+    if (now_ist.hour, now_ist.minute) < (9, 16) and session_date == now_ist.date():
         return False
-    has_0915 = any(b["timestamp"].hour == 9 and b["timestamp"].minute == 15 for b in ws_bars)
-    if not has_0915:
+    if not _has_official_0915(ws_bars, session_date):
         return True
-    if (now_ist.hour, now_ist.minute) <= (15, 31) and ws_bars:
-        last_ms = ws_bars[-1]["timestamp"]
-        if (now_ist - last_ms) > timedelta(minutes=2, seconds=30):
+    if session_date == now_ist.date() and (now_ist.hour, now_ist.minute) <= (15, 31) and ws_bars:
+        last_ts = None
+        for b in ws_bars:
+            ts = _bar_ts_ist(b)
+            if ts is not None and (last_ts is None or ts > last_ts):
+                last_ts = ts
+        if last_ts is not None and (now_ist - last_ts) > timedelta(minutes=2, seconds=30):
             return True
+    # Always pull REST through the C4 window so 09:16/09:17 are complete.
+    if session_date == now_ist.date() and (now_ist.hour, now_ist.minute) < (9, 20):
+        return True
     return False
 
 
@@ -829,85 +904,161 @@ def freeze_stage2_session(
     trade_date: Optional[date] = None,
     now_ist: Optional[datetime] = None,
     allow_rest_fallback: bool = True,
+    freeze_trigger: str = "scheduled",
 ) -> Dict[str, Any]:
     """Idempotently freeze Stage 2 candidate scanning at 09:45:00 IST.
 
-    - Performs one final evaluation strictly capped at 09:45:00 (09:44 bar close) if not yet frozen.
-    - Persists ``frozen = TRUE``, ``frozen_at``, and ``final_snapshot`` in PostgreSQL.
-    - Never alters already-frozen statuses on repeat calls, restarts, or WS reconnects.
-    - Active PAPER / ACTUAL trades remain monitored.
+    On-time freeze (within grace of 09:45): final official-candle evaluation, then lock.
+    Late / missed freeze (watchdog/recovery): lock immediately **without** retrospective
+    CONFIRMED signals from historical bars.
     """
     ensure_tables()
     now = now_ist or _now_ist()
     now = IST.localize(now) if now.tzinfo is None else now.astimezone(IST)
     td = trade_date or now.date()
 
-    existing_sess = get_stage2_session(td)
-    if existing_sess and existing_sess.get("frozen"):
+    if not try_advisory_lock(PG_LOCK_KAIROS_FREEZE):
+        existing_busy = get_stage2_session(td)
         return {
             "ok": True,
-            "already_frozen": True,
+            "skipped": True,
+            "reason": "freeze already running",
             "trade_date": td.isoformat(),
-            "frozen_at": existing_sess.get("frozen_at"),
-            "session": existing_sess,
+            "session": existing_busy,
         }
 
-    # Run final pre-freeze pass capped strictly at 09:45:00 IST.
-    selected, _sess = ensure_stage2_selection(td)
-    cutoff_dt = IST.localize(
-        datetime(td.year, td.month, td.day, STAGE2_FREEZE_HHMM[0], STAGE2_FREEZE_HHMM[1], 0)
-    )
-    if selected:
-        _evaluate_and_persist_selected(
+    try:
+        existing_sess = get_stage2_session(td)
+        if existing_sess and existing_sess.get("frozen"):
+            return {
+                "ok": True,
+                "already_frozen": True,
+                "trade_date": td.isoformat(),
+                "frozen_at": existing_sess.get("frozen_at"),
+                "session": existing_sess,
+            }
+
+        cutoff_dt = IST.localize(
+            datetime(td.year, td.month, td.day, STAGE2_FREEZE_HHMM[0], STAGE2_FREEZE_HHMM[1], 0)
+        )
+        on_time = now <= (cutoff_dt + timedelta(seconds=FREEZE_ON_TIME_GRACE_SEC))
+        missed = not on_time
+        selected, _sess = ensure_stage2_selection(td)
+
+        if selected:
+            if on_time:
+                # Final live evaluation capped at 09:45 using official candles only.
+                _evaluate_and_persist_selected(
+                    td,
+                    selected,
+                    now_ist=min(now, cutoff_dt),
+                    allow_rest_fallback=allow_rest_fallback,
+                    allow_new_confirmations=True,
+                    evaluated_at=now,
+                )
+            else:
+                # Late recovery: never mint new confirms from afternoon historical data.
+                logger.error(
+                    "kairos MISSED 09:45 freeze detected at %s (trigger=%s) — freezing without retrospective confirms",
+                    now.isoformat(),
+                    freeze_trigger,
+                )
+                _evaluate_and_persist_selected(
+                    td,
+                    selected,
+                    now_ist=min(now, cutoff_dt),
+                    allow_rest_fallback=False,
+                    allow_new_confirmations=False,
+                    evaluated_at=now,
+                )
+
+        final_rows = list_stocks_for_date(td, filtered_only=True, stage2_selected_only=True)
+        snapshot = [
+            {
+                "symbol": r["symbol"],
+                "bias": r["bias"],
+                "stage1_rank": r.get("stage1_rank"),
+                "fut_instrument_key": r.get("fut_instrument_key"),
+                "stage2_state": r.get("stage2_state"),
+                "vol_confirm_status": r.get("vol_confirm_status"),
+                "acceptance_status": r.get("acceptance_status"),
+                "signal_at": r.get("signal_at"),
+                "evaluated_at": r.get("evaluated_at"),
+                "candle_source": r.get("candle_source"),
+                "breakout_level": r.get("breakout_level"),
+                "vwap": r.get("vwap"),
+                "ltp": r.get("ltp"),
+                "stage2_reason": r.get("stage2_reason"),
+            }
+            for r in final_rows
+        ]
+        bull_n = sum(1 for r in final_rows if r.get("bias") == BIAS_BULLISH)
+        bear_n = sum(1 for r in final_rows if r.get("bias") == BIAS_BEARISH)
+
+        freeze_reason = (
+            "DAILY SCAN COMPLETED — FROZEN AT 09:45 AM"
+            if on_time
+            else f"MISSED 09:45 FREEZE — recovered at {now.strftime('%H:%M:%S')} IST via {freeze_trigger}; no retrospective confirmations"
+        )
+        frozen_sess = persist_stage2_freeze(
             td,
-            selected,
-            now_ist=min(now, cutoff_dt),
-            allow_rest_fallback=allow_rest_fallback,
+            frozen_at=now,
+            final_snapshot=snapshot,
+            selected_bullish_count=bull_n,
+            selected_bearish_count=bear_n,
+            freeze_trigger=freeze_trigger,
+            freeze_reason=freeze_reason,
+            freeze_on_time=on_time,
+            missed_freeze=missed,
         )
 
-    final_rows = list_stocks_for_date(td, filtered_only=True, stage2_selected_only=True)
-    snapshot = [
-        {
-            "symbol": r["symbol"],
-            "bias": r["bias"],
-            "stage1_rank": r.get("stage1_rank"),
-            "fut_instrument_key": r.get("fut_instrument_key"),
-            "stage2_state": r.get("stage2_state"),
-            "vol_confirm_status": r.get("vol_confirm_status"),
-            "acceptance_status": r.get("acceptance_status"),
-            "signal_at": r.get("signal_at"),
-            "breakout_level": r.get("breakout_level"),
-            "vwap": r.get("vwap"),
-            "ltp": r.get("ltp"),
-            "stage2_reason": r.get("stage2_reason"),
+        logger.info(
+            "kairos freeze complete trigger=%s on_time=%s frozen_at=%s candidates=%s states=%s",
+            freeze_trigger,
+            on_time,
+            frozen_sess.get("frozen_at"),
+            len(final_rows),
+            {r["symbol"]: r.get("stage2_state") for r in final_rows},
+        )
+        _last_freeze_attempt.update(
+            {
+                "at": now.isoformat(),
+                "ok": True,
+                "trigger": freeze_trigger,
+                "on_time": on_time,
+                "error": None,
+            }
+        )
+
+        try:
+            arm_kairos_ws(trade_date=td)
+        except Exception:
+            logger.debug("kairos WS re-arm after 09:45 freeze skipped", exc_info=True)
+
+        return {
+            "ok": True,
+            "already_frozen": False,
+            "trade_date": td.isoformat(),
+            "frozen_at": frozen_sess.get("frozen_at"),
+            "freeze_on_time": on_time,
+            "missed_freeze": missed,
+            "freeze_trigger": freeze_trigger,
+            "candidates_frozen": len(final_rows),
+            "session": frozen_sess,
         }
-        for r in final_rows
-    ]
-    bull_n = sum(1 for r in final_rows if r.get("bias") == BIAS_BULLISH)
-    bear_n = sum(1 for r in final_rows if r.get("bias") == BIAS_BEARISH)
-
-    frozen_sess = persist_stage2_freeze(
-        td,
-        frozen_at=now,
-        final_snapshot=snapshot,
-        selected_bullish_count=bull_n,
-        selected_bearish_count=bear_n,
-    )
-
-    # Re-arm WS to keep ONLY active trade keys subscribed post-freeze.
-    try:
-        arm_kairos_ws(trade_date=td)
-    except Exception:
-        logger.debug("kairos WS re-arm after 09:45 freeze skipped", exc_info=True)
-
-    return {
-        "ok": True,
-        "already_frozen": False,
-        "trade_date": td.isoformat(),
-        "frozen_at": frozen_sess.get("frozen_at"),
-        "candidates_frozen": len(final_rows),
-        "session": frozen_sess,
-    }
+    except Exception as exc:
+        _last_freeze_attempt.update(
+            {
+                "at": now.isoformat(),
+                "ok": False,
+                "trigger": freeze_trigger,
+                "on_time": None,
+                "error": str(exc),
+            }
+        )
+        raise
+    finally:
+        advisory_unlock(PG_LOCK_KAIROS_FREEZE)
 
 
 def _evaluate_and_persist_selected(
@@ -916,6 +1067,8 @@ def _evaluate_and_persist_selected(
     *,
     now_ist: datetime,
     allow_rest_fallback: bool,
+    allow_new_confirmations: bool = True,
+    evaluated_at: Optional[datetime] = None,
 ) -> Dict[str, Any]:
     """Internal helper: evaluate non-frozen Stage 2 selected candidates and persist states + events."""
     from backend.services.upstox_market_feed import (
@@ -925,6 +1078,7 @@ def _evaluate_and_persist_selected(
 
     missing_syms = [r["symbol"] for r in selected if not r.get("fut_instrument_key")]
     fut_map = resolve_futures_contracts(missing_syms) if missing_syms else {}
+    eval_wall = evaluated_at or _now_ist()
 
     iks: List[str] = []
     ik_by_sym: Dict[str, Optional[str]] = {}
@@ -942,6 +1096,16 @@ def _evaluate_and_persist_selected(
     updates: List[Dict[str, Any]] = []
     rest_fetches = 0
     total_events = 0
+    missing_official_0915 = 0
+    transitions: List[str] = []
+
+    logger.info(
+        "kairos cycle evaluate start date=%s symbols=%s allow_confirms=%s now=%s",
+        td.isoformat(),
+        [r["symbol"] for r in selected],
+        allow_new_confirmations,
+        now_ist.isoformat(),
+    )
 
     for r in selected:
         sym = r["symbol"]
@@ -949,13 +1113,14 @@ def _evaluate_and_persist_selected(
         fm = fut_map.get(sym) or {}
 
         if not ik:
-            # Exclude non-F&O stocks safely without crashing.
             updates.append(
                 {
                     "symbol": sym,
                     "stage2_state": S2_PREOPEN_QUALIFIED,
                     "stage2_reason": "No active NSE_FO futures contract mapped",
                     "stage2_active": False,
+                    "evaluation_status": "NO_FUT_KEY",
+                    "evaluated_at": eval_wall,
                 }
             )
             continue
@@ -973,26 +1138,54 @@ def _evaluate_and_persist_selected(
                     ik, interval="minutes/1", days_back=1, range_end_date=td
                 )
                 if fetched:
-                    rest_bars = fetched
+                    rest_bars = _tag_rest_bars(fetched)
                     rest_fetches += 1
             except Exception:
                 logger.debug("kairos REST 1m fallback failed %s (%s)", sym, ik, exc_info=True)
 
         all_bars = _merge_1m_candles(ws_mem, ws_db, rest_bars)
+        if not _has_official_0915(all_bars, td):
+            missing_official_0915 += 1
         snap = get_ws_live_snapshot(ik)
+
+        # Stamp instrument key on bars so wrong-contract candles cannot drive C3/C4.
+        keyed_bars: List[Dict[str, Any]] = []
+        for b in all_bars:
+            row = dict(b)
+            row.setdefault("instrument_key", ik)
+            row.setdefault("fut_instrument_key", ik)
+            keyed_bars.append(row)
 
         ev = evaluate_stage2(
             r["bias"],
-            all_bars,
+            keyed_bars,
             session_date=td,
             now_ist=now_ist,
             live_snapshot=snap,
             existing_state=r,
             frozen=False,
+            allow_new_confirmations=allow_new_confirmations,
+            evaluated_at=eval_wall,
+            expected_instrument_key=ik,
+            allow_untagged_fixture=False,
         )
         events = ev.pop("events", [])
         if events:
             total_events += record_stage2_events(td, sym, events)
+            for e in events:
+                transitions.append(f"{sym}:{e.get('prev_state')}->{e.get('new_state')}")
+
+        logger.info(
+            "kairos eval %s bias=%s src=%s complete=%s c3=%s c4=%s state=%s rest=%s",
+            sym,
+            r.get("bias"),
+            ev.get("candle_source"),
+            ev.get("candle_complete"),
+            ev.get("confirmation_3"),
+            ev.get("confirmation_4"),
+            ev.get("stage2_state"),
+            bool(rest_bars),
+        )
 
         ltp_val = None
         ltp_at = None
@@ -1019,10 +1212,20 @@ def _evaluate_and_persist_selected(
         )
 
     update_stock_live_states(td, updates)
+    logger.info(
+        "kairos cycle evaluate end evaluated=%s rest_fallbacks=%s missing_0915=%s events=%s transitions=%s",
+        len(updates),
+        rest_fetches,
+        missing_official_0915,
+        total_events,
+        transitions,
+    )
     return {
         "evaluated": len(updates),
         "rest_fallbacks": rest_fetches,
         "events_recorded": total_events,
+        "missing_official_0915": missing_official_0915,
+        "transitions": transitions,
     }
 
 
@@ -1038,24 +1241,50 @@ def run_1m_cycle(
       - At/after 09:45:00 IST, Stage 2 freezes automatically and candidate scanning stops.
       - Active PAPER and ACTUAL trades ALWAYS continue receiving completed-bar EMA5/EMA9
         updates and intrabar stop monitoring even after the 09:45 freeze!
+
+    Never places automated broker orders. Observation-only mode
+    (``KAIROS_OBSERVATION_ONLY``) does not change C1–C4 results; it only gates
+    any future automatic order path via ``kairos_auto_broker_orders_enabled()``.
     """
+    if kairos_auto_broker_orders_enabled():
+        # No automatic order placement is implemented in this cycle. Keep the
+        # guard so a future path cannot silently bypass observation mode.
+        logger.warning(
+            "kairos: KAIROS_AUTO_BROKER_ORDERS enabled but run_1m_cycle has no auto-order path"
+        )
+
     ensure_tables()
     if not _cycle_lock.acquire(blocking=False):
         return {"ok": True, "skipped": True, "reason": "cycle already running"}
+    got_pg = try_advisory_lock(PG_LOCK_KAIROS_1M_CYCLE)
+    if not got_pg:
+        _cycle_lock.release()
+        return {"ok": True, "skipped": True, "reason": "cycle lock held by another worker"}
 
     now = now_ist or _now_ist()
     now = IST.localize(now) if now.tzinfo is None else now.astimezone(IST)
     td = trade_date or now.date()
+    started = _now_ist()
 
     try:
         selected, session = ensure_stage2_selection(td)
         already_frozen = bool(session and session.get("frozen"))
+        bull_n = sum(1 for r in selected if r.get("bias") == BIAS_BULLISH)
+        bear_n = sum(1 for r in selected if r.get("bias") == BIAS_BEARISH)
+        logger.info(
+            "kairos 1m cycle start date=%s frozen=%s bull=%s bear=%s at=%s",
+            td.isoformat(),
+            already_frozen,
+            bull_n,
+            bear_n,
+            now.isoformat(),
+        )
 
-        # Backend 09:45:00 IST cutoff enforcement (cannot be bypassed by refresh / WS reconnect).
         if already_frozen:
             trade_info = run_active_trades_1m_update(
                 td, now_ist=now, allow_rest_fallback=allow_rest_fallback
             )
+            ended = _now_ist()
             info = {
                 "ok": True,
                 "trade_date": td.isoformat(),
@@ -1064,6 +1293,10 @@ def run_1m_cycle(
                 "evaluated": 0,
                 "active_trades": trade_info,
                 "at": now.isoformat(),
+                "started_at": started.isoformat(),
+                "ended_at": ended.isoformat(),
+                "duration_ms": int((ended - started).total_seconds() * 1000),
+                "status": "FROZEN_TRADE_MONITOR",
                 "error": None,
             }
             _last_cycle.update(info)
@@ -1071,47 +1304,66 @@ def run_1m_cycle(
 
         if _is_at_or_past_freeze_cutoff(td, now):
             freeze_res = freeze_stage2_session(
-                trade_date=td, now_ist=now, allow_rest_fallback=allow_rest_fallback
+                trade_date=td,
+                now_ist=now,
+                allow_rest_fallback=allow_rest_fallback,
+                freeze_trigger=freeze_trigger_hint(),
             )
             trade_info = run_active_trades_1m_update(
                 td, now_ist=now, allow_rest_fallback=allow_rest_fallback
             )
+            ended = _now_ist()
             info = {
                 "ok": True,
                 "trade_date": td.isoformat(),
                 "frozen": True,
                 "just_froze": not freeze_res.get("already_frozen"),
+                "freeze_on_time": freeze_res.get("freeze_on_time"),
                 "frozen_at": freeze_res.get("frozen_at"),
                 "evaluated": freeze_res.get("candidates_frozen", 0),
                 "active_trades": trade_info,
                 "at": now.isoformat(),
+                "started_at": started.isoformat(),
+                "ended_at": ended.isoformat(),
+                "duration_ms": int((ended - started).total_seconds() * 1000),
+                "status": "FREEZE",
                 "error": None,
             }
             _last_cycle.update(info)
             return info
 
         if not selected:
+            ended = _now_ist()
             info = {
                 "ok": True,
                 "trade_date": td.isoformat(),
                 "frozen": False,
                 "evaluated": 0,
                 "at": now.isoformat(),
+                "started_at": started.isoformat(),
+                "ended_at": ended.isoformat(),
+                "duration_ms": int((ended - started).total_seconds() * 1000),
+                "status": "NO_SELECTION",
                 "error": None,
             }
             _last_cycle.update(info)
             return info
 
         eval_res = _evaluate_and_persist_selected(
-            td, selected, now_ist=now, allow_rest_fallback=allow_rest_fallback
+            td,
+            selected,
+            now_ist=now,
+            allow_rest_fallback=allow_rest_fallback,
+            allow_new_confirmations=True,
+            evaluated_at=started,
         )
-        # After Confirmation 3 evaluation, refill empty top-6 slots from Stage 1 reserve.
         replenish_res = replenish_stage2_slots(
             td, now_ist=now, allow_rest_fallback=allow_rest_fallback
         )
         trade_info = run_active_trades_1m_update(
             td, now_ist=now, allow_rest_fallback=allow_rest_fallback
         )
+        ended = _now_ist()
         info = {
             "ok": True,
             "trade_date": td.isoformat(),
@@ -1120,17 +1372,45 @@ def run_1m_cycle(
             "promoted": replenish_res.get("promoted", 0),
             "active_trades": trade_info,
             "at": now.isoformat(),
+            "started_at": started.isoformat(),
+            "ended_at": ended.isoformat(),
+            "duration_ms": int((ended - started).total_seconds() * 1000),
+            "status": "EVALUATED",
             "error": None,
         }
         _last_cycle.update(info)
+        logger.info(
+            "kairos 1m cycle end ok duration_ms=%s evaluated=%s",
+            info["duration_ms"],
+            info.get("evaluated"),
+        )
         return info
     except Exception as exc:
         logger.exception("kairos run_1m_cycle failed")
-        info = {"ok": False, "error": str(exc)[:300], "at": now.isoformat()}
+        ended = _now_ist()
+        info = {
+            "ok": False,
+            "error": str(exc)[:300],
+            "at": now.isoformat(),
+            "started_at": started.isoformat(),
+            "ended_at": ended.isoformat(),
+            "duration_ms": int((ended - started).total_seconds() * 1000),
+            "status": "ERROR",
+        }
         _last_cycle.update(info)
         return info
     finally:
+        advisory_unlock(PG_LOCK_KAIROS_1M_CYCLE)
         _cycle_lock.release()
+
+
+_freeze_trigger_hint = threading.local()
+
+
+def freeze_trigger_hint(value: Optional[str] = None) -> str:
+    if value is not None:
+        _freeze_trigger_hint.value = value
+    return getattr(_freeze_trigger_hint, "value", "cycle_cutoff")
 
 
 # ---------------------------------------------------------------------------
@@ -1390,6 +1670,7 @@ def _stage2_sort_key(x: Dict[str, Any]) -> Tuple[int, int, int, int, str]:
         S2_CONFIRMED_SELL: 0,
         S2_WAITING_FOR_CONFIRMATION_4: 1,
         S2_OPENING_CANDLE_QUALIFIED: 1,
+        S2_DATA_INCOMPLETE: 2,
         S2_PREOPEN_QUALIFIED: 2,
         S2_DROPPED_CONFIRMATION_4: 3,
         S2_FROZEN: 3,
@@ -1413,14 +1694,19 @@ def get_live_payload(*, trade_date: Optional[date] = None) -> Dict[str, Any]:
     selected, session = ensure_stage2_selection(td)
     latest_td = get_latest_trade_date()
 
-    # Enforce 09:45 freeze lazily on read too if scheduler was stopped/restarted past 09:45.
+    # Watchdog: if past 09:45 and still unfrozen, recover freeze WITHOUT retrospective confirms.
     if selected and session and not session.get("frozen") and _is_at_or_past_freeze_cutoff(td, now):
         try:
-            freeze_res = freeze_stage2_session(trade_date=td, now_ist=now, allow_rest_fallback=True)
+            freeze_res = freeze_stage2_session(
+                trade_date=td,
+                now_ist=now,
+                allow_rest_fallback=False,
+                freeze_trigger="watchdog_live",
+            )
             session = freeze_res.get("session") or session
             selected = list_stocks_for_date(td, filtered_only=True, stage2_selected_only=True)
         except Exception:
-            logger.debug("kairos lazy 09:45 freeze failed", exc_info=True)
+            logger.exception("kairos lazy/watchdog 09:45 freeze failed")
 
     is_frozen = bool(session and session.get("frozen"))
 
@@ -1527,9 +1813,22 @@ def get_live_payload(*, trade_date: Optional[date] = None) -> Dict[str, Any]:
             "stage1_total_bearish": stage1_bear_total,
             "frozen": is_frozen,
             "frozen_at": session.get("frozen_at") if session else None,
+            "freeze_trigger": session.get("freeze_trigger") if session else None,
+            "freeze_reason": session.get("freeze_reason") if session else None,
+            "freeze_on_time": session.get("freeze_on_time") if session else None,
+            "missed_freeze": session.get("missed_freeze") if session else None,
             "freeze_cutoff_hhmm": f"{STAGE2_FREEZE_HHMM[0]:02d}:{STAGE2_FREEZE_HHMM[1]:02d}",
-            "banner": "DAILY SCAN COMPLETED – FROZEN AT 09:45 AM" if is_frozen else None,
+            "banner": (
+                None
+                if not is_frozen
+                else (
+                    "DAILY SCAN COMPLETED – FROZEN AT 09:45 AM"
+                    if session and session.get("freeze_on_time") is not False
+                    else "STAGE 2 FROZEN LATE — NO RETROSPECTIVE SIGNALS"
+                )
+            ),
         },
+        "ops": build_ops_status(trade_date=td, session=session, ws_diag=ws_diag),
         "active_trades": active_trades,
         "trades": trades,
         "counts": {
@@ -1564,16 +1863,109 @@ def get_live_payload(*, trade_date: Optional[date] = None) -> Dict[str, Any]:
     }
 
 
+def build_ops_status(
+    *,
+    trade_date: Optional[date] = None,
+    session: Optional[Dict[str, Any]] = None,
+    ws_diag: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Compact operational health for the KAIROS dashboard /status payload."""
+    from backend.services.kairos.scheduler import get_scheduler_health
+
+    td = trade_date or _today_ist()
+    sess = session if session is not None else get_stage2_session(td)
+    ws = ws_diag or {}
+    sched = get_scheduler_health()
+    last = dict(_last_cycle)
+    thread_alive = bool(ws.get("thread_alive"))
+    last_cycle_at = last.get("ended_at") or last.get("at")
+    feed = "DISCONNECTED"
+    if thread_alive:
+        feed = "HEALTHY"
+        # Stale cycle during market hours → delayed.
+        try:
+            if last_cycle_at and _is_at_or_past_freeze_cutoff(td, _now_ist()) is False:
+                lc = datetime.fromisoformat(str(last_cycle_at).replace("Z", "+00:00"))
+                if lc.tzinfo is None:
+                    lc = IST.localize(lc)
+                if (_now_ist() - lc.astimezone(IST)) > timedelta(minutes=3):
+                    feed = "DELAYED"
+        except Exception:
+            pass
+    elif last_cycle_at:
+        feed = "DELAYED"
+
+    scanner = "STOPPED"
+    if sched.get("scheduler_running"):
+        scanner = "RUNNING"
+        if last.get("ok") is False:
+            scanner = "ERROR"
+    elif sched.get("start_error"):
+        scanner = "ERROR"
+
+    freeze_status = "PENDING"
+    if sess and sess.get("frozen"):
+        freeze_status = "ON_TIME" if sess.get("freeze_on_time") is not False else "LATE"
+    elif _is_at_or_past_freeze_cutoff(td, _now_ist()):
+        freeze_status = "MISSED"
+
+    from backend.services.kairos.version import build_version_info
+
+    ver = build_version_info()
+    return {
+        "scanner": scanner,
+        "scheduler_running": bool(sched.get("scheduler_running")),
+        "scheduler_start_error": sched.get("start_error"),
+        "last_successful_cycle_at": last_cycle_at if last.get("ok") else None,
+        "last_cycle_at": last_cycle_at,
+        "last_cycle_duration_ms": last.get("duration_ms"),
+        "last_cycle_status": last.get("status"),
+        "last_error": last.get("error") or sched.get("start_error") or _last_freeze_attempt.get("error"),
+        "next_scheduled_cycle": sched.get("next_1m_cycle"),
+        "freeze_job_status": {
+            "status": freeze_status,
+            "next_run": sched.get("next_freeze"),
+            "last_attempt": dict(_last_freeze_attempt),
+            "frozen": bool(sess and sess.get("frozen")),
+            "frozen_at": sess.get("frozen_at") if sess else None,
+            "freeze_on_time": sess.get("freeze_on_time") if sess else None,
+            "missed_freeze": sess.get("missed_freeze") if sess else None,
+            "freeze_trigger": sess.get("freeze_trigger") if sess else None,
+        },
+        "market_data_feed": feed,
+        "ws_thread_alive": thread_alive,
+        "server_time": _now_ist().isoformat(),
+        "app_commit": ver["app_commit"],
+        "strategy_version": ver["strategy_version"],
+        "observation_only": ver["observation_only"],
+        "execution_mode": ver["execution_mode"],
+        "auto_broker_orders": ver["auto_broker_orders"],
+        "version": ver,
+    }
+
+
 def get_status() -> Dict[str, Any]:
     from backend.services.upstox_market_feed import feed_status
 
     td = _today_ist()
+    ws = feed_status()
+    sess = get_stage2_session(td)
+    ops = build_ops_status(trade_date=td, session=sess, ws_diag=ws)
     return {
         "ok": True,
-        "ws": feed_status(),
-        "stage2_session": get_stage2_session(td),
+        "ws": ws,
+        "stage2_session": sess,
         "last_arm": dict(_last_ws_arm),
         "last_cycle": dict(_last_cycle),
+        "last_freeze_attempt": dict(_last_freeze_attempt),
+        "ops": ops,
+        "scheduler_running": ops["scheduler_running"],
+        "last_successful_cycle_at": ops["last_successful_cycle_at"],
+        "last_cycle_duration": ops["last_cycle_duration_ms"],
+        "last_cycle_status": ops["last_cycle_status"],
+        "last_error": ops["last_error"],
+        "next_scheduled_cycle": ops["next_scheduled_cycle"],
+        "freeze_job_status": ops["freeze_job_status"],
         "server_time": _now_ist().isoformat(),
     }
 

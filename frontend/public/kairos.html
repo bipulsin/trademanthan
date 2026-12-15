@@ -61,12 +61,45 @@
           </button>
         </nav>
 
-        <!-- Prominent 09:45 AM Daily Freeze Banner -->
+        <!-- Compact operational health (scanner / feed / freeze) -->
+        <div id="krOpsBar" class="kr-ops-bar" aria-live="polite">
+          <span class="kr-ops-item" title="Deployed app commit">
+            <span class="kr-ops-label">Build</span>
+            <span class="kr-ops-val" id="krOpsBuild">—</span>
+          </span>
+          <span class="kr-ops-item" title="KAIROS strategy version">
+            <span class="kr-ops-label">Strategy</span>
+            <span class="kr-ops-val" id="krOpsStrategy">—</span>
+          </span>
+          <span class="kr-ops-item" title="Observation-only vs live auto-execution">
+            <span class="kr-ops-label">Mode</span>
+            <span class="kr-ops-val" id="krOpsMode">—</span>
+          </span>
+          <span class="kr-ops-item" title="Stage 2 scheduler">
+            <span class="kr-ops-label">Scanner</span>
+            <span class="kr-ops-val" id="krOpsScanner">—</span>
+          </span>
+          <span class="kr-ops-item" title="Last successful evaluation cycle">
+            <span class="kr-ops-label">Last eval</span>
+            <span class="kr-ops-val" id="krOpsLastEval">—</span>
+          </span>
+          <span class="kr-ops-item" title="Market data feed">
+            <span class="kr-ops-label">Feed</span>
+            <span class="kr-ops-val" id="krOpsFeed">—</span>
+          </span>
+          <span class="kr-ops-item" title="09:45 freeze">
+            <span class="kr-ops-label">Freeze</span>
+            <span class="kr-ops-val" id="krOpsFreeze">—</span>
+          </span>
+          <span class="kr-ops-warn" id="krOpsWarn" hidden></span>
+        </div>
+
+        <!-- Prominent Daily Freeze Banner (title reflects on-time vs late) -->
         <div id="krFreezeBanner" class="kr-freeze-banner" hidden>
           <div class="kr-freeze-left">
             <i class="fas fa-snowflake" aria-hidden="true"></i>
             <div>
-              <div class="kr-freeze-title">DAILY SCAN COMPLETED – FROZEN AT 09:45 AM</div>
+              <div class="kr-freeze-title" id="krFreezeTitle">DAILY SCAN COMPLETED – FROZEN AT 09:45 AM</div>
               <div class="kr-freeze-sub" id="krFreezeSub">Final candidate statuses locked. No new signals or replacements will be generated today.</div>
             </div>
           </div>

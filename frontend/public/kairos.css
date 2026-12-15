@@ -640,6 +640,57 @@ body.kr-page .right-panel {
 }
 
 /* --- Stage 2 Enhancements: Freeze Banner, Limit Pill, Active Trade Monitor & Detail Drawer --- */
+.kr-ops-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.65rem 1.1rem;
+  padding: 0.45rem 0.75rem;
+  margin-bottom: 0.75rem;
+  border-radius: 10px;
+  background: rgba(15, 23, 42, 0.55);
+  border: 1px solid rgba(148, 163, 184, 0.25);
+  font-size: 0.78rem;
+}
+
+.kr-ops-bar.is-unhealthy {
+  border-color: rgba(248, 113, 113, 0.55);
+  background: rgba(127, 29, 29, 0.22);
+}
+
+.kr-ops-item {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 0.35rem;
+}
+
+.kr-ops-label {
+  color: var(--kr-muted);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  font-size: 0.68rem;
+}
+
+.kr-ops-val {
+  font-family: var(--kr-font-mono);
+  font-weight: 700;
+  color: var(--kr-text);
+}
+
+.kr-ops-val.is-ok {
+  color: #6ee7b7;
+}
+
+.kr-ops-val.is-bad {
+  color: #fca5a5;
+}
+
+.kr-ops-warn {
+  flex: 1 1 100%;
+  color: #fecaca;
+  font-size: 0.75rem;
+}
+
 .kr-freeze-banner {
   display: flex;
   flex-wrap: wrap;

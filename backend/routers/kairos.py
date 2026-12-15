@@ -246,7 +246,11 @@ def place_chart_order(
     body: KairosChartOrderBody,
     _user: User = Depends(_auth_user),
 ) -> Dict[str, Any]:
-    """Place a manual Upstox order initiated from the Kairos OpenAlgo Chart modal."""
+    """Place a manual Upstox order initiated from the Kairos OpenAlgo Chart modal.
+
+    Operator-initiated only. Observation-only mode does not block this endpoint
+    (manual execution remains allowed); Stage 2 never auto-calls it.
+    """
     from backend.config import settings
     from backend.services.chart_instrument_resolver import resolve_chart_instrument
     from backend.services.upstox_service import UpstoxService

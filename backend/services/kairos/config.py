@@ -2,8 +2,33 @@
 
 from __future__ import annotations
 
+import os
+
 STRATEGY_KEY = "kairos"
 PRIORITY_PROVIDER_NAME = "kairos"
+
+# Immutable strategy identity for ops / rollback (C1–C4 rules unchanged by remediation).
+KAIROS_STRATEGY_VERSION = "stage2-c4-v1.1-official-candles"
+
+# Observation-only rollout: evaluate + audit + exit-monitor; never auto-place broker orders.
+# Manual chart orders and manual trade tracking remain available (operator-initiated).
+# Default TRUE for controlled production observation phase.
+def _env_bool(name: str, default: bool) -> bool:
+    raw = (os.getenv(name) or "").strip().lower()
+    if not raw:
+        return default
+    return raw in ("1", "true", "yes", "on")
+
+
+def kairos_observation_only() -> bool:
+    return _env_bool("KAIROS_OBSERVATION_ONLY", True)
+
+
+def kairos_auto_broker_orders_enabled() -> bool:
+    """Automatic signal→broker order placement. Always gated; observation mode forces off."""
+    if kairos_observation_only():
+        return False
+    return _env_bool("KAIROS_AUTO_BROKER_ORDERS", False)
 
 # Stage 1 pre-open CSV qualification thresholds (DO NOT MODIFY).
 MIN_BID_ASK_QTY = 1000.0
@@ -33,6 +58,7 @@ S2_CONFIRMED_BUY = "CONFIRMED_BUY"
 S2_CONFIRMED_SELL = "CONFIRMED_SELL"
 S2_DROPPED_CONFIRMATION_3 = "DROPPED_CONFIRMATION_3"
 S2_DROPPED_CONFIRMATION_4 = "DROPPED_CONFIRMATION_4"
+S2_DATA_INCOMPLETE = "DATA_INCOMPLETE"
 S2_FROZEN = "FROZEN"
 
 # Legacy Stage 2 state aliases (map to new behaviour; kept for older rows / tests).
@@ -48,6 +74,7 @@ S2_AWAITING_STATES = frozenset(
         S2_PREOPEN_QUALIFIED,
         S2_OPENING_CANDLE_QUALIFIED,
         S2_WAITING_FOR_CONFIRMATION_4,
+        S2_DATA_INCOMPLETE,
     }
 )
 S2_TERMINAL_REJECT_STATES = frozenset(
@@ -61,10 +88,43 @@ S2_ACTIVE_SLOT_STATES = frozenset(
         S2_PREOPEN_QUALIFIED,
         S2_OPENING_CANDLE_QUALIFIED,
         S2_WAITING_FOR_CONFIRMATION_4,
+        S2_DATA_INCOMPLETE,
         S2_CONFIRMED_BUY,
         S2_CONFIRMED_SELL,
     }
 )
+
+# Official complete 1m candle sources eligible for C3/C4 (never tick-sampled).
+OFFICIAL_CANDLE_SOURCES = frozenset(
+    {
+        "i1",
+        "ws_i1",
+        "rest_v3",
+        "rest_v2",
+        "rest",
+        "official",
+        "upstox_rest",
+        "upstox_i1",
+    }
+)
+# Explicitly rejected for C3/C4 OHLC decisions.
+TICK_SAMPLED_CANDLE_SOURCES = frozenset(
+    {
+        "ltp_vtt",
+        "ltp_ltq",
+        "ltq",
+        "vtt",
+        "tick",
+        "sampled",
+        "tick_sampled",
+    }
+)
+
+# Freeze watchdog: scheduled freeze is "on time" within this many seconds of 09:45:00.
+FREEZE_ON_TIME_GRACE_SEC = 90
+# Postgres advisory lock keys for multi-worker cycle / freeze guards.
+PG_LOCK_KAIROS_1M_CYCLE = 81452001
+PG_LOCK_KAIROS_FREEZE = 81452002
 
 # Opening candle strength (quality indicator only — NOT a mandatory confirmation).
 OPEN_STRENGTH_NONE = "NONE"

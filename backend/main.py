@@ -354,9 +354,30 @@ async def lifespan(app: FastAPI):
             logger.info("Starting TWCTO Kairos scheduler (09:14 priority WS arm, 1m momentum ticks)...")
             start_kairos_scheduler()
             logger.info("✅ TWCTO Kairos scheduler: STARTED")
+            try:
+                from backend.services.kairos.scheduler import get_scheduler_health
+
+                _kh = get_scheduler_health()
+                if not _kh.get("scheduler_running"):
+                    logger.error(
+                        "❌ CRITICAL: Kairos scheduler reported not running after start: %s",
+                        _kh,
+                    )
+            except Exception:
+                pass
         except Exception as e:
-            logger.error(f"❌ TWCTO Kairos scheduler: FAILED - {e}", exc_info=True)
-            logger.warning("⚠️ Continuing without TWCTO Kairos scheduler")
+            logger.error(f"❌ CRITICAL: TWCTO Kairos scheduler FAILED - {e}", exc_info=True)
+            logger.error(
+                "❌ KAIROS Stage 2 live evaluation is NOT operational until scheduler starts successfully"
+            )
+            # Do not pretend Kairos is healthy; status/ops endpoints expose start_error.
+            try:
+                from backend.services.kairos import scheduler as _kairos_sched
+
+                _kairos_sched._scheduler_meta["start_error"] = str(e)
+                _kairos_sched._scheduler_meta["scheduler_running"] = False
+            except Exception:
+                pass
 
         # Iron Condor: run DDL + instrument-key warm once per worker before traffic (avoids ~minute first picker load)
         try:

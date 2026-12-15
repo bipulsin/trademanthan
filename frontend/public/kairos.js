@@ -160,7 +160,9 @@
       return '<span class="kr-stage invalid">DROPPED C3</span>';
     if (st === "DROPPED_CONFIRMATION_4" || st === "FAILED_BREAKOUT")
       return '<span class="kr-stage failed">DROPPED C4</span>';
-    if (st === "FROZEN") return '<span class="kr-stage watching" title="Daily scan frozen at 09:45 AM">FROZEN</span>';
+    if (st === "DATA_INCOMPLETE")
+      return '<span class="kr-stage failed" title="Official candle data incomplete / delayed">DATA INCOMPLETE</span>';
+    if (st === "FROZEN") return '<span class="kr-stage watching" title="Daily scan frozen">FROZEN</span>';
     return '<span class="kr-stage watching">' + esc(st) + "</span>";
   }
 
@@ -305,7 +307,8 @@
       '<div class="kr-detail-kv"><span>EMA5 / EMA9</span><strong>' + num(r.ema_5, 2) + " / " + num(r.ema_9, 2) + "</strong></div>" +
       '<div class="kr-detail-kv"><span>Confirmation 3 / 4</span><strong>' + confChipHtml(r.confirmation_3, "Confirmation 3") + " " + confChipHtml(r.confirmation_4, "Confirmation 4") + "</strong></div>" +
       '<div class="kr-detail-kv"><span>Current 1m Volume</span><strong>' + intNum(r.current_1m_volume) + volNote + "</strong></div>" +
-      '<div class="kr-detail-kv"><span>Signal Timestamp (IST)</span><strong>' + formatIstTime(r.signal_at, true) + (r.promoted_at ? " · Promoted " + formatIstTime(r.promoted_at, true) : "") + "</strong></div>" +
+      '<div class="kr-detail-kv"><span>Signal candle time (IST)</span><strong>' + formatIstTime(r.signal_at, true) + (r.signal_late ? ' <span class="kr-chip kr-chip-hold" title="Evaluated later than candle close">LATE EVAL</span>' : "") + "</strong></div>" +
+      '<div class="kr-detail-kv"><span>Evaluated at (IST)</span><strong>' + formatIstTime(r.evaluated_at, true) + (r.candle_source ? " · src " + esc(r.candle_source) : "") + "</strong></div>" +
       "</div>" +
       (r.stage2_reason ? '<div class="kr-detail-reason">' + esc(r.stage2_reason) + "</div>" : "") +
       '<div class="kr-events-list">' + eventsHtml + "</div>" +
@@ -338,10 +341,13 @@
           ? "kr-row-strongest"
           : "";
         var sigTime = r.signal_at
-          ? formatIstTime(r.signal_at, false)
+          ? formatIstTime(r.signal_at, false) + (r.signal_late ? "*" : "")
           : r.promoted
           ? "↑ " + formatIstTime(r.promoted_at, false)
           : "—";
+        if (r.signal_at && r.signal_late) {
+          sigTime = '<span title="Candle time; evaluated later at ' + esc(formatIstTime(r.evaluated_at, true)) + '">' + sigTime + "</span>";
+        }
 
         var mainRow =
           '<tr' + (rowCls ? ' class="' + rowCls + '"' : "") + ">" +
@@ -379,6 +385,71 @@
     return null;
   }
 
+  function renderOpsBar(data) {
+    var ops = (data && data.ops) || {};
+    var buildEl = document.getElementById("krOpsBuild");
+    var strategyEl = document.getElementById("krOpsStrategy");
+    var modeEl = document.getElementById("krOpsMode");
+    var scannerEl = document.getElementById("krOpsScanner");
+    var lastEl = document.getElementById("krOpsLastEval");
+    var feedEl = document.getElementById("krOpsFeed");
+    var freezeEl = document.getElementById("krOpsFreeze");
+    var warnEl = document.getElementById("krOpsWarn");
+    var bar = document.getElementById("krOpsBar");
+    if (!scannerEl) return;
+
+    if (buildEl) {
+      buildEl.textContent = String(ops.app_commit || (ops.version && ops.version.app_commit) || "—");
+    }
+    if (strategyEl) {
+      var sv = String(ops.strategy_version || (ops.version && ops.version.strategy_version) || "—");
+      strategyEl.textContent = sv.length > 28 ? sv.slice(0, 26) + "…" : sv;
+      strategyEl.title = sv;
+    }
+    if (modeEl) {
+      var mode = String(ops.execution_mode || (ops.observation_only === false ? "LIVE" : "OBSERVATION")).toUpperCase();
+      modeEl.textContent = mode;
+      modeEl.className = "kr-ops-val" + (mode === "OBSERVATION" ? " is-ok" : "");
+    }
+
+    var scanner = String(ops.scanner || "—").toUpperCase();
+    scannerEl.textContent = scanner;
+    scannerEl.className = "kr-ops-val" + (scanner === "RUNNING" ? " is-ok" : scanner === "ERROR" || scanner === "STOPPED" ? " is-bad" : "");
+
+    lastEl.textContent = ops.last_successful_cycle_at
+      ? formatIstTime(ops.last_successful_cycle_at, true)
+      : ops.last_cycle_at
+      ? formatIstTime(ops.last_cycle_at, true)
+      : "—";
+
+    var feed = String(ops.market_data_feed || "—").toUpperCase();
+    feedEl.textContent = feed;
+    feedEl.className = "kr-ops-val" + (feed === "HEALTHY" ? " is-ok" : feed === "DISCONNECTED" || feed === "DELAYED" ? " is-bad" : "");
+
+    var fz = (ops.freeze_job_status && ops.freeze_job_status.status) || "—";
+    freezeEl.textContent = fz;
+    freezeEl.className = "kr-ops-val" + (fz === "LATE" || fz === "MISSED" ? " is-bad" : fz === "ON_TIME" ? " is-ok" : "");
+
+    var warns = [];
+    if (scanner === "STOPPED" || scanner === "ERROR") {
+      warns.push("Stage 2 scanner is not running — live C3/C4 will not advance");
+    }
+    if (ops.last_error) warns.push(String(ops.last_error).slice(0, 120));
+    if (fz === "MISSED" || fz === "LATE") warns.push("09:45 freeze missed or late");
+    if (warnEl) {
+      if (warns.length) {
+        warnEl.hidden = false;
+        warnEl.textContent = warns.join(" · ");
+      } else {
+        warnEl.hidden = true;
+        warnEl.textContent = "";
+      }
+    }
+    if (bar) {
+      bar.classList.toggle("is-unhealthy", scanner === "STOPPED" || scanner === "ERROR" || feed === "DISCONNECTED");
+    }
+  }
+
   function renderPayload(data) {
     state.payload = data;
     var bull = (data && data.bullish) || [];
@@ -396,17 +467,32 @@
       dateShort.textContent = parts.length === 3 ? parts[2] + "/" + parts[1] : td;
     }
 
-    // Prominent 09:45 AM Daily Freeze Banner
+    // Freeze banner — title reflects on-time vs late freeze (never imply 09:45 if late).
     var fzBanner = document.getElementById("krFreezeBanner");
     var fzSub = document.getElementById("krFreezeSub");
+    var fzTitle = document.getElementById("krFreezeTitle");
     if (fzBanner) {
       fzBanner.hidden = !isFrozen;
-      if (isFrozen && fzSub) {
-        var fzTime = sess.frozen_at ? formatIstTime(sess.frozen_at, true) + " IST" : "09:45:00 IST";
-        fzSub.textContent =
-          "Frozen at " + fzTime + ". Candidate scanning stopped & final statuses locked. Active trade exit monitoring continues.";
+      if (isFrozen) {
+        var onTime = sess.freeze_on_time !== false && !sess.missed_freeze;
+        if (fzTitle) {
+          fzTitle.textContent = onTime
+            ? sess.banner || "DAILY SCAN COMPLETED – FROZEN AT 09:45 AM"
+            : sess.banner || "STAGE 2 FROZEN LATE — NO RETROSPECTIVE SIGNALS";
+        }
+        if (fzSub) {
+          var fzTime = sess.frozen_at ? formatIstTime(sess.frozen_at, true) + " IST" : "—";
+          var trig = sess.freeze_trigger ? " · trigger " + sess.freeze_trigger : "";
+          fzSub.textContent =
+            "Frozen at " +
+            fzTime +
+            trig +
+            ". Candidate scanning stopped & final statuses locked. Active trade exit monitoring continues.";
+        }
       }
     }
+
+    renderOpsBar(data);
 
     // Selected candidate counts (e.g. Bullish 6/6, Bearish 4/6)
     var bullBadge = document.getElementById("krBullBadgeCount");

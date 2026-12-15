@@ -65,6 +65,7 @@ def _ist(d: date, hh: int, mm: int, ss: int = 0) -> datetime:
 
 
 def _bar(d: date, hh: int, mm: int, o: float, h: float, l: float, c: float, v: Optional[float] = 1000.0) -> Dict[str, Any]:
+    """Synthetic official bar for unit tests — always tagged ``rest_v3`` (production fail-closed)."""
     return {
         "timestamp": _ist(d, hh, mm, 0).isoformat(),
         "open": o,
@@ -72,6 +73,8 @@ def _bar(d: date, hh: int, mm: int, o: float, h: float, l: float, c: float, v: O
         "low": l,
         "close": c,
         "volume": v,
+        "candle_source": "rest_v3",
+        "candle_complete": True,
     }
 
 
@@ -486,6 +489,17 @@ def test_select_top_six_and_rank_reserve_pool():
 # Historical scenario reporting (10 Dec fixture + optional 11 Dec)
 # ---------------------------------------------------------------------------
 
+def _tag_fixture_bars(bars: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Historical JSON fixtures predate source tags — tag as rest_v3 at the test boundary only."""
+    out = []
+    for b in bars or []:
+        row = dict(b)
+        row.setdefault("candle_source", "rest_v3")
+        row.setdefault("candle_complete", True)
+        out.append(row)
+    return out
+
+
 def test_replay_2026_12_10_reports_four_confirmation_outcomes():
     """Apply exact four-confirmation rules to 10 Dec 2026 fixture; report actual results."""
     data = json.loads(FIXTURE_PATH.read_text(encoding="utf-8"))
@@ -494,7 +508,7 @@ def test_replay_2026_12_10_reports_four_confirmation_outcomes():
     for sym, bias in (("MOTHERSON", BIAS_BULLISH), ("BIOCON", BIAS_BEARISH), ("NHPC", BIAS_BULLISH)):
         res = evaluate_stage2(
             bias,
-            data[sym]["bars"],
+            _tag_fixture_bars(data[sym]["bars"]),
             session_date=td,
             now_ist=_ist(td, 9, 45, 0),
         )
@@ -544,7 +558,7 @@ def test_replay_2026_12_11_hindpetro_techm_wipro_kalyankjil():
     )
     print("\n=== 11 Dec 2026 four-confirmation replay ===")
     for sym, bias in cases:
-        bars = data[sym]["bars"]
+        bars = _tag_fixture_bars(data[sym]["bars"])
         res = evaluate_stage2(bias, bars, session_date=td, now_ist=_ist(td, 9, 45, 0))
         print(
             f"{sym}: state={res['stage2_state']} c3={res.get('confirmation_3')} "

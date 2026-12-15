@@ -1,0 +1,61 @@
+{
+  "trade_date": "2026-12-14",
+  "note": "Official Upstox REST minutes/1 futures OHLC captured during 14-Dec-2026 forensic investigation. candle_source=rest_v3.",
+  "symbols": {
+    "CROMPTON": {
+      "bias": "BULLISH",
+      "bars": [
+        {"timestamp": "2026-12-14T09:15:00+05:30", "open": 203.51, "high": 208.0, "low": 203.51, "close": 207.01, "volume": 234350, "candle_source": "rest_v3"},
+        {"timestamp": "2026-12-14T09:16:00+05:30", "open": 207.22, "high": 207.99, "low": 205.84, "close": 207.97, "volume": 236500, "candle_source": "rest_v3"},
+        {"timestamp": "2026-12-14T09:17:00+05:30", "open": 207.13, "high": 207.13, "low": 205.7, "close": 205.84, "volume": 202100, "candle_source": "rest_v3"},
+        {"timestamp": "2026-12-14T09:18:00+05:30", "open": 205.72, "high": 205.8, "low": 205.38, "close": 205.38, "volume": 27950, "candle_source": "rest_v3"}
+      ],
+      "expected_state": "DROPPED_CONFIRMATION_4"
+    },
+    "BHARTIARTL": {
+      "bias": "BEARISH",
+      "bars": [
+        {"timestamp": "2026-12-14T09:15:00+05:30", "open": 2029.7, "high": 2030.6, "low": 2022.8, "close": 2023.7, "volume": 30400, "candle_source": "rest_v3"},
+        {"timestamp": "2026-12-14T09:16:00+05:30", "open": 2019.7, "high": 2021.5, "low": 2011.2, "close": 2011.3, "volume": 14250, "candle_source": "rest_v3"},
+        {"timestamp": "2026-12-14T09:17:00+05:30", "open": 2011.4, "high": 2018.1, "low": 2011.4, "close": 2018.1, "volume": 32300, "candle_source": "rest_v3"},
+        {"timestamp": "2026-12-14T09:18:00+05:30", "open": 2016.4, "high": 2018.0, "low": 2012.3, "close": 2012.3, "volume": 8550, "candle_source": "rest_v3"}
+      ],
+      "expected_state": "CONFIRMED_SELL",
+      "expected_signal_hm": "09:17"
+    },
+    "PIIND": {
+      "bias": "BEARISH",
+      "bars": [
+        {"timestamp": "2026-12-14T09:15:00+05:30", "open": 1345.7, "high": 1345.7, "low": 1320.0, "close": 1328.9, "volume": 78050, "candle_source": "rest_v3"},
+        {"timestamp": "2026-12-14T09:16:00+05:30", "open": 1328.2, "high": 1342.7, "low": 1324.6, "close": 1332.1, "volume": 50225, "candle_source": "rest_v3"},
+        {"timestamp": "2026-12-14T09:17:00+05:30", "open": 1331.4, "high": 1331.4, "low": 1321.1, "close": 1322.8, "volume": 17850, "candle_source": "rest_v3"},
+        {"timestamp": "2026-12-14T09:18:00+05:30", "open": 1323.0, "high": 1329.0, "low": 1321.8, "close": 1325.4, "volume": 25200, "candle_source": "rest_v3"}
+      ],
+      "expected_state": "DROPPED_CONFIRMATION_4"
+    },
+    "MCX": {
+      "bias": "BEARISH",
+      "bars": [
+        {"timestamp": "2026-12-14T09:15:00+05:30", "open": 4092.1, "high": 4098.8, "low": 4038.3, "close": 4044.1, "volume": 51075, "candle_source": "rest_v3"},
+        {"timestamp": "2026-12-14T09:16:00+05:30", "open": 4044.1, "high": 4055.7, "low": 4026.5, "close": 4028.8, "volume": 38475, "candle_source": "rest_v3"},
+        {"timestamp": "2026-12-14T09:17:00+05:30", "open": 4029.1, "high": 4040.0, "low": 4020.0, "close": 4033.4, "volume": 27675, "candle_source": "rest_v3"},
+        {"timestamp": "2026-12-14T09:18:00+05:30", "open": 4033.0, "high": 4040.0, "low": 4021.0, "close": 4035.0, "volume": 30375, "candle_source": "rest_v3"}
+      ],
+      "expected_state": "CONFIRMED_SELL",
+      "expected_signal_hm": "09:17"
+    },
+    "SWIGGY": {
+      "bias": "BULLISH",
+      "bars": [
+        {"timestamp": "2026-12-14T09:15:00+05:30", "open": 220.1, "high": 221.67, "low": 216.97, "close": 217.31, "volume": 1251950, "candle_source": "rest_v3"},
+        {"timestamp": "2026-12-14T09:16:00+05:30", "open": 217.82, "high": 218.59, "low": 216.89, "close": 217.64, "volume": 465375, "candle_source": "rest_v3"},
+        {"timestamp": "2026-12-14T09:17:00+05:30", "open": 217.5, "high": 217.63, "low": 216.56, "close": 217.4, "volume": 206225, "candle_source": "rest_v3"}
+      ],
+      "expected_state": "DROPPED_CONFIRMATION_3"
+    }
+  },
+  "ltp_vtt_false_confirm_crompton": [
+    {"timestamp": "2026-12-14T09:15:00+05:30", "open": 204.18, "high": 205.41, "low": 204.18, "close": 205.41, "volume": 8600, "candle_source": "ltp_vtt"},
+    {"timestamp": "2026-12-14T09:17:00+05:30", "open": 207.13, "high": 207.13, "low": 205.7, "close": 205.84, "volume": 202100, "candle_source": "i1"}
+  ]
+}

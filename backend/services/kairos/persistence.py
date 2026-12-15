@@ -175,6 +175,15 @@ _ADDITIVE_STOCK_COLS = [
     "ALTER TABLE kairos_preopen_stocks ADD COLUMN IF NOT EXISTS confirmation_4 VARCHAR(16)",
     "ALTER TABLE kairos_preopen_stocks ADD COLUMN IF NOT EXISTS opening_strength VARCHAR(24)",
     "ALTER TABLE kairos_preopen_stocks ADD COLUMN IF NOT EXISTS opening_strength_label TEXT",
+    "ALTER TABLE kairos_preopen_stocks ADD COLUMN IF NOT EXISTS evaluated_at TIMESTAMPTZ",
+    "ALTER TABLE kairos_preopen_stocks ADD COLUMN IF NOT EXISTS candle_source VARCHAR(32)",
+    "ALTER TABLE kairos_preopen_stocks ADD COLUMN IF NOT EXISTS candle_complete BOOLEAN",
+    "ALTER TABLE kairos_preopen_stocks ADD COLUMN IF NOT EXISTS evaluation_status VARCHAR(32)",
+    "ALTER TABLE kairos_preopen_stocks ADD COLUMN IF NOT EXISTS signal_late BOOLEAN NOT NULL DEFAULT FALSE",
+    "ALTER TABLE kairos_stage2_sessions ADD COLUMN IF NOT EXISTS freeze_trigger VARCHAR(32)",
+    "ALTER TABLE kairos_stage2_sessions ADD COLUMN IF NOT EXISTS freeze_reason TEXT",
+    "ALTER TABLE kairos_stage2_sessions ADD COLUMN IF NOT EXISTS freeze_on_time BOOLEAN",
+    "ALTER TABLE kairos_stage2_sessions ADD COLUMN IF NOT EXISTS missed_freeze BOOLEAN NOT NULL DEFAULT FALSE",
 ]
 
 _STOCK_SELECT_COLS = """
@@ -192,6 +201,7 @@ _STOCK_SELECT_COLS = """
     vwap, ema_5, ema_9, prev_1m_low, prev_1m_high,
     vol_confirm_status, vol_ratio_prev, vol_ratio_or, acceptance_status,
     stage2_state, stage2_reason, signal_at, stage2_frozen,
+    evaluated_at, candle_source, candle_complete, evaluation_status, signal_late,
     signal_stage, armed_at, ready_at, ready_time_hhmm, ready_trigger_close,
     last_bar_time, updated_at
 """
@@ -225,6 +235,7 @@ _TS_FIELDS = (
     "ready_at",
     "breakout_at",
     "signal_at",
+    "evaluated_at",
     "promoted_at",
     "last_bar_time",
     "updated_at",
@@ -688,6 +699,11 @@ def update_stock_live_states(
                         confirmation_4 = COALESCE(:confirmation_4, confirmation_4),
                         opening_strength = COALESCE(:opening_strength, opening_strength),
                         opening_strength_label = COALESCE(:opening_strength_label, opening_strength_label),
+                        evaluated_at = COALESCE(:evaluated_at, evaluated_at),
+                        candle_source = COALESCE(:candle_source, candle_source),
+                        candle_complete = COALESCE(:candle_complete, candle_complete),
+                        evaluation_status = COALESCE(:evaluation_status, evaluation_status),
+                        signal_late = COALESCE(:signal_late, signal_late),
                         signal_stage = COALESCE(:signal_stage, signal_stage),
                         armed_at = COALESCE(:armed_at, armed_at),
                         ready_at = COALESCE(:ready_at, ready_at),
@@ -742,6 +758,11 @@ def update_stock_live_states(
                     "confirmation_4": u.get("confirmation_4"),
                     "opening_strength": u.get("opening_strength"),
                     "opening_strength_label": u.get("opening_strength_label"),
+                    "evaluated_at": u.get("evaluated_at"),
+                    "candle_source": u.get("candle_source"),
+                    "candle_complete": u.get("candle_complete"),
+                    "evaluation_status": u.get("evaluation_status"),
+                    "signal_late": u.get("signal_late"),
                     "signal_stage": u.get("signal_stage"),
                     "armed_at": u.get("armed_at"),
                     "ready_at": u.get("ready_at"),
@@ -764,15 +785,22 @@ def update_stock_live_states(
 # Stage 2 Daily Session & 09:45 Freeze Persistence
 # ---------------------------------------------------------------------------
 
+_SESSION_COLS = """
+    trade_date, selected_bullish_count, selected_bearish_count,
+    max_per_side, frozen, frozen_at, final_snapshot,
+    freeze_trigger, freeze_reason, freeze_on_time, missed_freeze,
+    created_at, updated_at
+"""
+
+
 def get_stage2_session(trade_date: date) -> Optional[Dict[str, Any]]:
     ensure_tables()
     db = SessionLocal()
     try:
         row = db.execute(
             text(
-                """
-                SELECT trade_date, selected_bullish_count, selected_bearish_count,
-                       max_per_side, frozen, frozen_at, final_snapshot, created_at, updated_at
+                f"""
+                SELECT {_SESSION_COLS}
                 FROM kairos_stage2_sessions
                 WHERE trade_date = :td
                 """
@@ -782,6 +810,64 @@ def get_stage2_session(trade_date: date) -> Optional[Dict[str, Any]]:
         return _serialize_row(dict(row)) if row else None
     finally:
         db.close()
+
+
+# Held DB sessions for advisory locks (must not close until unlock — locks are session-scoped).
+_ADVISORY_LOCK_SESSIONS: Dict[int, Any] = {}
+_ADVISORY_LOCK_GUARD = __import__("threading").Lock()
+
+
+def try_advisory_lock(lock_key: int) -> bool:
+    """Non-blocking Postgres session advisory lock (multi-worker cycle guard).
+
+    The SQLAlchemy session is retained until ``advisory_unlock`` so the lock is not
+    dropped when the connection returns to the pool.
+    """
+    key = int(lock_key)
+    with _ADVISORY_LOCK_GUARD:
+        if key in _ADVISORY_LOCK_SESSIONS:
+            return False
+        db = SessionLocal()
+        try:
+            row = db.execute(text("SELECT pg_try_advisory_lock(:k)"), {"k": key}).scalar()
+            if not row:
+                db.close()
+                return False
+            _ADVISORY_LOCK_SESSIONS[key] = db
+            return True
+        except Exception:
+            try:
+                db.rollback()
+            except Exception:
+                pass
+            try:
+                db.close()
+            except Exception:
+                pass
+            logger.debug("kairos try_advisory_lock failed", exc_info=True)
+            return False
+
+
+def advisory_unlock(lock_key: int) -> None:
+    key = int(lock_key)
+    with _ADVISORY_LOCK_GUARD:
+        db = _ADVISORY_LOCK_SESSIONS.pop(key, None)
+    if db is None:
+        return
+    try:
+        db.execute(text("SELECT pg_advisory_unlock(:k)"), {"k": key})
+        db.commit()
+    except Exception:
+        try:
+            db.rollback()
+        except Exception:
+            pass
+        logger.debug("kairos advisory_unlock failed", exc_info=True)
+    finally:
+        try:
+            db.close()
+        except Exception:
+            pass
 
 
 def upsert_stage2_session(
@@ -842,8 +928,12 @@ def persist_stage2_freeze(
     final_snapshot: List[Dict[str, Any]],
     selected_bullish_count: int,
     selected_bearish_count: int,
+    freeze_trigger: str = "scheduled",
+    freeze_reason: Optional[str] = None,
+    freeze_on_time: bool = True,
+    missed_freeze: bool = False,
 ) -> Dict[str, Any]:
-    """Atomically & idempotently freeze Stage 2 for ``trade_date`` at 09:45 AM IST.
+    """Atomically & idempotently freeze Stage 2 for ``trade_date``.
 
     If already frozen, preserves the original ``frozen_at`` and ``final_snapshot``.
     """
@@ -851,36 +941,39 @@ def persist_stage2_freeze(
     db = SessionLocal()
     try:
         existing = db.execute(
-            text(
-                """
-                SELECT trade_date, selected_bullish_count, selected_bearish_count,
-                       max_per_side, frozen, frozen_at, final_snapshot, created_at, updated_at
-                FROM kairos_stage2_sessions
-                WHERE trade_date = :td
-                """
-            ),
+            text(f"SELECT {_SESSION_COLS} FROM kairos_stage2_sessions WHERE trade_date = :td"),
             {"td": trade_date},
         ).mappings().first()
         if existing and existing.get("frozen"):
             return _serialize_row(dict(existing))
 
         snap_json = json.dumps(final_snapshot, default=str)
+        reason = freeze_reason or (
+            "DAILY SCAN COMPLETED — FROZEN AT 09:45 AM"
+            if freeze_on_time
+            else "MISSED 09:45 FREEZE — recovered late; no retrospective confirmations"
+        )
         row = db.execute(
             text(
-                """
+                f"""
                 INSERT INTO kairos_stage2_sessions (
                     trade_date, selected_bullish_count, selected_bearish_count,
-                    max_per_side, frozen, frozen_at, final_snapshot, updated_at
+                    max_per_side, frozen, frozen_at, final_snapshot,
+                    freeze_trigger, freeze_reason, freeze_on_time, missed_freeze, updated_at
                 ) VALUES (
-                    :td, :bull, :bear, :mps, TRUE, :fat, CAST(:snap AS JSONB), NOW()
+                    :td, :bull, :bear, :mps, TRUE, :fat, CAST(:snap AS JSONB),
+                    :ftrig, :frsn, :fot, :missed, NOW()
                 )
                 ON CONFLICT (trade_date) DO UPDATE
                 SET frozen = TRUE,
                     frozen_at = COALESCE(kairos_stage2_sessions.frozen_at, EXCLUDED.frozen_at),
                     final_snapshot = COALESCE(kairos_stage2_sessions.final_snapshot, EXCLUDED.final_snapshot),
+                    freeze_trigger = COALESCE(kairos_stage2_sessions.freeze_trigger, EXCLUDED.freeze_trigger),
+                    freeze_reason = COALESCE(kairos_stage2_sessions.freeze_reason, EXCLUDED.freeze_reason),
+                    freeze_on_time = COALESCE(kairos_stage2_sessions.freeze_on_time, EXCLUDED.freeze_on_time),
+                    missed_freeze = COALESCE(kairos_stage2_sessions.missed_freeze, EXCLUDED.missed_freeze),
                     updated_at = NOW()
-                RETURNING trade_date, selected_bullish_count, selected_bearish_count,
-                          max_per_side, frozen, frozen_at, final_snapshot, created_at, updated_at
+                RETURNING {_SESSION_COLS}
                 """
             ),
             {
@@ -890,9 +983,14 @@ def persist_stage2_freeze(
                 "mps": MAX_STAGE2_CANDIDATES_PER_SIDE,
                 "fat": frozen_at,
                 "snap": snap_json,
+                "ftrig": str(freeze_trigger or "scheduled"),
+                "frsn": reason,
+                "fot": bool(freeze_on_time),
+                "missed": bool(missed_freeze),
             },
         ).mappings().first()
 
+        freeze_label = reason if not freeze_on_time else "DAILY SCAN COMPLETED — FROZEN AT 09:45 AM"
         db.execute(
             text(
                 """
@@ -901,22 +999,24 @@ def persist_stage2_freeze(
                     stage2_state = CASE
                         WHEN stage2_state IN (
                             'CONFIRMED_BUY', 'CONFIRMED_SELL',
-                            'DROPPED_CONFIRMATION_3', 'DROPPED_CONFIRMATION_4'
+                            'DROPPED_CONFIRMATION_3', 'DROPPED_CONFIRMATION_4',
+                            'DATA_INCOMPLETE'
                         ) THEN stage2_state
                         ELSE 'FROZEN'
                     END,
                     stage2_reason = CASE
                         WHEN stage2_state IN (
                             'CONFIRMED_BUY', 'CONFIRMED_SELL',
-                            'DROPPED_CONFIRMATION_3', 'DROPPED_CONFIRMATION_4'
+                            'DROPPED_CONFIRMATION_3', 'DROPPED_CONFIRMATION_4',
+                            'DATA_INCOMPLETE'
                         ) THEN stage2_reason
-                        ELSE 'DAILY SCAN COMPLETED — FROZEN AT 09:45 AM'
+                        ELSE :flabel
                     END,
                     updated_at = NOW()
                 WHERE trade_date = :td AND stage2_selected = TRUE
                 """
             ),
-            {"td": trade_date},
+            {"td": trade_date, "flabel": freeze_label},
         )
         db.commit()
         return _serialize_row(dict(row))
@@ -996,7 +1096,7 @@ def list_stage2_events(
             text(
                 f"""
                 SELECT id, trade_date, symbol, prev_state, new_state,
-                       event_time, bar_time, price, vwap, candle_volume, reason
+                       event_time, bar_time, price, vwap, candle_volume, reason, created_at
                 FROM kairos_stage2_events
                 WHERE {' AND '.join(where)}
                 ORDER BY event_time ASC, id ASC

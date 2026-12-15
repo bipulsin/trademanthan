@@ -31,6 +31,7 @@ from backend.services.kairos.config import (
     CONF4_CANDLE_MINUTES,
     DEFAULT_FUT_TICK,
     MAX_STAGE2_CANDIDATES_PER_SIDE,
+    OFFICIAL_CANDLE_SOURCES,
     OPEN_STRENGTH_NONE,
     OPEN_STRENGTH_OPEN_EQ_HIGH,
     OPEN_STRENGTH_OPEN_EQ_LOW,
@@ -38,6 +39,8 @@ from backend.services.kairos.config import (
     S2_AWAITING_STATES,
     S2_CONFIRMED_BUY,
     S2_CONFIRMED_SELL,
+    S2_CONFIRMED_STATES,
+    S2_DATA_INCOMPLETE,
     S2_DROPPED_CONFIRMATION_3,
     S2_DROPPED_CONFIRMATION_4,
     S2_FROZEN,
@@ -50,6 +53,7 @@ from backend.services.kairos.config import (
     STAGE_READY_BUY,
     STAGE_READY_SELL,
     STAGE_WATCHING,
+    TICK_SAMPLED_CANDLE_SOURCES,
     TRADE_STATUS_ACTIVE,
     TRADE_STATUS_STOP_BREACHED,
     TRAIL_EMA5_PREV,
@@ -63,6 +67,43 @@ from backend.services.kairos.config import (
 )
 
 IST = pytz.timezone("Asia/Kolkata")
+
+
+def candle_source_of(raw: Dict[str, Any]) -> str:
+    """Normalize candle_source / source field to a lowercase token."""
+    return str(raw.get("candle_source") or raw.get("source") or "").strip().lower()
+
+
+def is_official_complete_candle(
+    raw: Dict[str, Any],
+    *,
+    allow_untagged_fixture: bool = False,
+) -> bool:
+    """True when a bar is eligible for C3/C4 OHLC decisions.
+
+    Production fail-closed rules:
+      - ``candle_complete`` must not be False.
+      - ``candle_source`` / ``source`` must be an explicitly approved official token
+        (``i1``, ``ws_i1``, ``rest_v3``, …).
+      - Missing, unknown, or tick-sampled sources never qualify.
+
+    ``allow_untagged_fixture=True`` is reserved for synthetic unit-test helpers that
+    intentionally omit a source tag. Production merge/REST/WS paths always tag
+    sources and never pass this flag.
+    """
+    if raw.get("candle_complete") is False:
+        return False
+    src = candle_source_of(raw)
+    if not src:
+        return bool(allow_untagged_fixture)
+    if src in TICK_SAMPLED_CANDLE_SOURCES:
+        return False
+    if any(tok in src for tok in ("ltp_vtt", "ltp_ltq", "tick", "sampled")):
+        return False
+    if src in OFFICIAL_CANDLE_SOURCES:
+        return True
+    # Unknown / unrecognised source — fail closed (never treat as official).
+    return False
 
 
 def _to_ist(raw: Any) -> Optional[datetime]:
@@ -233,12 +274,35 @@ def _normalize_closed_1m_bars(
     session_date: date,
     now_ist: datetime,
     cutoff_ist: Optional[datetime] = None,
+    official_only: bool = False,
+    expected_instrument_key: Optional[str] = None,
+    allow_untagged_fixture: bool = False,
 ) -> List[Dict[str, Any]]:
-    """Filter to unique, chronological, completed 1m session bars (>= 09:15 IST)."""
+    """Filter to unique, chronological, completed 1m session bars (>= 09:15 IST).
+
+    When ``official_only=True``, only approved complete broker candles qualify for
+    C3/C4. Tick-sampled / missing / unknown sources are excluded. When both
+    official and tick bars exist for the same minute, the official bar always wins.
+
+    ``expected_instrument_key`` (when set) drops bars tagged with a different
+    ``instrument_key`` / ``fut_instrument_key``.
+    """
     by_minute: Dict[datetime, Dict[str, Any]] = {}
     eff_end = now_ist if cutoff_ist is None else min(now_ist, cutoff_ist)
+    want_ik = str(expected_instrument_key or "").strip().replace(":", "|") or None
     for raw in candles_1m or []:
         if not isinstance(raw, dict):
+            continue
+        if want_ik:
+            bar_ik = str(
+                raw.get("instrument_key") or raw.get("fut_instrument_key") or ""
+            ).strip().replace(":", "|")
+            if bar_ik and bar_ik != want_ik:
+                continue
+        official = is_official_complete_candle(
+            raw, allow_untagged_fixture=allow_untagged_fixture
+        )
+        if official_only and not official:
             continue
         ts = _to_ist(raw.get("timestamp") or raw.get("candle_time") or raw.get("minute_start"))
         if ts is None:
@@ -249,6 +313,7 @@ def _normalize_closed_1m_bars(
         if (ms.hour, ms.minute) < (9, 15) or (ms.hour, ms.minute) >= (15, 30):
             continue
         bar_end = ms + timedelta(minutes=1)
+        # Forming / incomplete relative to evaluation clock — never qualify.
         if bar_end > eff_end:
             continue
         try:
@@ -269,7 +334,8 @@ def _normalize_closed_1m_bars(
                     vol = vf
             except (TypeError, ValueError):
                 vol = None
-        by_minute[ms] = {
+        src = candle_source_of(raw) or ("fixture" if allow_untagged_fixture and official else "unknown")
+        candidate = {
             "minute_start": ms,
             "bar_end": bar_end,
             "open": o,
@@ -277,8 +343,24 @@ def _normalize_closed_1m_bars(
             "low": l,
             "close": c,
             "volume": vol,
+            "candle_source": src,
+            "candle_complete": bool(official),
+            "instrument_key": raw.get("instrument_key") or raw.get("fut_instrument_key"),
+            "_official": official,
         }
-    return [by_minute[k] for k in sorted(by_minute.keys())]
+        existing = by_minute.get(ms)
+        if existing is None:
+            by_minute[ms] = candidate
+        elif official and not existing.get("_official"):
+            by_minute[ms] = candidate
+        elif official == bool(existing.get("_official")):
+            # Prefer later ingest / REST overwrite of same class.
+            by_minute[ms] = candidate
+    out: List[Dict[str, Any]] = []
+    for k in sorted(by_minute.keys()):
+        row = {kk: vv for kk, vv in by_minute[k].items() if not str(kk).startswith("_")}
+        out.append(row)
+    return out
 
 
 def compute_ema_series(closes: Sequence[float], period: int) -> List[float]:
@@ -384,14 +466,14 @@ def occupies_stage2_display_slot(row: Dict[str, Any]) -> bool:
     """True when the row should occupy one of the max-6 display slots.
 
     Confirmation-3 drops free the slot (replenished). Confirmation-4 drops keep
-    the slot (grey, with reason). Frozen awaiting names stay visible.
+    the slot (grey, with reason). DATA_INCOMPLETE and Frozen awaiting names stay visible.
     """
     st = str(row.get("stage2_state") or S2_PREOPEN_QUALIFIED).upper()
     if st == S2_DROPPED_CONFIRMATION_3:
         return False
     if st == S2_DROPPED_CONFIRMATION_4:
         return True
-    if st == S2_FROZEN:
+    if st in (S2_FROZEN, S2_DATA_INCOMPLETE):
         return True
     if row.get("stage2_active") is False:
         return False
@@ -406,7 +488,7 @@ def _legacy_stage_from_s2(s2_state: str, *, has_0915: bool) -> str:
         return STAGE_READY_SELL
     if s2_state in (S2_DROPPED_CONFIRMATION_3, S2_DROPPED_CONFIRMATION_4):
         return STAGE_INVALID
-    if s2_state == S2_FROZEN:
+    if s2_state in (S2_FROZEN, S2_DATA_INCOMPLETE):
         return STAGE_WATCHING
     if s2_state in (S2_OPENING_CANDLE_QUALIFIED, S2_WAITING_FOR_CONFIRMATION_4):
         return STAGE_ARMED
@@ -437,20 +519,37 @@ def evaluate_stage2(
     frozen: bool = False,
     cutoff_hhmm: Tuple[int, int] = STAGE2_FREEZE_HHMM,
     tick: float = DEFAULT_FUT_TICK,
+    allow_new_confirmations: bool = True,
+    evaluated_at: Optional[datetime] = None,
+    expected_instrument_key: Optional[str] = None,
+    allow_untagged_fixture: bool = False,
 ) -> Dict[str, Any]:
     """Evaluate Stage 2 four-confirmation opening-momentum on completed 1m NSE_FO candles.
 
     - Strictly enforces ``cutoff_hhmm`` (default 09:45:00 IST).
     - When ``frozen=True``, preserves classification verbatim (EMA/VWAP still refresh).
     - Confirmation 4 only considers completed 09:16 and 09:17 candles.
+    - C3/C4 use official complete candles only (never ``ltp_vtt`` / untagged / unknown).
+    - When ``allow_new_confirmations=False`` (late/missed freeze recovery), awaiting
+      candidates are frozen/incomplete without new CONFIRMED transitions.
+    - ``allow_untagged_fixture`` is for synthetic unit tests only — production never sets it.
     """
     now = now_ist or datetime.now(IST)
     now = IST.localize(now) if now.tzinfo is None else now.astimezone(IST)
+    eval_at = evaluated_at or datetime.now(IST)
+    eval_at = IST.localize(eval_at) if eval_at.tzinfo is None else eval_at.astimezone(IST)
     prev = existing_state or {}
     snap = live_snapshot or {}
+    expect_ik = expected_instrument_key or (prev.get("fut_instrument_key") if prev else None)
 
     all_completed = _normalize_closed_1m_bars(
-        candles_1m, session_date=session_date, now_ist=now, cutoff_ist=None
+        candles_1m,
+        session_date=session_date,
+        now_ist=now,
+        cutoff_ist=None,
+        official_only=False,
+        expected_instrument_key=expect_ik,
+        allow_untagged_fixture=allow_untagged_fixture,
     )
     all_closes = [b["close"] for b in all_completed]
     ema5_all = compute_ema_series(all_closes, 5)
@@ -490,6 +589,17 @@ def evaluate_stage2(
         out.update(extra)
         return out
 
+    def _audit_fields(**extra: Any) -> Dict[str, Any]:
+        base = {
+            "evaluated_at": eval_at,
+            "candle_source": None,
+            "candle_complete": None,
+            "evaluation_status": None,
+            "signal_late": False,
+        }
+        base.update(extra)
+        return base
+
     if frozen or prev.get("stage2_frozen"):
         preserved_s2 = _normalize_existing_state(prev)
         frozen_reason = prev.get("stage2_reason")
@@ -497,6 +607,11 @@ def evaluate_stage2(
             preserved_s2 = S2_FROZEN
             frozen_reason = "DAILY SCAN COMPLETED — FROZEN AT 09:45 AM"
         return _base_fields(
+            **_audit_fields(
+                candle_source=prev.get("candle_source"),
+                candle_complete=prev.get("candle_complete"),
+                evaluation_status="FROZEN",
+            ),
             first_1m_open=prev.get("first_1m_open"),
             first_1m_high=prev.get("first_1m_high"),
             first_1m_low=prev.get("first_1m_low"),
@@ -532,13 +647,79 @@ def evaluate_stage2(
             events=[],
         )
 
+    # Late/missed freeze recovery: never mint new CONFIRMED/DROPPED from historical bars.
+    if not allow_new_confirmations:
+        preserved_s2 = _normalize_existing_state(prev)
+        if preserved_s2 in S2_CONFIRMED_STATES or preserved_s2 in (
+            S2_DROPPED_CONFIRMATION_3,
+            S2_DROPPED_CONFIRMATION_4,
+            S2_FROZEN,
+        ):
+            locked = preserved_s2
+            reason = prev.get("stage2_reason")
+        else:
+            locked = S2_DATA_INCOMPLETE
+            reason = (
+                "DATA INCOMPLETE — late freeze recovery; no retrospective C3/C4 confirmation"
+            )
+        return _base_fields(
+            **_audit_fields(
+                candle_source=prev.get("candle_source"),
+                candle_complete=False,
+                evaluation_status="LATE_FREEZE_NO_RETRO",
+                signal_late=True,
+            ),
+            first_1m_open=prev.get("first_1m_open"),
+            first_1m_high=prev.get("first_1m_high"),
+            first_1m_low=prev.get("first_1m_low"),
+            first_1m_close=prev.get("first_1m_close"),
+            first_1m_color=prev.get("first_1m_color"),
+            first_1m_volume=prev.get("first_1m_volume"),
+            breakout_level=prev.get("breakout_level"),
+            breakout_at=_to_ist(prev.get("breakout_at")),
+            breakout_volume=prev.get("breakout_volume"),
+            vol_confirm_status=prev.get("vol_confirm_status") or VOL_PENDING,
+            vol_ratio_prev=prev.get("vol_ratio_prev"),
+            vol_ratio_or=prev.get("vol_ratio_or"),
+            acceptance_status=prev.get("acceptance_status") or ACC_PENDING,
+            stage2_state=locked,
+            stage2_reason=reason,
+            signal_at=_to_ist(prev.get("signal_at")),
+            stage2_frozen=False,
+            confirmation_3=prev.get("confirmation_3") or "WAITING",
+            confirmation_4=prev.get("confirmation_4") or "WAITING",
+            opening_strength=prev.get("opening_strength") or OPEN_STRENGTH_NONE,
+            opening_strength_label=prev.get("opening_strength_label"),
+            displayed_rank=prev.get("displayed_rank"),
+            initial_displayed_rank=prev.get("initial_displayed_rank"),
+            promoted=bool(prev.get("promoted")),
+            promoted_at=_to_ist(prev.get("promoted_at")),
+            stage2_active=True,
+            signal_stage=STAGE_WATCHING,
+            armed_at=_to_ist(prev.get("armed_at")),
+            ready_at=_to_ist(prev.get("ready_at")),
+            ready_time_hhmm=prev.get("ready_time_hhmm"),
+            ready_trigger_close=prev.get("ready_trigger_close"),
+            events=[],
+        )
+
     cutoff_ist = IST.localize(
         datetime(session_date.year, session_date.month, session_date.day, cutoff_hhmm[0], cutoff_hhmm[1], 0)
     )
+    # EMA/VWAP may use all bars; C3/C4 scan uses official complete candles only.
     scan_bars = _normalize_closed_1m_bars(
-        candles_1m, session_date=session_date, now_ist=now, cutoff_ist=cutoff_ist
+        candles_1m,
+        session_date=session_date,
+        now_ist=now,
+        cutoff_ist=cutoff_ist,
+        official_only=True,
+        expected_instrument_key=expect_ik,
+        allow_untagged_fixture=allow_untagged_fixture,
     )
     scan_vwap = compute_vwap_series(scan_bars)
+    c4_deadline = IST.localize(
+        datetime(session_date.year, session_date.month, session_date.day, 9, 18, 0)
+    )
 
     first_idx = next(
         (i for i, b in enumerate(scan_bars) if b["minute_start"].hour == 9 and b["minute_start"].minute == 15),
@@ -559,6 +740,11 @@ def evaluate_stage2(
         S2_FROZEN,
     ):
         return _base_fields(
+            **_audit_fields(
+                candle_source=prev.get("candle_source"),
+                candle_complete=prev.get("candle_complete"),
+                evaluation_status="TERMINAL",
+            ),
             first_1m_open=prev.get("first_1m_open"),
             first_1m_high=prev.get("first_1m_high"),
             first_1m_low=prev.get("first_1m_low"),
@@ -595,12 +781,59 @@ def evaluate_stage2(
         )
 
     if first_idx is None:
+        # After C4 window, missing official 09:15 is DATA INCOMPLETE (never confirm on ticks).
+        if now >= c4_deadline:
+            reason = "DATA INCOMPLETE — official 09:15 futures candle unavailable for C3/C4"
+            return _base_fields(
+                **_audit_fields(
+                    candle_source=None,
+                    candle_complete=False,
+                    evaluation_status="DATA_INCOMPLETE",
+                ),
+                first_1m_open=None,
+                first_1m_high=None,
+                first_1m_low=None,
+                first_1m_close=None,
+                first_1m_color=None,
+                first_1m_volume=None,
+                breakout_level=None,
+                breakout_at=None,
+                breakout_volume=None,
+                vol_confirm_status=VOL_PENDING,
+                vol_ratio_prev=None,
+                vol_ratio_or=None,
+                acceptance_status=ACC_PENDING,
+                stage2_state=S2_DATA_INCOMPLETE,
+                stage2_reason=reason,
+                signal_at=None,
+                stage2_frozen=False,
+                confirmation_3="WAITING",
+                confirmation_4="WAITING",
+                opening_strength=OPEN_STRENGTH_NONE,
+                opening_strength_label=None,
+                displayed_rank=prev.get("displayed_rank"),
+                initial_displayed_rank=prev.get("initial_displayed_rank"),
+                promoted=bool(prev.get("promoted")),
+                promoted_at=_to_ist(prev.get("promoted_at")),
+                stage2_active=True,
+                signal_stage=STAGE_WATCHING,
+                armed_at=None,
+                ready_at=None,
+                ready_time_hhmm=None,
+                ready_trigger_close=None,
+                events=[],
+            )
         reason = (
-            "09:15 opening candle missing / no trades in futures"
-            if scan_bars
+            "DATA DELAYED — awaiting official 09:15 1m candle (tick samples ignored)"
+            if now >= IST.localize(datetime(session_date.year, session_date.month, session_date.day, 9, 16, 0))
             else "Awaiting 09:15 AM opening candle close (Confirmation 3)"
         )
         return _base_fields(
+            **_audit_fields(
+                candle_source=None,
+                candle_complete=False,
+                evaluation_status="WAITING_OFFICIAL_0915",
+            ),
             first_1m_open=None,
             first_1m_high=None,
             first_1m_low=None,
@@ -729,19 +962,32 @@ def evaluate_stage2(
         acc_status = ACC_REJECTED
 
     # ---- Confirmation 4: 09:16 OR 09:17 completed close beyond opening range ----
+    or_candle_source = or_bar.get("candle_source")
+    or_candle_complete = bool(or_bar.get("candle_complete", True))
     if state == S2_WAITING_FOR_CONFIRMATION_4:
         bars_by_minute = {
             b["minute_start"].minute: (idx, b)
             for idx, b in enumerate(scan_bars)
             if b["minute_start"].hour == 9
         }
-        conf4_seen = 0
+        conf4_opportunities_consumed = 0
         for mm in CONF4_CANDLE_MINUTES:
             item = bars_by_minute.get(mm)
             if item is None:
+                # Missing 09:16 never counts as a pass. After 09:17 completes (now>=09:18),
+                # the 09:16 opportunity is consumed so we can still judge 09:17 / drop.
+                if mm == 16 and now >= c4_deadline:
+                    conf4_opportunities_consumed += 1
+                elif mm == 17 and now >= c4_deadline:
+                    # Official 09:17 missing after deadline → data incomplete, not confirm.
+                    conf4 = "WAITING"
+                    state = S2_DATA_INCOMPLETE
+                    reason = "DATA INCOMPLETE — official 09:17 candle unavailable after C4 window"
+                    stage2_active = True
+                    acc_status = ACC_PENDING
                 continue
             idx, bar = item
-            conf4_seen += 1
+            conf4_opportunities_consumed += 1
             bar_vwap = scan_vwap[idx]
             c = float(bar["close"])
             hm = bar["minute_start"].strftime("%H:%M")
@@ -757,6 +1003,7 @@ def evaluate_stage2(
                 ready_trigger_close = c
                 conf4 = "PASS"
                 acc_status = ACC_ACCEPTED
+                or_candle_source = bar.get("candle_source") or or_candle_source
                 target = S2_CONFIRMED_BUY if is_bull else S2_CONFIRMED_SELL
                 side_msg = (
                     f"{hm} closed above 09:15 high ({or_high:.2f})"
@@ -778,8 +1025,11 @@ def evaluate_stage2(
                 else f"{hm} did not close below 09:15 low ({or_low:.2f}); waiting"
             )
 
-        # Both 09:16 and 09:17 completed without a qualifying close → drop.
-        if state == S2_WAITING_FOR_CONFIRMATION_4 and conf4_seen >= len(CONF4_CANDLE_MINUTES):
+        # Both C4 opportunities consumed without a qualifying close → drop.
+        # Missing 09:16 after deadline counts as consumed (not as a pass).
+        if state == S2_WAITING_FOR_CONFIRMATION_4 and conf4_opportunities_consumed >= len(
+            CONF4_CANDLE_MINUTES
+        ):
             conf4 = "FAIL"
             acc_status = ACC_REJECTED
             stage2_active = True
@@ -792,7 +1042,6 @@ def evaluate_stage2(
                 if is_bull
                 else "Dropped: 9:17 candle failed to close below opening low."
             )
-            # Prefer precise messaging from which bars failed.
             b16 = bars_by_minute.get(16)
             b17 = bars_by_minute.get(17)
             if b16 and b17:
@@ -801,16 +1050,41 @@ def evaluate_stage2(
                     if is_bull
                     else "Dropped: 9:16 and 9:17 candles failed to close below opening low."
                 )
+            elif b17 and not b16:
+                drop_msg = (
+                    "Dropped: 9:16 missing and 9:17 failed to close above opening high."
+                    if is_bull
+                    else "Dropped: 9:16 missing and 9:17 failed to close below opening low."
+                )
             _transition(S2_DROPPED_CONFIRMATION_4, fail_bar, fail_vwap, drop_msg)
-            # C4 drops keep the display slot (no C3-style replenishment).
             stage2_active = True
 
     if prev.get("stage2_state") in (S2_CONFIRMED_BUY, S2_CONFIRMED_SELL) and prev.get("signal_at"):
         signal_at = _to_ist(prev["signal_at"]) or signal_at
 
     ready_hhmm = signal_at.strftime("%H:%M") if signal_at else None
+    signal_late = bool(signal_at and eval_at and (eval_at - signal_at) > timedelta(minutes=2))
+    eval_status = (
+        "CONFIRMED"
+        if state in (S2_CONFIRMED_BUY, S2_CONFIRMED_SELL)
+        else "DROPPED_C3"
+        if state == S2_DROPPED_CONFIRMATION_3
+        else "DROPPED_C4"
+        if state == S2_DROPPED_CONFIRMATION_4
+        else "DATA_INCOMPLETE"
+        if state == S2_DATA_INCOMPLETE
+        else "WAITING_C4"
+        if state == S2_WAITING_FOR_CONFIRMATION_4
+        else "WAITING"
+    )
 
     return _base_fields(
+        **_audit_fields(
+            candle_source=or_candle_source,
+            candle_complete=or_candle_complete,
+            evaluation_status=eval_status,
+            signal_late=signal_late,
+        ),
         first_1m_open=or_open,
         first_1m_high=or_high,
         first_1m_low=or_low,
