@@ -822,6 +822,10 @@ def try_advisory_lock(lock_key: int) -> bool:
 
     The SQLAlchemy session is retained until ``advisory_unlock`` so the lock is not
     dropped when the connection returns to the pool.
+
+    After a successful acquire we ``commit()`` immediately. Session-level advisory
+    locks survive COMMIT, and committing avoids leaving the connection stuck in
+    ``idle in transaction`` (which exhausts the app pool and hangs HTTP).
     """
     key = int(lock_key)
     with _ADVISORY_LOCK_GUARD:
@@ -831,8 +835,11 @@ def try_advisory_lock(lock_key: int) -> bool:
         try:
             row = db.execute(text("SELECT pg_try_advisory_lock(:k)"), {"k": key}).scalar()
             if not row:
+                db.rollback()
                 db.close()
                 return False
+            # End the transaction; keep the same DBAPI connection/session for unlock.
+            db.commit()
             _ADVISORY_LOCK_SESSIONS[key] = db
             return True
         except Exception:

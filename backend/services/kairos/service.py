@@ -957,19 +957,15 @@ def freeze_stage2_session(
                     evaluated_at=now,
                 )
             else:
-                # Late recovery: never mint new confirms from afternoon historical data.
+                # Late recovery: lock immediately from current DB state.
+                # Do NOT re-evaluate / REST-fetch here — that path held the freeze
+                # advisory session for minutes, starved the DB pool, and hung HTTP
+                # (desktop.html /scan/* timeouts).
                 logger.error(
-                    "kairos MISSED 09:45 freeze detected at %s (trigger=%s) — freezing without retrospective confirms",
+                    "kairos MISSED 09:45 freeze detected at %s (trigger=%s) — "
+                    "freezing immediately without retrospective eval/REST",
                     now.isoformat(),
                     freeze_trigger,
-                )
-                _evaluate_and_persist_selected(
-                    td,
-                    selected,
-                    now_ist=min(now, cutoff_dt),
-                    allow_rest_fallback=False,
-                    allow_new_confirmations=False,
-                    evaluated_at=now,
                 )
 
         final_rows = list_stocks_for_date(td, filtered_only=True, stage2_selected_only=True)
