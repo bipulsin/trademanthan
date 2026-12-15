@@ -111,6 +111,97 @@ def test_two_legs_within_five_minutes_become_straddle_when_no_trade_exists():
     assert {leg["upstox_order_id"] for leg in plan["creates"][0]["legs"]} == {"OID-1", "OID-2"}
 
 
+def test_same_contract_buy_and_sell_become_ladder():
+    """Same-day BUY + SELL of one option clubs into a Ladder (MAIN + EXIT)."""
+    from backend.services.multi_leg_upstox_sync import shape_ladder_legs, split_ladder_buckets
+
+    index = _index(_contract("NSE_FO|1", "CE", 26500, lot=65))
+    orders = [
+        _order("BUY-1", "NSE_FO|1", "BUY", 120, _stamp(0), qty=65, symbol="NIFTY26SEP26500CE"),
+        _order("SELL-1", "NSE_FO|1", "SELL", 140, _stamp(10), qty=65, symbol="NIFTY26SEP26500CE"),
+    ]
+    plan = _plan(orders, index)
+    assert plan["new_trades"] == 1
+    assert plan["orphans"] == 0
+    created = plan["creates"][0]
+    assert created["trade_type"] == "LADDER"
+    legs = created["legs"]
+    assert len(legs) == 2
+    assert [leg["qualifier"] for leg in legs] == ["MAIN", "EXIT"]
+    assert legs[0]["side"] == "BUY"
+    assert legs[0]["lot_size"] == 65
+    assert legs[0]["lots_count"] == 1
+    assert legs[1]["side"] == "SELL"
+    assert legs[1]["exit_price"] == 140
+    assert legs[1]["entry_price"] == 120
+    assert legs[1]["lot_size"] == 65
+    assert legs[1]["lots_count"] == 1
+
+    # Multiple same-side fills stay on one ladder as MAIN + ADJ + EXIT.
+    multi = [
+        {
+            "instrument": "NIFTY",
+            "expiry": EXPIRY,
+            "option_type": "CE",
+            "strike_price": 26500.0,
+            "side": "BUY",
+            "entry_price": 100.0,
+            "entry_time": IST.localize(_stamp(0)),
+            "lot_size": 65,
+            "fill_qty": 65,
+            "contract_lot": 65,
+            "upstox_order_id": "B1",
+        },
+        {
+            "instrument": "NIFTY",
+            "expiry": EXPIRY,
+            "option_type": "CE",
+            "strike_price": 26500.0,
+            "side": "BUY",
+            "entry_price": 95.0,
+            "entry_time": IST.localize(_stamp(1)),
+            "lot_size": 130,
+            "fill_qty": 130,
+            "contract_lot": 65,
+            "upstox_order_id": "B2",
+        },
+        {
+            "instrument": "NIFTY",
+            "expiry": EXPIRY,
+            "option_type": "CE",
+            "strike_price": 26500.0,
+            "side": "SELL",
+            "entry_price": 110.0,
+            "entry_time": IST.localize(_stamp(2)),
+            "lot_size": 65,
+            "fill_qty": 65,
+            "contract_lot": 65,
+            "upstox_order_id": "S1",
+        },
+        {
+            "instrument": "NIFTY",
+            "expiry": EXPIRY,
+            "option_type": "CE",
+            "strike_price": 26500.0,
+            "side": "SELL",
+            "entry_price": 115.0,
+            "entry_time": IST.localize(_stamp(3)),
+            "lot_size": 130,
+            "fill_qty": 130,
+            "contract_lot": 65,
+            "upstox_order_id": "S2",
+        },
+    ]
+    ladders, rest = split_ladder_buckets(multi)
+    assert len(ladders) == 1
+    assert rest == []
+    shaped = shape_ladder_legs(ladders[0])
+    assert [leg["qualifier"] for leg in shaped] == ["MAIN", "ADJ", "EXIT", "EXIT"]
+    assert [leg["lots_count"] for leg in shaped] == [1, 2, 1, 2]
+    assert shaped[0]["lot_size"] == 65
+    assert shaped[1]["lot_size"] == 130
+
+
 def test_four_legs_become_iron_fly():
     rows = [
         _contract("NSE_FO|1", "CE", 24900),

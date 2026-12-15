@@ -291,41 +291,60 @@
     return el && el.value === "qty" ? "qty" : "lots";
   }
 
+  /**
+   * Crypto stores lot_size as Delta lots. Equity/index/MCX (including Ladder)
+   * store contract units; the Size-as selector converts for display/edit.
+   */
+  function sizeStoredAsLots(instrument) {
+    return isCryptoInstrument(instrument);
+  }
+
   function unitsPerLot(instrument, row) {
     if (isCryptoInstrument(instrument)) return cryptoQtyPerLot(instrument) || 0.001;
     var fromRow = row && Number(row.dataset.contractLot);
     if (fromRow > 0) return fromRow;
-    return 1;
+    var fromTrade = Number(window.__mloTradeContractLot);
+    if (fromTrade > 0) return fromTrade;
+    // Unknown contract size: do not invent 1 (would turn "1 lot" into 1 unit).
+    return 0;
   }
 
-  /** API lot_size: crypto = Delta lots; equity/index/MCX = contract units. */
+  /**
+   * Convert the size field to the API lot_size value.
+   * Crypto: always lots (Qty mode divides by contract size).
+   * Equity/index/MCX: Lots → units (lots × contractLot); Qty → units as typed.
+   */
   function canonicalFromSizeInput(display, instrument, row, unit) {
     var n = Number(display);
     if (!(n > 0) || Number.isNaN(n)) return null;
     unit = unit || formSizeUnit();
-    if (isCryptoInstrument(instrument)) {
-      var per = cryptoQtyPerLot(instrument) || 0.001;
-      var lots = unit === "qty" ? n / per : n;
-      return Math.max(1, Math.round(lots));
-    }
     var upl = unitsPerLot(instrument, row);
-    return unit === "lots" ? n * upl : n;
+    if (sizeStoredAsLots(instrument)) {
+      if (unit === "qty" && upl > 0) return Math.max(1, Math.round(n / upl));
+      return Math.max(1, Math.round(n));
+    }
+    if (unit === "lots") {
+      if (!(upl > 0)) return null;
+      return Math.max(1, Math.round(n * upl));
+    }
+    return Math.max(1, Math.round(n));
   }
 
   function sizeInputFromCanonical(canonical, instrument, row, unit) {
     var n = Number(canonical);
     if (!(n > 0) || Number.isNaN(n)) return "";
     unit = unit || formSizeUnit();
-    if (isCryptoInstrument(instrument)) {
-      var per = cryptoQtyPerLot(instrument) || 0.001;
-      return unit === "qty" ? String(Number((n * per).toFixed(6))) : String(n);
-    }
     var upl = unitsPerLot(instrument, row);
+    if (sizeStoredAsLots(instrument)) {
+      if (unit === "qty" && upl > 0) return String(Number((n * upl).toFixed(6)));
+      return String(Math.round(n));
+    }
     if (unit === "lots") {
+      if (!(upl > 0)) return "";
       var lots = n / upl;
       return Math.abs(lots - Math.round(lots)) < 1e-6 ? String(Math.round(lots)) : String(Number(lots.toFixed(4)));
     }
-    return String(n);
+    return String(Math.round(n));
   }
 
   function legTypeLabel(qualifier) {
@@ -894,8 +913,19 @@
       wrap.dataset.lotSize = String(leg.lot_size);
       if (isCryptoInstrument(instName)) {
         wrap.dataset.contractLot = String(cryptoQtyPerLot(instName));
+      } else if (leg.contract_lot_size && Number(leg.contract_lot_size) > 0) {
+        wrap.dataset.contractLot = String(leg.contract_lot_size);
+      } else if (leg.contract_qty_per_lot && Number(leg.contract_qty_per_lot) > 0) {
+        wrap.dataset.contractLot = String(leg.contract_qty_per_lot);
       }
-      lotInp.value = sizeInputFromCanonical(leg.lot_size, instName, wrap);
+      // Prefer lots when painting Edit/Exit. If contractLot is still unknown for
+      // equity non-ladder, leave blank until ensureFormLots resolves it so we
+      // never show units (65) as if they were lots.
+      if (sizeStoredAsLots(instName) || Number(wrap.dataset.contractLot) > 0) {
+        lotInp.value = sizeInputFromCanonical(leg.lot_size, instName, wrap, "lots");
+      } else {
+        lotInp.value = "";
+      }
       lotInp.dataset.auto = "1";
     }
     refreshLotFieldHint(lotInp);
@@ -1293,6 +1323,15 @@
     }
     $("mloType").value = editingTradeType || "STRADDLE";
     $("mloInstrument").value = (trade && trade.instrument) || "";
+    // Edit/Exit always open in Lots. Qty is opt-in via the Size-as selector.
+    var unitEl = $("mloQtyUnit");
+    if (unitEl) unitEl.value = "lots";
+    if (trade && trade.contract_qty_per_lot && Number(trade.contract_qty_per_lot) > 0) {
+      // Seed contract lot for equity so the first paint can show lots, not units.
+      window.__mloTradeContractLot = Number(trade.contract_qty_per_lot);
+    } else {
+      window.__mloTradeContractLot = null;
+    }
     $("mloSpot").value = trade && trade.spot_price_entry != null ? trade.spot_price_entry : "";
     $("mloEntryDate").value = (trade && trade.entry_date) || todayISO();
     $("mloExpiry").value = (trade && trade.expiry_date) || "";
@@ -1310,15 +1349,22 @@
       var n = minForType();
       for (var i = 0; i < n; i++) addLeg(null);
     } else {
-      legs.forEach(function (leg) { addLeg(leg); });
+      legs.forEach(function (leg) {
+        if (window.__mloTradeContractLot && !leg.contract_lot_size) {
+          leg = Object.assign({}, leg, { contract_lot_size: window.__mloTradeContractLot });
+        }
+        addLeg(leg);
+      });
     }
     if (nextMode === "new") applyTypeTemplate();
     else ensureLadderExitSlots(trade);
     if (!trade) loadExpiry();
     refreshDte();
     refreshSaveGate();
+    refreshAllLotHints();
     $("mloModal").hidden = false;
     scheduleModalPayoff();
+    ensureFormLots();
   }
 
   function closeModal() {
@@ -1415,47 +1461,53 @@
     }).join("") + "</div>";
   }
 
-  function sizeLabel(leg, instrument) {
-    var lots = Number(leg && leg.lot_size);
-    if (!(lots > 0)) return "";
+  function sizeLabel(leg, instrument, trade) {
+    var size = Number(leg && leg.lot_size);
+    if (!(size > 0)) return "";
     if (isCryptoInstrument(instrument)) {
-      var qty = leg.qty != null ? Number(leg.qty) : lots * (cryptoQtyPerLot(instrument) || 0.001);
-      return lots + " lots · " + Number(qty) + " qty";
+      var qty = leg.qty != null ? Number(leg.qty) : size * (cryptoQtyPerLot(instrument) || 0.001);
+      return size + " lots · " + Number(qty) + " qty";
     }
-    return lots + " units";
+    var per = Number((leg && leg.contract_lot_size) || (trade && trade.contract_qty_per_lot) || 0);
+    if (per > 0) {
+      var n = size / per;
+      var shown = Math.abs(n - Math.round(n)) < 1e-6 ? String(Math.round(n)) : String(Number(n.toFixed(2)));
+      return shown + (Number(shown) === 1 ? " lot" : " lots");
+    }
+    return size + " units";
   }
 
-  function legTitleLine(leg, instrument) {
-    var size = sizeLabel(leg, instrument);
+  function legTitleLine(leg, instrument, trade) {
+    var size = sizeLabel(leg, instrument, trade);
     return esc(legTypeLabel(leg.qualifier)) + " · " + esc(leg.side) + " " +
       esc(leg.option_type) + " " + esc(leg.strike_price) +
       (size ? " · " + esc(size) : "");
   }
 
-  function activeLegPhone(leg, instrument) {
+  function activeLegPhone(leg, instrument, trade) {
     var mark = leg.exited ? leg.exit_price : leg.ltp;
     var delta = leg.delta == null || leg.delta === "" ? "—" : Number(leg.delta).toFixed(4);
     return legPhoneBlock([
-      legTitleLine(leg, instrument),
+      legTitleLine(leg, instrument, trade),
       esc(priceText(leg.entry_price, instrument)) + " → " + esc(priceText(mark, instrument)) +
         " · Δ " + esc(delta) + " · " + pnlSpan(leg.leg_pnl, instrument),
     ]);
   }
 
-  function exitedStraddlePhone(leg, instrument) {
+  function exitedStraddlePhone(leg, instrument, trade) {
     return legPhoneBlock([
-      legTitleLine(leg, instrument),
+      legTitleLine(leg, instrument, trade),
       esc(priceText(leg.entry_price, instrument)) + " → ExP-" + esc(priceText(leg.exit_price, instrument)) +
         " · ExT-" + esc(exitClockText(leg.exit_time)) + " · " + pnlSpan(leg.leg_pnl, instrument),
     ]);
   }
 
-  function ladderLegPhone(leg, instrument) {
+  function ladderLegPhone(leg, instrument, trade) {
     var role = String(leg.qualifier || "").toUpperCase();
     var parts = [
       esc(legTypeLabel(leg.qualifier)),
       esc(leg.side) + " " + esc(leg.option_type) + " " + esc(leg.strike_price),
-      esc(sizeLabel(leg, instrument) || "—"),
+      esc(sizeLabel(leg, instrument, trade) || "—"),
       esc(priceText(leg.entry_price, instrument)),
     ];
     if (role === "EXIT") {
@@ -1467,7 +1519,7 @@
     return legPhoneBlock([parts.join(" · ") + " · " + pnlSpan(leg.leg_pnl, instrument)]);
   }
 
-  function ladderReportLeg(leg, instrument) {
+  function ladderReportLeg(leg, instrument, trade) {
     var role = String(leg.qualifier || "").toUpperCase();
     var pnl = '<span data-label="P&L" class="' + pnlClass(leg.leg_pnl) + '">' + esc(money(leg.leg_pnl, instrument)) + "</span>";
     var common = '<div class="mlo-leg-ro">' +
@@ -1476,7 +1528,7 @@
       '<span data-label="Type">' + esc(leg.option_type) + "</span>" +
       '<span data-label="Strike">' + esc(leg.strike_price) + "</span>" +
       '<span data-label="Entry">' + esc(priceText(leg.entry_price, instrument)) + "</span>";
-    var phone = ladderLegPhone(leg, instrument);
+    var phone = ladderLegPhone(leg, instrument, trade);
     if (role === "EXIT") {
       return common +
         '<span data-label="Exit">' + esc(priceText(leg.exit_price, instrument)) + "</span>" +
@@ -1493,7 +1545,7 @@
       var open = !!expandedTrades[t.id];
       var inst = t.instrument;
       var legs = (t.legs || []).map(function (leg) {
-        if (isLadderType(t.trade_type)) return ladderReportLeg(leg, inst);
+        if (isLadderType(t.trade_type)) return ladderReportLeg(leg, inst, t);
         if (isRatioTrade(t) && legIsExited(leg)) {
           return '<div class="mlo-leg-ro mlo-leg-exited">' +
             '<span data-label="Leg type">' + esc(legTypeLabel(leg.qualifier)) + "</span>" +
@@ -1504,7 +1556,7 @@
             '<span data-label="LTP">ExP-' + esc(priceText(leg.exit_price, inst)) + "</span>" +
             '<span data-label="Delta">ExT-' + esc(exitClockText(leg.exit_time)) + "</span>" +
             '<span data-label="P&L" class="' + pnlClass(leg.leg_pnl) + '">' + esc(money(leg.leg_pnl, inst)) + "</span>" +
-            exitedStraddlePhone(leg, inst) +
+            exitedStraddlePhone(leg, inst, t) +
             "</div>";
         }
         var mark = leg.exited ? leg.exit_price : leg.ltp;
@@ -1518,7 +1570,7 @@
           '<span data-label="' + markLabel + '">' + esc(priceText(mark, inst)) + "</span>" +
           '<span data-label="Delta">' + (leg.delta == null ? "—" : esc(Number(leg.delta).toFixed(4))) + "</span>" +
           '<span data-label="P&L" class="' + pnlClass(leg.leg_pnl) + '">' + esc(money(leg.leg_pnl, inst)) + "</span>" +
-          activeLegPhone(leg, inst) +
+          activeLegPhone(leg, inst, t) +
           "</div>";
       }).join("");
       var head = isLadderType(t.trade_type)
@@ -1613,8 +1665,8 @@
           '</td><td class="' + pnlClass(leg.leg_pnl) + '">' + esc(money(leg.leg_pnl, inst)) + "</td></tr>";
       }).join("");
       var phone = (t.legs || []).map(function (leg) {
-        if (isRatioTrade(t) && legIsExited(leg)) return exitedStraddlePhone(leg, inst);
-        return activeLegPhone(leg, inst);
+        if (isRatioTrade(t) && legIsExited(leg)) return exitedStraddlePhone(leg, inst, t);
+        return activeLegPhone(leg, inst, t);
       }).join("");
       var entryLabel = formatHumanDateTime(tradeEntryStamp(t));
       var exitLabel = formatHumanDateTime(t.exit_date);
@@ -1699,7 +1751,9 @@
 
   function ladderTradeArticle(t) {
     var open = !!expandedTrades[t.id];
-    var legs = (t.legs || []).map(ladderReportLeg).join("");
+    var legs = (t.legs || []).map(function (leg) {
+      return ladderReportLeg(leg, t.instrument, t);
+    }).join("");
     var head = '<div class="mlo-leg-ro mlo-leg-head"><span>Leg type</span><span>Side</span><span>CE/PE</span><span>Strike</span><span>Entry</span><span>Exit / LTP</span><span>Time</span><span>Leg P&L</span></div>';
     var main = ladderMainLeg(t);
     var strike = main && main.strike_price != null && main.strike_price !== "" ? zoneNum(main.strike_price) : "—";
@@ -1891,16 +1945,13 @@
   (function bindQtyUnit() {
     var el = $("mloQtyUnit");
     if (!el) return;
-    try {
-      var saved = localStorage.getItem("mlo_qty_unit");
-      if (saved === "qty" || saved === "lots") el.value = saved;
-    } catch (e) { /* ignore */ }
-    var prev = el.value;
+    // Default is always Lots. Qty is opt-in for the current modal session only.
+    el.value = "lots";
+    var prev = "lots";
     el.addEventListener("change", function () {
       var next = el.value === "qty" ? "qty" : "lots";
       onQtyUnitChange(prev === "qty" ? "qty" : "lots", next);
       prev = next;
-      try { localStorage.setItem("mlo_qty_unit", next); } catch (err) { /* ignore */ }
     });
   })();
   document.addEventListener("click", function (ev) {
@@ -2446,18 +2497,32 @@
       var typedLots = Number(lotField.value);
       row.dataset.contractLot = String(contractLot);
       if (formSizeUnit() === "lots" && typedLots > 0) {
-        var units = typedLots * contractLot;
-        row.dataset.canonicalLot = String(units);
-        row.dataset.lotSize = String(units);
+        var canonical = sizeStoredAsLots(inst) ? Math.max(1, Math.round(typedLots)) : typedLots * contractLot;
+        row.dataset.canonicalLot = String(canonical);
+        row.dataset.lotSize = String(canonical);
+        lotField.value = sizeInputFromCanonical(canonical, inst, row);
       }
       refreshLotFieldHint(lotField);
       return;
     }
     row.dataset.contractLot = String(contractLot);
+    var canonicalStored = Number(row.dataset.canonicalLot || row.dataset.lotSize);
+    if (lotField && lotField.dataset.auto === "1" && canonicalStored > 0) {
+      // Re-paint once contractLot is known so units (e.g. 65) never show as lots.
+      lotField.value = sizeInputFromCanonical(canonicalStored, inst, row, formSizeUnit());
+      refreshLotFieldHint(lotField);
+      return;
+    }
     if (lotField && lotField.value === "" && lotField.dataset.auto !== "") {
-      row.dataset.canonicalLot = String(contractLot);
-      row.dataset.lotSize = String(contractLot);
-      lotField.value = sizeInputFromCanonical(contractLot, inst, row);
+      if (sizeStoredAsLots(inst)) {
+        row.dataset.canonicalLot = "1";
+        row.dataset.lotSize = "1";
+        lotField.value = sizeInputFromCanonical(1, inst, row);
+      } else {
+        row.dataset.canonicalLot = String(contractLot);
+        row.dataset.lotSize = String(contractLot);
+        lotField.value = sizeInputFromCanonical(contractLot, inst, row);
+      }
       lotField.dataset.auto = "1";
     }
     refreshLotFieldHint(lotField);
@@ -2485,8 +2550,12 @@
         return;
       }
       if (row.dataset.lotSize && !row.dataset.lotKey) {
-        lotCache[key] = Number(row.dataset.contractLot || row.dataset.lotSize);
-        row.dataset.lotKey = key;
+        // Never cache total units as the per-lot size.
+        if (Number(row.dataset.contractLot) > 0) {
+          lotCache[key] = Number(row.dataset.contractLot);
+          row.dataset.lotKey = key;
+          applyContractLotToRow(row, lotCache[key], inst);
+        }
         return;
       }
       if (row.dataset.lotKey === key && Number(row.dataset.lotSize) > 0) return;

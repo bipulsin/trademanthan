@@ -43,6 +43,8 @@ from backend.services.multi_leg_upstox_sync import (
     canonical_underlying,
     classify_leg_count,
     group_new_legs,
+    shape_ladder_legs,
+    split_ladder_buckets,
     sync_from_upstox,
 )
 
@@ -515,14 +517,24 @@ def _listed_leg(row: Dict[str, Any], trade_date: date, broker: str) -> Optional[
     row_day = str(_first(row, "trade_date") or "").strip()[:10]
     if row_day and row_day != trade_date.isoformat():
         return None
-    lot = int(round(float(qty)))
-    if lot <= 0:
+    fill_qty = int(round(float(qty)))
+    if fill_qty <= 0:
         return None
     token = str(_first(row, "instrument_token", "instrument_key", "instrumentToken") or "").strip()
     if "|" in token:
         instrument_key = token
     else:
         instrument_key = constructed_option_key(root, expiry, float(strike), right)
+    contract_lot = None
+    try:
+        from backend.services.multi_leg_options import resolve_option_contract
+
+        resolved = resolve_option_contract(root, float(strike), right, expiry)
+        contract_lot = int(resolved.get("lot_size") or 0) or None
+        if resolved.get("instrument_key"):
+            instrument_key = resolved["instrument_key"]
+    except Exception:
+        contract_lot = None
     leg = {
         "instrument": root,
         "expiry": expiry,
@@ -531,7 +543,9 @@ def _listed_leg(row: Dict[str, Any], trade_date: date, broker: str) -> Optional[
         "side": side,
         "entry_price": float(price),
         "entry_time": stamp.astimezone(IST),
-        "lot_size": lot,
+        "lot_size": fill_qty,
+        "fill_qty": fill_qty,
+        "contract_lot": contract_lot,
         "instrument_key": instrument_key,
         "strategy_id": _strategy_id(row),
     }
@@ -670,7 +684,25 @@ def build_option_plan(
 
     creates: List[Dict[str, Any]] = []
     orphan_legs: List[Dict[str, Any]] = []
-    for group in group_new_legs(fresh):
+    ladder_groups, rest = split_ladder_buckets(fresh)
+    for group in ladder_groups:
+        key = (group[0]["instrument"], group[0]["expiry"])
+        strategy_ids = {str(leg.get("strategy_id") or "").strip() for leg in group}
+        shared_strategy = len(strategy_ids) == 1 and bool(next(iter(strategy_ids)))
+        if key in known_trades and not shared_strategy:
+            orphan_legs.extend(group)
+            continue
+        entry = min(leg["entry_time"] for leg in group).astimezone(IST).date()
+        creates.append({
+            "trade_type": "LADDER",
+            "instrument": key[0],
+            "expiry": key[1],
+            "entry_date": entry,
+            "legs": shape_ladder_legs(group),
+        })
+        if not shared_strategy:
+            known_trades.add(key)
+    for group in group_new_legs(rest):
         key = (group[0]["instrument"], group[0]["expiry"])
         strategy_ids = {str(leg.get("strategy_id") or "").strip() for leg in group}
         shared_strategy = len(strategy_ids) == 1 and bool(next(iter(strategy_ids)))

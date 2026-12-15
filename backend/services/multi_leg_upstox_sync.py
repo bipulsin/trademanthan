@@ -87,6 +87,117 @@ def classify_leg_count(n: int) -> str:
     return "UNCLASSIFIED"
 
 
+def _contract_bucket_key(leg: Dict[str, Any]) -> Optional[Tuple[Any, ...]]:
+    """Same underlying option contract (instrument, expiry, strike, CE/PE)."""
+    try:
+        instrument = str(leg.get("instrument") or "").strip().upper()
+        expiry = leg.get("expiry")
+        if isinstance(expiry, datetime):
+            expiry = expiry.date()
+        elif not isinstance(expiry, date):
+            expiry = _parse_date(expiry)
+        strike = float(leg.get("strike_price"))
+        right = str(leg.get("option_type") or "").strip().upper()
+    except (TypeError, ValueError):
+        return None
+    if not instrument or expiry is None or strike <= 0 or right not in ("CE", "PE"):
+        return None
+    return (instrument, expiry, round(strike, 4), right)
+
+
+def _units_to_lots(units: Any, contract_lot: Any) -> int:
+    """Convert filled contract units to whole lots (minimum 1)."""
+    try:
+        qty = float(units)
+        per = float(contract_lot) if contract_lot not in (None, "") else 0.0
+    except (TypeError, ValueError):
+        return 1
+    if qty <= 0:
+        return 1
+    if per > 0:
+        return max(1, int(round(qty / per)))
+    return max(1, int(round(qty)))
+
+
+def split_ladder_buckets(
+    legs: Sequence[Dict[str, Any]],
+) -> Tuple[List[List[Dict[str, Any]]], List[Dict[str, Any]]]:
+    """Split fills into same-day ladder candidates vs everything else.
+
+    A bucket is a ladder when the same instrument option (strike + CE/PE +
+    expiry) has both BUY and SELL fills on the sync day.
+    """
+    buckets: Dict[Tuple[Any, ...], List[Dict[str, Any]]] = {}
+    rest: List[Dict[str, Any]] = []
+    for leg in legs or []:
+        key = _contract_bucket_key(leg)
+        if key is None:
+            rest.append(leg)
+            continue
+        buckets.setdefault(key, []).append(leg)
+    ladders: List[List[Dict[str, Any]]] = []
+    for key in sorted(buckets, key=lambda item: (item[0], item[1].isoformat(), item[2], item[3])):
+        group = buckets[key]
+        sides = {str(leg.get("side") or "").strip().upper() for leg in group}
+        if "BUY" in sides and "SELL" in sides:
+            ladders.append(group)
+        else:
+            rest.extend(group)
+    return ladders, rest
+
+
+def shape_ladder_legs(fills: Sequence[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Map same-contract BUY/SELL fills into MAIN / ADJ / EXIT ladder legs.
+
+    Chronologically first fill is MAIN. Later same-side fills are ADJ. Opposite
+    side fills become EXIT legs (exit price = fill price).
+
+    ``lot_size`` stays as filled contract units (same as other equity trades) so
+    PnL stays (exit − entry) × units. The UI converts units ↔ lots via the
+    exchange contract size (fill units ÷ contract lot).
+    """
+    ordered = sorted(
+        fills,
+        key=lambda leg: (leg["entry_time"], str(leg.get("upstox_order_id") or "")),
+    )
+    if not ordered:
+        return []
+    main_side = str(ordered[0].get("side") or "").strip().upper()
+    shaped: List[Dict[str, Any]] = []
+    same_side_n = 0
+    main_entry = float(ordered[0]["entry_price"])
+    main_time = ordered[0]["entry_time"]
+    for fill in ordered:
+        row = dict(fill)
+        units = fill.get("fill_qty")
+        if units is None:
+            units = fill.get("lot_size")
+        try:
+            qty = int(round(float(units)))
+        except (TypeError, ValueError):
+            qty = 0
+        if qty <= 0:
+            qty = 1
+        row["lot_size"] = qty
+        # lots_count is informational for clients; storage remains units.
+        row["lots_count"] = _units_to_lots(qty, fill.get("contract_lot"))
+        side = str(fill.get("side") or "").strip().upper()
+        if side == main_side:
+            same_side_n += 1
+            row["qualifier"] = "MAIN" if same_side_n == 1 else "ADJ"
+            row["exit_price"] = None
+            row["exit_time"] = None
+        else:
+            row["qualifier"] = "EXIT"
+            row["exit_price"] = float(fill["entry_price"])
+            row["exit_time"] = fill["entry_time"]
+            row["entry_price"] = main_entry
+            row["entry_time"] = main_time
+            # Keep the fill side (BUY/SELL) so the journal shows the closing side.
+        shaped.append(row)
+    return shaped
+
+
 def _normalize_key(raw: Any) -> str:
     return str(raw or "").strip().upper().replace("/", "|").replace(":", "|")
 
@@ -392,12 +503,17 @@ def build_sync_plan(
         side = str(order.get("transaction_type") or order.get("side") or "").strip().upper()
         price = _fill_price(order)
         stamp = _fill_time(order)
-        if side not in ("BUY", "SELL") or price is None or stamp is None:
+        try:
+            fill_qty = int(round(float(order.get("filled_quantity") or 0)))
+        except (TypeError, ValueError):
+            fill_qty = 0
+        if side not in ("BUY", "SELL") or price is None or stamp is None or fill_qty <= 0:
             skipped_unmapped += 1
             continue
         if stamp.astimezone(IST).date() != as_of:
             continue
         known_ids.add(oid)
+        contract_lot = int(contract["lot_size"])
         fresh.append({
             "upstox_order_id": oid,
             "instrument": contract["instrument"],
@@ -407,13 +523,31 @@ def build_sync_plan(
             "side": side,
             "entry_price": price,
             "entry_time": stamp.astimezone(IST),
-            "lot_size": int(contract["lot_size"]),
+            # Non-ladder paths still store contract units; ladder shaping converts to lots.
+            "lot_size": fill_qty,
+            "fill_qty": fill_qty,
+            "contract_lot": contract_lot,
             "instrument_key": contract["instrument_key"],
         })
 
     creates: List[Dict[str, Any]] = []
     orphan_legs: List[Dict[str, Any]] = []
-    for group in group_new_legs(fresh):
+    ladder_groups, rest = split_ladder_buckets(fresh)
+    for group in ladder_groups:
+        key = (group[0]["instrument"], group[0]["expiry"])
+        if key in known_trades:
+            orphan_legs.extend(group)
+            continue
+        entry = min(leg["entry_time"] for leg in group).astimezone(IST).date()
+        creates.append({
+            "trade_type": "LADDER",
+            "instrument": key[0],
+            "expiry": key[1],
+            "entry_date": entry,
+            "legs": shape_ladder_legs(group),
+        })
+        known_trades.add(key)
+    for group in group_new_legs(rest):
         key = (group[0]["instrument"], group[0]["expiry"])
         # Same underlying and expiry as a journal trade (including one created
         # by an earlier group in this sync) stays an orphan. Do not attach.
@@ -505,6 +639,11 @@ def _insert_synced_leg(
     *,
     qualifier: Optional[str] = None,
 ) -> None:
+    role = str(qualifier or leg.get("qualifier") or "").strip().upper() or None
+    if role not in ("MAIN", "WING", "ADJ", "EXIT"):
+        role = None
+    exit_px = leg.get("exit_price") if role == "EXIT" else None
+    exit_tm = leg.get("exit_time") if role == "EXIT" else None
     db.execute(
         text(
             """
@@ -516,7 +655,7 @@ def _insert_synced_leg(
                 CAST(:id AS uuid),
                 CASE WHEN :trade_id IS NULL THEN NULL ELSE CAST(:trade_id AS uuid) END,
                 :qualifier, :side, :option_type, :strike_price, :leg_expiry_date,
-                :entry_price, :entry_time, NULL, NULL, NULL, NULL,
+                :entry_price, :entry_time, :exit_price, :exit_time, NULL, NULL,
                 :lot_size, :instrument_key, NULL, :upstox_order_id, :sort_order
             )
             """
@@ -524,13 +663,15 @@ def _insert_synced_leg(
         {
             "id": str(uuid.uuid4()),
             "trade_id": trade_id,
-            "qualifier": qualifier,
+            "qualifier": role,
             "side": leg["side"],
             "option_type": leg["option_type"],
             "strike_price": leg["strike_price"],
             "leg_expiry_date": leg["expiry"],
             "entry_price": leg["entry_price"],
             "entry_time": leg["entry_time"],
+            "exit_price": exit_px,
+            "exit_time": exit_tm,
             "lot_size": leg["lot_size"],
             "instrument_key": leg["instrument_key"],
             "upstox_order_id": leg["upstox_order_id"],
@@ -577,8 +718,14 @@ def _persist_plan(plan: Dict[str, Any], spots: Dict[str, Optional[float]]) -> No
             )
             # Straddle sync legs are the Main CE/PE pair; blank qualifier
             # would otherwise skip LTP ratio until the user edits the trade.
-            leg_qualifier = "MAIN" if created.get("trade_type") == "STRADDLE" else None
+            # Ladder legs already carry MAIN / ADJ / EXIT from shape_ladder_legs.
             for index, leg in enumerate(created["legs"]):
+                if created.get("trade_type") == "LADDER":
+                    leg_qualifier = leg.get("qualifier")
+                elif created.get("trade_type") == "STRADDLE":
+                    leg_qualifier = "MAIN"
+                else:
+                    leg_qualifier = None
                 _insert_synced_leg(db, trade_id, leg, index, qualifier=leg_qualifier)
         for index, leg in enumerate(plan.get("orphan_legs") or []):
             _insert_synced_leg(db, None, leg, index)

@@ -1822,8 +1822,8 @@ def _normalize_leg_input(
         key = str(raw.get("instrument_key") or "").strip() or None
         if not lot or lot <= 0 or not key:
             raise
-    # Ladder and crypto: lot_size is the lots the user entered. Equity/index
-    # keep the contract lot from the instrument master.
+    # Ladder + crypto: keep the client size (ladder = filled units across N lots;
+    # crypto = Delta lots). Other equity/index types use the master contract lot.
     if (preserve_lot or is_crypto_instrument(instrument)) and client_lot and client_lot > 0:
         lot = client_lot
     ltp = _as_float(raw.get("ltp"))
@@ -1938,7 +1938,33 @@ def _load_trade_rows(db, trade_id: Optional[str] = None, where_sql: str = "", pa
     return [_public_trade(grouped[tid]["header"], grouped[tid]["legs"]) for tid in order]
 
 
-def _public_leg(row: Dict[str, Any], *, instrument: Any = None) -> Dict[str, Any]:
+def _resolve_contract_lot_for_legs(instrument: Any, legs: Sequence[Dict[str, Any]]) -> Optional[int]:
+    """Units in one exchange lot for equity/index/MCX (crypto uses crypto helper)."""
+    crypto = contract_qty_per_lot(instrument)
+    if crypto is not None:
+        return None
+    for leg in legs or []:
+        try:
+            strike = leg.get("strike_price")
+            right = leg.get("option_type")
+            exp = _parse_date(leg.get("leg_expiry_date") or leg.get("expiry"))
+            if strike is None or not right or exp is None:
+                continue
+            resolved = resolve_option_contract(str(instrument or ""), strike, right, exp)
+            lot = _as_int(resolved.get("lot_size"))
+            if lot and lot > 0:
+                return lot
+        except Exception:
+            continue
+    return None
+
+
+def _public_leg(
+    row: Dict[str, Any],
+    *,
+    instrument: Any = None,
+    contract_lot: Optional[int] = None,
+) -> Dict[str, Any]:
     inst = instrument if instrument is not None else row.get("instrument")
     lot = _as_int(row.get("lot_size"))
     qty = effective_position_qty(inst, lot)
@@ -1961,6 +1987,7 @@ def _public_leg(row: Dict[str, Any], *, instrument: Any = None) -> Dict[str, Any
         "delta": _as_float(row.get("delta")),
         "lot_size": lot,
         "qty": qty,
+        "contract_lot_size": int(contract_lot) if contract_lot and contract_lot > 0 else None,
         "instrument_key": row.get("instrument_key"),
         "upstox_order_id": (str(row.get("upstox_order_id")).strip() if row.get("upstox_order_id") else None) or None,
     }
@@ -1975,7 +2002,10 @@ def _public_leg(row: Dict[str, Any], *, instrument: Any = None) -> Dict[str, Any
 
 def _public_trade(header: Dict[str, Any], legs: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
     instrument = header.get("instrument")
-    public_legs = [_public_leg(l, instrument=instrument) for l in legs]
+    equity_lot = _resolve_contract_lot_for_legs(instrument, legs)
+    public_legs = [
+        _public_leg(l, instrument=instrument, contract_lot=equity_lot) for l in legs
+    ]
     if _normalize_trade_type(header.get("trade_type")) == "LADDER":
         # Recompute from the main entry. Stored main-leg exits and exit-leg
         # entries from the old screen are not used for display or PnL.
@@ -1984,6 +2014,8 @@ def _public_trade(header: Dict[str, Any], legs: Sequence[Dict[str, Any]]) -> Dic
     expiry = _parse_date(header.get("expiry_date"))
     entry = _parse_date(header.get("entry_date"))
     per_lot = contract_qty_per_lot(instrument)
+    if per_lot is None and equity_lot:
+        per_lot = float(equity_lot)
     return {
         "id": str(header.get("trade_id") or header.get("id")),
         "trade_no": _as_int(header.get("trade_no")),
