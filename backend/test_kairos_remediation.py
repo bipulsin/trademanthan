@@ -242,14 +242,14 @@ def test_get_live_payload_watchdog_uses_late_freeze_trigger():
             "already_frozen": False,
             "session": {
                 "frozen": True,
-                "frozen_at": _ist(15, 32).isoformat(),
+                "frozen_at": _ist(11, 0).isoformat(),
                 "freeze_on_time": False,
                 "missed_freeze": True,
                 "freeze_trigger": kwargs.get("freeze_trigger"),
             },
         }
 
-    with mock.patch.object(kr_service, "_now_ist", return_value=_ist(15, 32)):
+    with mock.patch.object(kr_service, "_now_ist", return_value=_ist(11, 0)):
         with mock.patch.object(kr_service, "_today_ist", return_value=TD):
             with mock.patch.object(kr_service, "ensure_tables"):
                 with mock.patch.object(kr_service, "get_latest_upload", return_value=None):

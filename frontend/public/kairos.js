@@ -17,9 +17,13 @@
     logPayload: null,
     setupRun: null, // last successful /upload response
     wsArming: false,
+    liveInFlight: null,
+    liveFailures: 0,
+    lastGoodAt: null,
   };
 
   var S = window.kairosSetupStatus;
+  var F = window.kairosFreezeStatus;
 
   function apiBase() {
     if (typeof trademanthanApiBase === "function") return trademanthanApiBase();
@@ -285,6 +289,7 @@
     var isConfirmed = r.stage2_state === "CONFIRMED_BUY" || r.stage2_state === "CONFIRMED_SELL";
     var hasPaper = r.paper_trade && r.paper_trade.status !== "CLOSED";
     var hasActual = r.actual_trade && r.actual_trade.status !== "CLOSED";
+    var lateSignal = isConfirmed && (r.signal_late || r.tradable === false);
 
     var eventsHtml = events.length
       ? events
@@ -308,8 +313,10 @@
     } else {
       actionsHtml =
         '<button type="button" class="kr-btn kr-btn-xs" data-kr-paper="' + esc(r.symbol) + '"' +
-        (!isConfirmed || hasPaper ? " disabled" : "") +
-        ' title="Track paper trade exit discipline">' +
+        (!isConfirmed || hasPaper || lateSignal ? " disabled" : "") +
+        (lateSignal
+          ? ' title="Confirmation was detected late — not eligible for entry">'
+          : ' title="Track paper trade exit discipline">') +
         '<i class="fas fa-flask"></i> ' + (hasPaper ? "Paper Active" : "Track Paper Trade") +
         "</button>" +
         '<button type="button" class="kr-btn kr-btn-xs kr-btn-primary" data-kr-actual="' + esc(r.symbol) + '"' +
@@ -338,7 +345,11 @@
       '<div class="kr-detail-kv"><span>EMA5 / EMA9</span><strong>' + num(r.ema_5, 2) + " / " + num(r.ema_9, 2) + "</strong></div>" +
       '<div class="kr-detail-kv"><span>Confirmation 3 / 4</span><strong>' + confChipHtml(r.confirmation_3, "Confirmation 3") + " " + confChipHtml(r.confirmation_4, "Confirmation 4") + "</strong></div>" +
       '<div class="kr-detail-kv"><span>Current 1m Volume</span><strong>' + intNum(r.current_1m_volume) + volNote + "</strong></div>" +
-      '<div class="kr-detail-kv"><span>Signal candle time (IST)</span><strong>' + formatIstTime(r.signal_at, true) + (r.signal_late ? ' <span class="kr-chip kr-chip-hold" title="Evaluated later than candle close">LATE EVAL</span>' : "") + "</strong></div>" +
+      '<div class="kr-detail-kv"><span>Signal candle time (IST)</span><strong>' + formatIstTime(r.signal_at, true) + (r.signal_late ? ' <span class="kr-chip kr-chip-hold" title="Detected later than candle close — not tradable">LATE · NOT TRADABLE</span>' : "") + "</strong></div>" +
+      (r.detected_at
+        ? '<div class="kr-detail-kv"><span>Detected at (IST)</span><strong>' + formatIstTime(r.detected_at, true) +
+          (r.detection_lag_ms != null ? " · lag " + num(Number(r.detection_lag_ms) / 1000, 1) + "s" : "") + "</strong></div>"
+        : "") +
       '<div class="kr-detail-kv"><span>Evaluated at (IST)</span><strong>' + formatIstTime(r.evaluated_at, true) + (r.candle_source ? " · src " + esc(r.candle_source) : "") + "</strong></div>" +
       "</div>" +
       (r.stage2_reason ? '<div class="kr-detail-reason">' + esc(r.stage2_reason) + "</div>" : "") +
@@ -547,28 +558,18 @@
       dateShort.textContent = parts.length === 3 ? parts[2] + "/" + parts[1] : td;
     }
 
-    // Freeze banner — title reflects on-time vs late freeze (never imply 09:45 if late).
+    // Freeze banner: PENDING / IN PROGRESS / FAILED / FROZEN (FROZEN only from persisted frozen=true).
     var fzBanner = document.getElementById("krFreezeBanner");
     var fzSub = document.getElementById("krFreezeSub");
     var fzTitle = document.getElementById("krFreezeTitle");
     if (fzBanner) {
-      fzBanner.hidden = !isFrozen;
-      if (isFrozen) {
-        var onTime = sess.freeze_on_time !== false && !sess.missed_freeze;
-        if (fzTitle) {
-          fzTitle.textContent = onTime
-            ? sess.banner || "DAILY SCAN COMPLETED – FROZEN AT 09:45 AM"
-            : sess.banner || "STAGE 2 FROZEN LATE — NO RETROSPECTIVE SIGNALS";
-        }
-        if (fzSub) {
-          var fzTime = sess.frozen_at ? formatIstTime(sess.frozen_at, true) + " IST" : "—";
-          var trig = sess.freeze_trigger ? " · trigger " + sess.freeze_trigger : "";
-          fzSub.textContent =
-            "Frozen at " +
-            fzTime +
-            trig +
-            ". Candidate scanning stopped & final statuses locked. Active trade exit monitoring continues.";
-        }
+      var fz = F.describeFreeze(sess);
+      fzBanner.hidden = !fz.show;
+      fzBanner.setAttribute("data-freeze-status", fz.status);
+      fzBanner.className = "kr-freeze-banner kr-freeze-banner--" + fz.tone;
+      if (fz.show) {
+        if (fzTitle) fzTitle.textContent = fz.title;
+        if (fzSub) fzSub.textContent = fz.sub;
       }
     }
 
@@ -733,15 +734,31 @@
   }
 
   async function loadLive() {
-    try {
-      var data = await apiJson("/api/kairos/live", { headers: authHeaders(false) });
-      setBanner("");
-      renderPayload(data);
-      return data;
-    } catch (err) {
-      setBanner(err.message || "Failed to load Kairos live data", true);
-      return null;
-    }
+    // Never overlap /live requests: a slow server must not accumulate stacked polls.
+    if (state.liveInFlight) return state.liveInFlight;
+    state.liveInFlight = (async function () {
+      try {
+        var res = await fetchWithTimeout("/api/kairos/live", { headers: authHeaders(false) }, F.POLL_TIMEOUT_MS);
+        var data = await safeJson(res);
+        if (!res.ok) {
+          var detail = (data && (data.detail || data.error)) || "HTTP " + res.status;
+          throw new Error(typeof detail === "string" ? detail : S.detailMessage(detail, "HTTP " + res.status));
+        }
+        state.liveFailures = 0;
+        state.lastGoodAt = new Date();
+        setBanner("");
+        renderPayload(data);
+        return data;
+      } catch (err) {
+        state.liveFailures = (state.liveFailures || 0) + 1;
+        var e = err && err.name === "AbortError" ? new Error("timeout") : err;
+        setBanner(F.liveUnavailableMessage(state.lastGoodAt, e), true);
+        return null;
+      } finally {
+        state.liveInFlight = null;
+      }
+    })();
+    return state.liveInFlight;
   }
 
   async function fetchLiveOnce(timeoutMs) {
@@ -1158,11 +1175,13 @@
   }
 
   function startPolling() {
-    if (state.pollTimer) clearInterval(state.pollTimer);
-    state.pollTimer = setInterval(function () {
-      if (document.visibilityState !== "visible") return;
-      if (state.activeTab === "live") loadLive();
-    }, 5000);
+    if (state.pollTimer) clearTimeout(state.pollTimer);
+    // Self-scheduling: the next poll is queued only after the previous one finished, with backoff.
+    async function tick() {
+      if (document.visibilityState === "visible" && state.activeTab === "live") await loadLive();
+      state.pollTimer = setTimeout(tick, F.nextPollDelayMs(state.liveFailures));
+    }
+    state.pollTimer = setTimeout(tick, F.nextPollDelayMs(0));
   }
 
   document.addEventListener("DOMContentLoaded", function () {

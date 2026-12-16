@@ -6,11 +6,12 @@ never gate persistence or aggregation. Buckets use **exchange** timestamps
 """
 from __future__ import annotations
 
+import collections
 import logging
 import threading
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
-from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Deque, Dict, List, Optional, Sequence, Tuple
 
 import pytz
 
@@ -107,6 +108,11 @@ class Candle1m:
     i1_low: Optional[float] = None
     i1_close: Optional[float] = None
     i1_volume: Optional[int] = None
+    # Data-quality flag: the feed dropped/reconnected during this minute. Survives CLOSE.
+    partial: bool = False
+    # Incremented only by audited corrections of a CLOSED bar.
+    revision: int = 0
+    closed_at: Optional[datetime] = None
 
     def to_persist_dict(self) -> Dict[str, Any]:
         return {
@@ -125,6 +131,8 @@ class Candle1m:
             "tsq": self.tsq,
             "candle_source": self.candle_source,
             "state": self.state,
+            "partial": bool(self.partial),
+            "revision": int(self.revision),
             "tick_count": self.tick_count,
             "i1_open": self.i1_open,
             "i1_high": self.i1_high,
@@ -150,26 +158,89 @@ class Candle5mResult:
 
 ClosedBarCallback = Callable[[Candle1m], None]
 
+_PERSISTED_FIELDS = (
+    "open", "high", "low", "close", "oi_open", "oi_high", "oi_low", "oi_close",
+    "volume", "bid_depth_qty", "ask_depth_qty", "tbq", "tsq", "candle_source",
+)
+
+
+def _persist_view(c: Candle1m) -> Tuple[Any, ...]:
+    return tuple(getattr(c, f) for f in _PERSISTED_FIELDS)
+
 
 class MinuteCandleBuilder:
-    """In-memory 1m OHLC from LTP ticks; emits only CLOSED bars (bar_end ≤ now)."""
+    """In-memory 1m OHLC from LTP ticks with a strict bar lifecycle.
+
+    ``IN_PROGRESS`` (or ``PARTIAL`` after a feed reconnect inside the minute) →
+    ``CLOSED`` exactly once, when ``bar_end ≤ now``. ``on_closed`` fires exactly
+    once per bar at that transition (the ``partial`` flag is preserved on the
+    closed bar). A CLOSED bar is immutable: late ticks are counted and ignored;
+    the only way to change it is :meth:`correct_closed_bar` (audited, bumps
+    ``revision`` and re-emits once per correction).
+
+    Readers must use :meth:`snapshot_for` — it never closes, emits or persists.
+    """
 
     def __init__(
         self,
         *,
         on_closed: Optional[ClosedBarCallback] = None,
         now_fn: Optional[Callable[[], datetime]] = None,
+        late_tick_grace_sec: float = 10.0,
     ) -> None:
         self._lock = threading.RLock()
+        self._late_tick_grace_sec = float(late_tick_grace_sec)
+        self._audit: Deque[Dict[str, Any]] = collections.deque(maxlen=200)
         self._state: Dict[Tuple[str, datetime], Candle1m] = {}
+        self._by_ik: Dict[str, Dict[datetime, Candle1m]] = {}
+        self._open: set = set()  # keys of bars not yet CLOSED
         self._on_closed = on_closed
         self._now_fn = now_fn or (lambda: datetime.now(IST))
-        self._emitted: set = set()  # (ik, minute_start) already emitted closed
+        self._emitted: Dict[Tuple[str, datetime], int] = {}  # key -> revision emitted
+        self.counters: Dict[str, int] = {
+            "closed_total": 0,
+            "closed_partial_total": 0,
+            "emits_total": 0,
+            "duplicate_emit_blocked": 0,
+            "late_ticks_ignored": 0,
+            "late_tick_corrections": 0,
+            "i1_after_close": 0,
+            "corrections_total": 0,
+            "reconnect_marked_partial": 0,
+            "reconnect_closed_ended": 0,
+            "evicted": 0,
+        }
 
     def reset(self) -> None:
         with self._lock:
             self._state.clear()
+            self._by_ik.clear()
+            self._open.clear()
             self._emitted.clear()
+
+    def evict_before(self, day_start: datetime) -> int:
+        """Drop bars whose minute is before ``day_start`` (daily roll). Open ones are closed first."""
+        cutoff = ensure_ist(day_start)
+        to_emit: List[Candle1m] = []
+        with self._lock:
+            old = [k for k in self._state if k[1] < cutoff]
+            for k in old:
+                c = self._state[k]
+                if c.state != STATE_CLOSED and self._close_locked(c, ensure_ist(self._now_fn())):
+                    to_emit.append(c)
+        self._emit_all(to_emit)
+        with self._lock:
+            for k in old:
+                self._state.pop(k, None)
+                self._open.discard(k)
+                self._emitted.pop(k, None)
+                per = self._by_ik.get(k[0])
+                if per is not None:
+                    per.pop(k[1], None)
+                    if not per:
+                        self._by_ik.pop(k[0], None)
+            self.counters["evicted"] += len(old)
+        return len(old)
 
     def get(self, instrument_key: str, minute_start: datetime) -> Optional[Candle1m]:
         k = (instrument_key, floor_minute(minute_start))
@@ -177,27 +248,129 @@ class MinuteCandleBuilder:
             c = self._state.get(k)
             return None if c is None else c
 
+    # ------------------------------------------------------------------ lifecycle helpers
+    def _put_locked(self, c: Candle1m) -> None:
+        k = (c.instrument_key, c.minute_start)
+        self._state[k] = c
+        self._by_ik.setdefault(c.instrument_key, {})[c.minute_start] = c
+        if c.state != STATE_CLOSED:
+            self._open.add(k)
+
+    def _close_locked(self, c: Candle1m, now: datetime) -> bool:
+        """Transition to CLOSED once. Returns True only on the transition."""
+        if c.state == STATE_CLOSED:
+            return False
+        if c.state == STATE_PARTIAL:
+            c.partial = True
+        c.state = STATE_CLOSED
+        c.closed_at = now
+        self._open.discard((c.instrument_key, c.minute_start))
+        self.counters["closed_total"] += 1
+        if c.partial:
+            self.counters["closed_partial_total"] += 1
+        return True
+
+    def _emit_all(self, bars: Sequence[Candle1m]) -> None:
+        for c in bars:
+            self._emit_closed(c)
+
+    def _close_ended_for_ik_locked(self, ik: str, now: datetime) -> List[Candle1m]:
+        out: List[Candle1m] = []
+        per = self._by_ik.get(ik)
+        if not per:
+            return out
+        for ms in [m for m in per if (ik, m) in self._open]:
+            c = per[ms]
+            if bar_end_1m(ms) <= now and self._close_locked(c, now):
+                out.append(c)
+        return out
+
+    # ------------------------------------------------------------------ feed events
     def mark_partial_on_reconnect(self, instrument_keys: Optional[Sequence[str]] = None) -> List[Candle1m]:
-        """Mark in-progress 1m bars PARTIAL after a socket drop (resume continues)."""
+        """After a socket drop: open bars of the current minute → PARTIAL; ended open bars close now.
+
+        No bar is left in a permanent PARTIAL state — every PARTIAL bar closes (once)
+        at its bar_end via the normal lifecycle.
+        """
+        now = ensure_ist(self._now_fn())
+        keys_filter = set(instrument_keys) if instrument_keys is not None else None
         touched: List[Candle1m] = []
+        to_emit: List[Candle1m] = []
         with self._lock:
-            for (ik, _ms), c in self._state.items():
-                if instrument_keys is not None and ik not in instrument_keys:
+            for k in list(self._open):
+                ik, ms = k
+                if keys_filter is not None and ik not in keys_filter:
+                    continue
+                c = self._state.get(k)
+                if c is None:
+                    self._open.discard(k)
                     continue
                 if c.state == STATE_IN_PROGRESS:
                     c.state = STATE_PARTIAL
+                    c.partial = True
                     touched.append(c)
+                    self.counters["reconnect_marked_partial"] += 1
+                if bar_end_1m(ms) <= now and self._close_locked(c, now):
+                    to_emit.append(c)
+                    self.counters["reconnect_closed_ended"] += 1
+        self._emit_all(to_emit)
         for c in touched:
             logger.warning(
-                "olh candle_builder reconnect PARTIAL ik=%s minute=%s ticks=%s",
+                "olh candle_builder reconnect PARTIAL ik=%s minute=%s ticks=%s state=%s",
                 c.instrument_key,
                 c.minute_start.isoformat(),
                 c.tick_count,
+                c.state,
             )
         return touched
 
+    def _apply_tick_locked(self, c: Candle1m, tick: TickEvent, ts: datetime, ltp: float, tick_id: str) -> None:
+        # Out-of-order: still update H/L/C; open stays first-seen by exchange order.
+        if c.first_tick_ts is None or ts < c.first_tick_ts:
+            c.open = ltp
+            c.first_tick_ts = ts
+            if tick.oi is not None:
+                c.oi_open = tick.oi
+        if c.last_tick_ts is None or ts >= c.last_tick_ts:
+            c.close = ltp
+            c.last_tick_ts = ts
+            if tick.oi is not None:
+                c.oi_close = tick.oi
+        c.high = max(float(c.high), ltp)
+        c.low = min(float(c.low), ltp)
+        if tick.oi is not None:
+            c.oi_high = tick.oi if c.oi_high is None else max(int(c.oi_high), int(tick.oi))
+            c.oi_low = tick.oi if c.oi_low is None else min(int(c.oi_low), int(tick.oi))
+            if c.oi_open is None:
+                c.oi_open = tick.oi
+            if c.oi_close is None or ts >= (c.last_tick_ts or ts):
+                c.oi_close = tick.oi
+        if tick.volume is not None:
+            prev = c.volume
+            c.volume = int(tick.volume) if prev is None else max(int(prev), int(tick.volume))
+        if tick.bid_depth_qty is not None:
+            c.bid_depth_qty = int(tick.bid_depth_qty)
+        if tick.ask_depth_qty is not None:
+            c.ask_depth_qty = int(tick.ask_depth_qty)
+        if tick.tbq is not None:
+            c.tbq = int(tick.tbq)
+        if tick.tsq is not None:
+            c.tsq = int(tick.tsq)
+        if tick.candle_source == "i1":
+            c.candle_source = "i1"
+        c.tick_count = int(c.tick_count) + 1
+        c.seen_tick_ids.add(tick_id)
+        # Cap de-dupe set
+        if len(c.seen_tick_ids) > 2000:
+            c.seen_tick_ids = set(list(c.seen_tick_ids)[-500:])
+
     def ingest_tick(self, tick: TickEvent) -> Optional[Candle1m]:
-        """Apply one tick. Returns updated candle (may still be IN_PROGRESS)."""
+        """Apply one tick. Returns the bar (may still be open).
+
+        A tick for a CLOSED bar is applied only within ``late_tick_grace_sec`` of
+        bar_end, as an audited correction (revision+1, one re-emit per change);
+        later ticks are counted and ignored.
+        """
         if tick.ltp is None or float(tick.ltp) <= 0:
             return None
         ltp = float(tick.ltp)
@@ -211,13 +384,34 @@ class MinuteCandleBuilder:
         if tick_id is None:
             tick_id = f"{ik}|{ts.isoformat()}|{ltp:.8f}|{tick.oi}|{tick.volume}"
 
+        to_emit: List[Candle1m] = []
         with self._lock:
             k = (ik, minute)
             c = self._state.get(k)
             if c is not None and tick_id in c.seen_tick_ids:
                 return c  # duplicate — ignore
-
-            if c is None:
+            if c is not None and c.state == STATE_CLOSED:
+                now = ensure_ist(self._now_fn())
+                late_by = (now - bar_end_1m(minute)).total_seconds()
+                if late_by > self._late_tick_grace_sec:
+                    self.counters["late_ticks_ignored"] += 1
+                    return c
+                before = _persist_view(c)
+                self._apply_tick_locked(c, tick, ts, ltp, tick_id)
+                if _persist_view(c) != before:
+                    c.revision += 1
+                    self.counters["late_tick_corrections"] += 1
+                    self._audit.append(
+                        {
+                            "ik": ik,
+                            "minute": minute.isoformat(),
+                            "revision": c.revision,
+                            "reason": f"late_tick +{late_by:.1f}s after close",
+                            "at": now.isoformat(),
+                        }
+                    )
+                    to_emit.append(c)
+            elif c is None:
                 c = Candle1m(
                     instrument_key=ik,
                     minute_start=minute,
@@ -241,50 +435,14 @@ class MinuteCandleBuilder:
                     last_tick_ts=ts,
                 )
                 c.seen_tick_ids.add(tick_id)
-                self._state[k] = c
+                self._put_locked(c)
             else:
-                # Out-of-order: still update H/L/C; open stays first-seen by exchange order.
-                if c.first_tick_ts is None or ts < c.first_tick_ts:
-                    c.open = ltp
-                    c.first_tick_ts = ts
-                    if tick.oi is not None:
-                        c.oi_open = tick.oi
-                if c.last_tick_ts is None or ts >= c.last_tick_ts:
-                    c.close = ltp
-                    c.last_tick_ts = ts
-                    if tick.oi is not None:
-                        c.oi_close = tick.oi
-                c.high = max(float(c.high), ltp)
-                c.low = min(float(c.low), ltp)
-                if tick.oi is not None:
-                    c.oi_high = tick.oi if c.oi_high is None else max(int(c.oi_high), int(tick.oi))
-                    c.oi_low = tick.oi if c.oi_low is None else min(int(c.oi_low), int(tick.oi))
-                    if c.oi_open is None:
-                        c.oi_open = tick.oi
-                    if c.oi_close is None or ts >= (c.last_tick_ts or ts):
-                        c.oi_close = tick.oi
-                if tick.volume is not None:
-                    prev = c.volume
-                    c.volume = int(tick.volume) if prev is None else max(int(prev), int(tick.volume))
-                if tick.bid_depth_qty is not None:
-                    c.bid_depth_qty = int(tick.bid_depth_qty)
-                if tick.ask_depth_qty is not None:
-                    c.ask_depth_qty = int(tick.ask_depth_qty)
-                if tick.tbq is not None:
-                    c.tbq = int(tick.tbq)
-                if tick.tsq is not None:
-                    c.tsq = int(tick.tsq)
-                if tick.candle_source == "i1":
-                    c.candle_source = "i1"
-                c.tick_count = int(c.tick_count) + 1
-                c.seen_tick_ids.add(tick_id)
-                # Cap de-dupe set
-                if len(c.seen_tick_ids) > 2000:
-                    c.seen_tick_ids = set(list(c.seen_tick_ids)[-500:])
+                self._apply_tick_locked(c, tick, ts, ltp, tick_id)
 
-            self._maybe_close_older(ik, minute)
-            self._maybe_close_if_ended(c)
-            return c
+            now = ensure_ist(self._now_fn())
+            to_emit.extend(self._close_ended_for_ik_locked(ik, now))
+        self._emit_all(to_emit)
+        return c
 
     def attach_i1(
         self,
@@ -297,9 +455,14 @@ class MinuteCandleBuilder:
         close: float,
         volume: Optional[int] = None,
     ) -> Optional[Candle1m]:
-        """Store official I1 OHLC alongside tick-built candle (does not overwrite OHL)."""
+        """Store official I1 OHLC alongside tick-built candle (does not overwrite OHL).
+
+        On a CLOSED bar only the I1 metadata is updated (not persisted by the
+        builder, no re-emit) — the tick-built OHLC stays immutable.
+        """
         minute = floor_minute(minute_start)
         ik = str(instrument_key or "").strip()
+        to_emit: List[Candle1m] = []
         with self._lock:
             k = (ik, minute)
             c = self._state.get(k)
@@ -317,59 +480,87 @@ class MinuteCandleBuilder:
                     tick_count=0,
                     state=STATE_IN_PROGRESS,
                 )
-                self._state[k] = c
+                self._put_locked(c)
+            elif c.state == STATE_CLOSED:
+                self.counters["i1_after_close"] += 1
             c.i1_open = float(open_)
             c.i1_high = float(high)
             c.i1_low = float(low)
             c.i1_close = float(close)
             if volume is not None:
                 c.i1_volume = int(volume)
-            self._maybe_close_if_ended(c)
-            return c
+            now = ensure_ist(self._now_fn())
+            if bar_end_1m(c.minute_start) <= now and self._close_locked(c, now):
+                to_emit.append(c)
+        self._emit_all(to_emit)
+        return c
+
+    def correct_closed_bar(
+        self,
+        instrument_key: str,
+        minute_start: datetime,
+        *,
+        reason: str,
+        **fields: Any,
+    ) -> Optional[Candle1m]:
+        """Audited correction of a CLOSED bar. Re-emits once iff any field changed."""
+        if not str(reason or "").strip():
+            raise ValueError("correction requires a reason")
+        allowed = {"open", "high", "low", "close", "volume", "oi_open", "oi_high", "oi_low", "oi_close"}
+        bad = set(fields) - allowed
+        if bad:
+            raise ValueError(f"fields not correctable: {sorted(bad)}")
+        k = (str(instrument_key or "").strip(), floor_minute(minute_start))
+        with self._lock:
+            c = self._state.get(k)
+            if c is None or c.state != STATE_CLOSED:
+                return None
+            before = {f: getattr(c, f) for f in fields}
+            changed = {f: v for f, v in fields.items() if before.get(f) != v}
+            if not changed:
+                return c
+            for f, v in changed.items():
+                setattr(c, f, v)
+            c.revision += 1
+            self.counters["corrections_total"] += 1
+            self._audit.append(
+                {"ik": k[0], "minute": k[1].isoformat(), "revision": c.revision, "reason": reason, "fields": dict(changed)}
+            )
+        logger.warning(
+            "olh candle_builder AUDIT correction ik=%s minute=%s rev=%s reason=%s before=%s after=%s",
+            k[0],
+            k[1].isoformat(),
+            c.revision,
+            reason,
+            {f: before[f] for f in changed},
+            changed,
+        )
+        self._emit_closed(c)
+        return c
 
     def flush_closed(self, now: Optional[datetime] = None) -> List[Candle1m]:
-        """Close and emit any bars whose bar_end ≤ now."""
+        """Close and emit bars whose bar_end ≤ now. Idempotent: each bar is returned once."""
         now = ensure_ist(now or self._now_fn())
         closed: List[Candle1m] = []
         with self._lock:
-            for c in list(self._state.values()):
-                if bar_end_1m(c.minute_start) <= now and c.state != STATE_CLOSED:
-                    was = c.state
-                    c.state = STATE_CLOSED if was != STATE_PARTIAL else STATE_PARTIAL
-                    # PARTIAL stays PARTIAL when closing after reconnect.
-                    if was == STATE_PARTIAL:
-                        c.state = STATE_PARTIAL
-                    else:
-                        c.state = STATE_CLOSED
+            for k in list(self._open):
+                c = self._state.get(k)
+                if c is None:
+                    self._open.discard(k)
+                    continue
+                if bar_end_1m(c.minute_start) <= now and self._close_locked(c, now):
                     closed.append(c)
-        for c in closed:
-            self._emit_closed(c)
+        self._emit_all(closed)
         return closed
-
-    def _maybe_close_older(self, ik: str, current_minute: datetime) -> None:
-        now = ensure_ist(self._now_fn())
-        for (k_ik, ms), c in list(self._state.items()):
-            if k_ik != ik:
-                continue
-            if ms >= current_minute:
-                continue
-            if bar_end_1m(ms) <= now and c.state != STATE_CLOSED:
-                if c.state != STATE_PARTIAL:
-                    c.state = STATE_CLOSED
-                self._emit_closed(c)
-
-    def _maybe_close_if_ended(self, c: Candle1m) -> None:
-        now = ensure_ist(self._now_fn())
-        if bar_end_1m(c.minute_start) <= now and c.state == STATE_IN_PROGRESS:
-            c.state = STATE_CLOSED
-            self._emit_closed(c)
 
     def _emit_closed(self, c: Candle1m) -> None:
         key = (c.instrument_key, c.minute_start)
-        if key in self._emitted:
-            # Re-emit allowed for OOO updates after close — still call persist callback.
-            pass
-        self._emitted.add(key)
+        with self._lock:
+            if self._emitted.get(key) == c.revision:
+                self.counters["duplicate_emit_blocked"] += 1
+                return
+            self._emitted[key] = c.revision
+            self.counters["emits_total"] += 1
         if self._on_closed is not None:
             try:
                 self._on_closed(c)
@@ -379,6 +570,72 @@ class MinuteCandleBuilder:
                     c.instrument_key,
                     c.minute_start.isoformat(),
                 )
+
+    # ------------------------------------------------------------------ readers / metrics
+    def snapshot_for(
+        self,
+        instrument_key: str,
+        session_date: Any = None,
+        now: Optional[datetime] = None,
+    ) -> List[Dict[str, Any]]:
+        """Read-only copy of one instrument's bars. Never closes, emits or persists.
+
+        ``state`` is the effective state at ``now``: an open bar whose bar_end has
+        passed is reported CLOSED (the feed/writer thread performs the real close).
+        """
+        now = ensure_ist(now or self._now_fn())
+        out: List[Dict[str, Any]] = []
+        with self._lock:
+            per = dict(self._by_ik.get(instrument_key) or {})
+            for ms, c in per.items():
+                ms_ist = ms.astimezone(IST)
+                if session_date is not None and ms_ist.date() != session_date:
+                    continue
+                ended = bar_end_1m(ms) <= now
+                state = STATE_CLOSED if (c.state == STATE_CLOSED or ended) else c.state
+                out.append(
+                    {
+                        "timestamp": ms_ist,
+                        "open": float(c.open),
+                        "high": float(c.high),
+                        "low": float(c.low),
+                        "close": float(c.close),
+                        "volume": c.volume,
+                        "state": state,
+                        "partial": bool(c.partial or c.state == STATE_PARTIAL),
+                        "revision": int(c.revision),
+                    }
+                )
+        out.sort(key=lambda r: r["timestamp"])
+        return out
+
+    def stats(self, now: Optional[datetime] = None) -> Dict[str, Any]:
+        now = ensure_ist(now or self._now_fn())
+        with self._lock:
+            partial_open = 0
+            oldest_partial_age = 0.0
+            oldest_past_end = 0.0
+            for k in self._open:
+                c = self._state.get(k)
+                if c is None:
+                    continue
+                if c.state == STATE_PARTIAL:
+                    partial_open += 1
+                    age = (now - c.minute_start).total_seconds()
+                    oldest_partial_age = max(oldest_partial_age, age)
+                past = (now - bar_end_1m(c.minute_start)).total_seconds()
+                if past > 0:
+                    oldest_past_end = max(oldest_past_end, past)
+            return {
+                "bars_in_memory": len(self._state),
+                "instruments": len(self._by_ik),
+                "open_bars": len(self._open),
+                "partial_open": partial_open,
+                "oldest_partial_age_sec": round(oldest_partial_age, 1),
+                "oldest_open_past_end_sec": round(oldest_past_end, 1),
+                **dict(self.counters),
+                "recent_corrections": list(self._audit)[-20:],
+            }
 
 
 def aggregate_5m_from_1m(

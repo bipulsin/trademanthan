@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+from typing import Any
 
 STRATEGY_KEY = "kairos"
 PRIORITY_PROVIDER_NAME = "kairos"
@@ -121,10 +122,32 @@ TICK_SAMPLED_CANDLE_SOURCES = frozenset(
 )
 
 # Freeze watchdog: scheduled freeze is "on time" within this many seconds of 09:45:00.
+# Measured at PERSIST time (frozen_at is the wall clock of the persist, never the job start).
 FREEZE_ON_TIME_GRACE_SEC = 90
 # Postgres advisory lock keys for multi-worker cycle / freeze guards.
 PG_LOCK_KAIROS_1M_CYCLE = 81452001
 PG_LOCK_KAIROS_FREEZE = 81452002
+
+
+def freeze_lock_key(trade_date: Any) -> int:
+    """Per-trade-date freeze lock: a stuck freeze for one day can never block the next day's."""
+    return PG_LOCK_KAIROS_FREEZE * 100_000_000 + int(trade_date.strftime("%Y%m%d"))
+
+
+# Bounded freeze: the optional final evaluation is time-boxed; the freeze then persists from DB state.
+FREEZE_FINAL_EVAL_BUDGET_SEC = 20.0
+FREEZE_MAX_SYMBOLS = 24
+# A freeze IN_PROGRESS longer than this is STUCK: the watchdog cancels it and freezes from DB state.
+FREEZE_STUCK_SEC = 120.0
+# UI shows FREEZE PENDING from this time until the freeze persists.
+FREEZE_PENDING_FROM_HHMM = (9, 44)
+# C4 timing integrity: a confirmation detected more than this after its candle closed is LATE
+# (rule outcome unchanged, tradable=False). Measured against the per-symbol detection wall clock.
+C4_DETECTION_GRACE_SEC = 120
+# Independent active-trade exit monitor cadence (runs regardless of freeze / 1m cycle state).
+EXIT_MONITOR_INTERVAL_SEC = 30
+# 1m cycle evaluation budget: symbols not reached are left as persisted and retried next cycle.
+CYCLE_EVAL_BUDGET_SEC = 45.0
 # Serialises ensure_tables DDL across workers (concurrent ALTER / CREATE INDEX can deadlock).
 PG_LOCK_KAIROS_DDL = 81452004
 # Morning Setup upload: (namespace, trade_date ordinal) transaction lock serialises uploads per day.

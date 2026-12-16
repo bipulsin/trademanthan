@@ -1,0 +1,56 @@
+{
+ "existing_data_unchanged": {
+  "kairos_stage2_sessions": true,
+  "kairos_preopen_stocks": true,
+  "kairos_stage2_events": true,
+  "kairos_uploads": true,
+  "kairos_trades": true
+ },
+ "row_counts": {
+  "kairos_stage2_sessions": 7,
+  "kairos_preopen_stocks": 1308,
+  "kairos_stage2_events": 109,
+  "kairos_uploads": 9,
+  "kairos_trades": 0
+ },
+ "row_counts_after_live_read": {
+  "kairos_stage2_sessions": 7,
+  "kairos_preopen_stocks": 1308,
+  "kairos_stage2_events": 109,
+  "kairos_uploads": 9,
+  "kairos_trades": 0
+ },
+ "columns_added": {
+  "kairos_stage2_sessions": [
+   "freeze_status",
+   "freeze_started_at",
+   "freeze_failure_reason",
+   "final_eval_partial"
+  ],
+  "kairos_preopen_stocks": [
+   "detected_at",
+   "c4_candle_close_at",
+   "detection_lag_ms",
+   "tradable"
+  ],
+  "kairos_stage2_events": [
+   "detected_at",
+   "detection_lag_ms"
+  ],
+  "kairos_uploads": [],
+  "kairos_trades": []
+ },
+ "columns_removed": {
+  "kairos_stage2_sessions": [],
+  "kairos_preopen_stocks": [],
+  "kairos_stage2_events": [],
+  "kairos_uploads": [],
+  "kairos_trades": []
+ },
+ "session_1612_original_columns_unchanged": true,
+ "session_1612_updated_at_unchanged": true,
+ "session_1612_frozen_after_live_read": false,
+ "live_freeze_status": "FAILED",
+ "live_freeze_failure_reason": "MISSED \u2014 session closed without a persisted freeze",
+ "live_frozen": false
+}

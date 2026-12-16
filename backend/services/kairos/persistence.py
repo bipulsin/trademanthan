@@ -8,7 +8,9 @@ from __future__ import annotations
 
 import json
 import logging
-from datetime import date, datetime
+import threading
+import time as _time
+from datetime import date, datetime, timezone
 from typing import Any, Dict, List, Optional
 
 import pytz
@@ -32,6 +34,7 @@ from backend.services.kairos.config import (
     UPLOAD_OUTCOME_CREATED,
     UPLOAD_OUTCOME_IDEMPOTENT,
     UPLOAD_OUTCOME_REPLACED,
+    freeze_lock_key,
 )
 
 logger = logging.getLogger(__name__)
@@ -193,6 +196,17 @@ _ADDITIVE_STOCK_COLS = [
     "ALTER TABLE kairos_stage2_sessions ADD COLUMN IF NOT EXISTS freeze_reason TEXT",
     "ALTER TABLE kairos_stage2_sessions ADD COLUMN IF NOT EXISTS freeze_on_time BOOLEAN",
     "ALTER TABLE kairos_stage2_sessions ADD COLUMN IF NOT EXISTS missed_freeze BOOLEAN NOT NULL DEFAULT FALSE",
+    # 2026-12-16 incident remediation (additive): honest C4 detection timing + freeze state machine.
+    "ALTER TABLE kairos_preopen_stocks ADD COLUMN IF NOT EXISTS detected_at TIMESTAMPTZ",
+    "ALTER TABLE kairos_preopen_stocks ADD COLUMN IF NOT EXISTS c4_candle_close_at TIMESTAMPTZ",
+    "ALTER TABLE kairos_preopen_stocks ADD COLUMN IF NOT EXISTS detection_lag_ms BIGINT",
+    "ALTER TABLE kairos_preopen_stocks ADD COLUMN IF NOT EXISTS tradable BOOLEAN",
+    "ALTER TABLE kairos_stage2_events ADD COLUMN IF NOT EXISTS detected_at TIMESTAMPTZ",
+    "ALTER TABLE kairos_stage2_events ADD COLUMN IF NOT EXISTS detection_lag_ms BIGINT",
+    "ALTER TABLE kairos_stage2_sessions ADD COLUMN IF NOT EXISTS freeze_status VARCHAR(16)",
+    "ALTER TABLE kairos_stage2_sessions ADD COLUMN IF NOT EXISTS freeze_started_at TIMESTAMPTZ",
+    "ALTER TABLE kairos_stage2_sessions ADD COLUMN IF NOT EXISTS freeze_failure_reason TEXT",
+    "ALTER TABLE kairos_stage2_sessions ADD COLUMN IF NOT EXISTS final_eval_partial BOOLEAN",
     # Morning Setup idempotency (additive): content hash + one active hashed upload per trade_date.
     "ALTER TABLE kairos_uploads ADD COLUMN IF NOT EXISTS csv_sha256 VARCHAR(64)",
     "ALTER TABLE kairos_uploads ADD COLUMN IF NOT EXISTS request_id VARCHAR(64)",
@@ -217,6 +231,7 @@ _STOCK_SELECT_COLS = """
     vol_confirm_status, vol_ratio_prev, vol_ratio_or, acceptance_status,
     stage2_state, stage2_reason, signal_at, stage2_frozen,
     evaluated_at, candle_source, candle_complete, evaluation_status, signal_late,
+    detected_at, c4_candle_close_at, detection_lag_ms, tradable,
     signal_stage, armed_at, ready_at, ready_time_hhmm, ready_trigger_close,
     last_bar_time, updated_at
 """
@@ -496,7 +511,8 @@ def persist_stage1_upload(
         if has_existing:
             with _ADVISORY_LOCK_GUARD:
                 held_here = any(
-                    k in _ADVISORY_LOCK_CONNS for k in (PG_LOCK_KAIROS_1M_CYCLE, PG_LOCK_KAIROS_FREEZE)
+                    k in _ADVISORY_LOCK_CONNS
+                    for k in (PG_LOCK_KAIROS_1M_CYCLE, PG_LOCK_KAIROS_FREEZE, freeze_lock_key(trade_date))
                 )
             if held_here:
                 raise KairosUploadConflict(
@@ -511,7 +527,10 @@ def persist_stage1_upload(
             freeze_free = db.execute(
                 text("SELECT pg_try_advisory_xact_lock(:k)"), {"k": PG_LOCK_KAIROS_FREEZE}
             ).scalar()
-            if not (cycle_free and freeze_free):
+            day_freeze_free = db.execute(
+                text("SELECT pg_try_advisory_xact_lock(:k)"), {"k": freeze_lock_key(trade_date)}
+            ).scalar()
+            if not (cycle_free and freeze_free and day_freeze_free):
                 raise KairosUploadConflict(
                     "STAGE2_CYCLE_RUNNING",
                     "A Stage 2 evaluation is running right now; replacement refused. Existing data kept.",
@@ -973,7 +992,16 @@ def update_stock_live_states(
                         candle_source = COALESCE(:candle_source, candle_source),
                         candle_complete = COALESCE(:candle_complete, candle_complete),
                         evaluation_status = COALESCE(:evaluation_status, evaluation_status),
-                        signal_late = COALESCE(:signal_late, signal_late),
+                        -- Lateness is monotonic and detection timing is write-once: a later
+                        -- re-evaluation (TERMINAL / FROZEN) can never make a late signal look on time.
+                        signal_late = signal_late OR COALESCE(:signal_late, FALSE),
+                        detected_at = COALESCE(detected_at, :detected_at),
+                        c4_candle_close_at = COALESCE(c4_candle_close_at, :c4_candle_close_at),
+                        detection_lag_ms = COALESCE(detection_lag_ms, :detection_lag_ms),
+                        tradable = CASE
+                            WHEN tradable IS NOT NULL THEN tradable AND COALESCE(:tradable, tradable)
+                            ELSE :tradable
+                        END,
                         signal_stage = COALESCE(:signal_stage, signal_stage),
                         armed_at = COALESCE(:armed_at, armed_at),
                         ready_at = COALESCE(:ready_at, ready_at),
@@ -1033,6 +1061,10 @@ def update_stock_live_states(
                     "candle_complete": u.get("candle_complete"),
                     "evaluation_status": u.get("evaluation_status"),
                     "signal_late": u.get("signal_late"),
+                    "detected_at": u.get("detected_at"),
+                    "c4_candle_close_at": u.get("c4_candle_close_at"),
+                    "detection_lag_ms": u.get("detection_lag_ms"),
+                    "tradable": u.get("tradable"),
                     "signal_stage": u.get("signal_stage"),
                     "armed_at": u.get("armed_at"),
                     "ready_at": u.get("ready_at"),
@@ -1059,6 +1091,7 @@ _SESSION_COLS = """
     trade_date, selected_bullish_count, selected_bearish_count,
     max_per_side, frozen, frozen_at, final_snapshot,
     freeze_trigger, freeze_reason, freeze_on_time, missed_freeze,
+    freeze_status, freeze_started_at, freeze_failure_reason, final_eval_partial,
     created_at, updated_at
 """
 
@@ -1087,6 +1120,7 @@ def get_stage2_session(trade_date: date) -> Optional[Dict[str, Any]]:
 # whichever request draws that connection next, and unlocking from any other backend is a
 # silent no-op. Closing a NullPool connection ends the backend, which always drops its locks.
 _ADVISORY_LOCK_CONNS: Dict[int, Any] = {}
+_ADVISORY_LOCK_META: Dict[int, Dict[str, Any]] = {}
 _ADVISORY_LOCK_GUARD = __import__("threading").Lock()
 _ADVISORY_LOCK_ENGINES: Dict[str, Any] = {}
 
@@ -1131,6 +1165,7 @@ def try_advisory_lock(lock_key: int) -> bool:
     this process returns False without a DB round trip.
     """
     key = int(lock_key)
+    _reap_abandoned_advisory_lock(key)
     with _ADVISORY_LOCK_GUARD:
         if key in _ADVISORY_LOCK_CONNS:
             return False
@@ -1147,13 +1182,50 @@ def try_advisory_lock(lock_key: int) -> bool:
             _close_lock_conn(conn)
             return False
         _ADVISORY_LOCK_CONNS[key] = conn
+        _ADVISORY_LOCK_META[key] = {
+            "acquired_mono": _time.monotonic(),
+            "acquired_at": datetime.now(timezone.utc).isoformat(),
+            "thread": threading.current_thread(),
+        }
         return True
+
+
+def advisory_lock_status(lock_key: int) -> Dict[str, Any]:
+    """In-process holder info for ``lock_key``: held, age, whether the owning thread is alive."""
+    key = int(lock_key)
+    with _ADVISORY_LOCK_GUARD:
+        held = key in _ADVISORY_LOCK_CONNS
+        meta = dict(_ADVISORY_LOCK_META.get(key) or {})
+    if not held:
+        return {"held": False}
+    th = meta.get("thread")
+    return {
+        "held": True,
+        "age_sec": round(_time.monotonic() - float(meta.get("acquired_mono") or _time.monotonic()), 1),
+        "acquired_at": meta.get("acquired_at"),
+        "owner_thread": getattr(th, "name", None),
+        "owner_alive": bool(th is not None and th.is_alive()),
+    }
+
+
+def _reap_abandoned_advisory_lock(key: int) -> bool:
+    """Release a lock whose owning thread has died without unlocking (abandoned job recovery)."""
+    with _ADVISORY_LOCK_GUARD:
+        if key not in _ADVISORY_LOCK_CONNS:
+            return False
+        th = (_ADVISORY_LOCK_META.get(key) or {}).get("thread")
+        if th is None or th.is_alive():
+            return False
+    logger.error("kairos advisory lock %s abandoned (owner thread %s dead) — releasing", key, getattr(th, "name", None))
+    advisory_unlock(key)
+    return True
 
 
 def advisory_unlock(lock_key: int) -> None:
     key = int(lock_key)
     with _ADVISORY_LOCK_GUARD:
         conn = _ADVISORY_LOCK_CONNS.pop(key, None)
+        _ADVISORY_LOCK_META.pop(key, None)
     if conn is None:
         return
     try:
@@ -1206,10 +1278,13 @@ def persist_stage2_freeze(
     freeze_reason: Optional[str] = None,
     freeze_on_time: bool = True,
     missed_freeze: bool = False,
+    freeze_started_at: Optional[datetime] = None,
+    final_eval_partial: Optional[bool] = None,
 ) -> Dict[str, Any]:
     """Atomically & idempotently freeze Stage 2 for ``trade_date``.
 
     If already frozen, preserves the original ``frozen_at`` and ``final_snapshot``.
+    ``frozen_at`` must be the wall clock of this persist (never a scheduled / job-start time).
     """
     ensure_tables()
     db = SessionLocal()
@@ -1233,10 +1308,12 @@ def persist_stage2_freeze(
                 INSERT INTO kairos_stage2_sessions (
                     trade_date, selected_bullish_count, selected_bearish_count,
                     max_per_side, frozen, frozen_at, final_snapshot,
-                    freeze_trigger, freeze_reason, freeze_on_time, missed_freeze, updated_at
+                    freeze_trigger, freeze_reason, freeze_on_time, missed_freeze,
+                    freeze_status, freeze_started_at, final_eval_partial, updated_at
                 ) VALUES (
                     :td, :bull, :bear, :mps, TRUE, :fat, CAST(:snap AS JSONB),
-                    :ftrig, :frsn, :fot, :missed, NOW()
+                    :ftrig, :frsn, :fot, :missed,
+                    'FROZEN', :fstart, :fpartial, NOW()
                 )
                 ON CONFLICT (trade_date) DO UPDATE
                 SET frozen = TRUE,
@@ -1245,7 +1322,10 @@ def persist_stage2_freeze(
                     freeze_trigger = COALESCE(kairos_stage2_sessions.freeze_trigger, EXCLUDED.freeze_trigger),
                     freeze_reason = COALESCE(kairos_stage2_sessions.freeze_reason, EXCLUDED.freeze_reason),
                     freeze_on_time = COALESCE(kairos_stage2_sessions.freeze_on_time, EXCLUDED.freeze_on_time),
-                    missed_freeze = COALESCE(kairos_stage2_sessions.missed_freeze, EXCLUDED.missed_freeze),
+                    missed_freeze = EXCLUDED.missed_freeze OR COALESCE(kairos_stage2_sessions.missed_freeze, FALSE),
+                    freeze_status = 'FROZEN',
+                    freeze_started_at = COALESCE(kairos_stage2_sessions.freeze_started_at, EXCLUDED.freeze_started_at),
+                    final_eval_partial = COALESCE(EXCLUDED.final_eval_partial, kairos_stage2_sessions.final_eval_partial),
                     updated_at = NOW()
                 RETURNING {_SESSION_COLS}
                 """
@@ -1261,6 +1341,8 @@ def persist_stage2_freeze(
                 "frsn": reason,
                 "fot": bool(freeze_on_time),
                 "missed": bool(missed_freeze),
+                "fstart": freeze_started_at,
+                "fpartial": final_eval_partial,
             },
         ).mappings().first()
 
@@ -1302,6 +1384,44 @@ def persist_stage2_freeze(
         db.close()
 
 
+def mark_stage2_freeze_status(
+    trade_date: date,
+    status: str,
+    *,
+    started_at: Optional[datetime] = None,
+    reason: Optional[str] = None,
+) -> int:
+    """Record freeze progress (IN_PROGRESS / FAILED) on a NOT-yet-frozen session row.
+
+    Never touches a frozen row and never sets ``frozen`` — FROZEN is only written by
+    ``persist_stage2_freeze``.
+    """
+    ensure_tables()
+    db = SessionLocal()
+    try:
+        res = db.execute(
+            text(
+                """
+                UPDATE kairos_stage2_sessions
+                SET freeze_status = :st,
+                    freeze_started_at = COALESCE(:started, freeze_started_at),
+                    freeze_failure_reason = CASE WHEN :st = 'FAILED' THEN :rsn ELSE freeze_failure_reason END,
+                    updated_at = NOW()
+                WHERE trade_date = :td AND frozen = FALSE
+                """
+            ),
+            {"td": trade_date, "st": str(status), "started": started_at, "rsn": reason},
+        )
+        db.commit()
+        return int(res.rowcount or 0)
+    except Exception:
+        db.rollback()
+        logger.exception("kairos mark_stage2_freeze_status failed")
+        return 0
+    finally:
+        db.close()
+
+
 # ---------------------------------------------------------------------------
 # Stage 2 State Transition Audit Log
 # ---------------------------------------------------------------------------
@@ -1320,10 +1440,12 @@ def record_stage2_events(trade_date: date, symbol: str, events: List[Dict[str, A
                     """
                     INSERT INTO kairos_stage2_events (
                         trade_date, symbol, prev_state, new_state,
-                        event_time, bar_time, price, vwap, candle_volume, reason
+                        event_time, bar_time, price, vwap, candle_volume, reason,
+                        detected_at, detection_lag_ms
                     ) VALUES (
                         :td, :sym, :prev_st, :new_st,
-                        :et, :bt, :px, :vwap, :vol, :rsn
+                        :et, :bt, :px, :vwap, :vol, :rsn,
+                        :det, :lag
                     )
                     ON CONFLICT (trade_date, symbol, new_state, bar_time) DO NOTHING
                     """
@@ -1339,6 +1461,8 @@ def record_stage2_events(trade_date: date, symbol: str, events: List[Dict[str, A
                     "vwap": ev.get("vwap"),
                     "vol": ev.get("candle_volume"),
                     "rsn": ev.get("reason"),
+                    "det": ev.get("detected_at"),
+                    "lag": ev.get("detection_lag_ms"),
                 },
             )
             if res.rowcount:
@@ -1370,7 +1494,8 @@ def list_stage2_events(
             text(
                 f"""
                 SELECT id, trade_date, symbol, prev_state, new_state,
-                       event_time, bar_time, price, vwap, candle_volume, reason, created_at
+                       event_time, bar_time, price, vwap, candle_volume, reason,
+                       detected_at, detection_lag_ms, created_at
                 FROM kairos_stage2_events
                 WHERE {' AND '.join(where)}
                 ORDER BY event_time ASC, id ASC

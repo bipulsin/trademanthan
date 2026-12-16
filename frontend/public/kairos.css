@@ -753,6 +753,25 @@ body.kr-page .right-panel {
   color: #dbeafe;
 }
 
+.kr-freeze-banner--pending {
+  background: linear-gradient(135deg, rgba(120, 90, 20, 0.35), rgba(40, 32, 12, 0.78));
+  border-color: rgba(250, 204, 21, 0.5);
+}
+
+.kr-freeze-banner--progress {
+  background: linear-gradient(135deg, rgba(91, 33, 182, 0.32), rgba(30, 20, 56, 0.78));
+  border-color: rgba(167, 139, 250, 0.55);
+}
+
+.kr-freeze-banner--failed {
+  background: linear-gradient(135deg, rgba(153, 27, 27, 0.4), rgba(48, 14, 14, 0.8));
+  border-color: rgba(248, 113, 113, 0.6);
+}
+
+.kr-freeze-banner--late {
+  border-color: rgba(251, 146, 60, 0.6);
+}
+
 .kr-freeze-left {
   display: flex;
   align-items: center;

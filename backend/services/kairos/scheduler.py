@@ -6,7 +6,9 @@ Schedule:
   - 09:16–09:44 IST every 1m at :03s: Evaluate completed 1m candles for Stage 2 signals + active trade stops.
   - 09:45:00 IST: Idempotent Daily Stage 2 Freeze (stop scanning & lock final candidate statuses).
   - 09:46–15:30 IST every 1m at :03s: Active trade exit monitor ONLY (Stage 2 scan remains frozen!).
-  - Every 1m :20s watchdog: if past 09:45 and unfrozen → late freeze WITHOUT retrospective confirms.
+  - Every 1m :20s watchdog: if past 09:45 and unfrozen → wait while a freeze is live (<120s),
+    otherwise late/fallback freeze from persisted state WITHOUT retrospective confirms.
+  - Every 30s 09:15–15:30: independent active-trade exit monitor (own lock; not tied to freeze).
   - 09:30:05 IST: Release exclusive WS restart lock.
   - 15:35:00 IST: Disarm Kairos WS provider keys after close.
 """
@@ -22,6 +24,7 @@ from apscheduler.schedulers.background import BackgroundScheduler
 from apscheduler.triggers.cron import CronTrigger
 
 from backend.services.kairos.config import (
+    EXIT_MONITOR_INTERVAL_SEC,
     MARKET_CLOSE_HHMM,
     MARKET_OPEN_HHMM,
     PRIORITY_LOCK_END_HHMM,
@@ -102,33 +105,31 @@ def _job_1m_tick() -> None:
 
 
 def _job_freeze_watchdog() -> None:
-    """Backup: if past 09:45 and session still unfrozen, freeze without retrospective confirms."""
+    """Backup: past 09:45 and unfrozen → wait if a freeze is live, recover if stuck or missing."""
     if should_skip_scheduled_market_jobs_ist():
         return
     try:
-        from backend.services.kairos.config import STAGE2_FREEZE_HHMM
-        from backend.services.kairos.persistence import get_stage2_session
-        from backend.services.kairos.service import _now_ist, _today_ist, freeze_stage2_session
+        from backend.services.kairos.service import freeze_watchdog_tick
 
-        now = _now_ist()
-        if (now.hour, now.minute) < (STAGE2_FREEZE_HHMM[0], STAGE2_FREEZE_HHMM[1]):
-            return
-        td = _today_ist()
-        sess = get_stage2_session(td)
-        if sess and sess.get("frozen"):
-            return
-        logger.error(
-            "kairos freeze watchdog: session unfrozen after 09:45 at %s — recovering",
-            now.isoformat(),
-        )
-        freeze_stage2_session(
-            trade_date=td,
-            now_ist=now,
-            allow_rest_fallback=False,
-            freeze_trigger="watchdog",
-        )
+        res = freeze_watchdog_tick()
+        if res.get("action") not in ("not_due", "none"):
+            logger.error("kairos freeze watchdog: %s", {k: v for k, v in res.items() if k != "session"})
     except Exception:
         logger.exception("kairos freeze watchdog failed")
+
+
+def _job_exit_monitor() -> None:
+    """Active-trade exit monitor: independent of the freeze lock, freeze success and the 1m cycle."""
+    if should_skip_scheduled_market_jobs_ist():
+        return
+    if not _within_session():
+        return
+    try:
+        from backend.services.kairos.service import run_exit_monitor
+
+        run_exit_monitor(allow_rest_fallback=False, source="exit_monitor_job")
+    except Exception:
+        logger.exception("kairos exit monitor job failed")
 
 
 def _job_cleanup_1535() -> None:
@@ -171,6 +172,7 @@ def get_scheduler_health() -> Dict[str, Any]:
         "next_1m_cycle": (jobs.get("kairos_1m_cycle") or {}).get("next_run"),
         "next_freeze": (jobs.get("kairos_stage2_freeze_0945") or {}).get("next_run"),
         "next_watchdog": (jobs.get("kairos_freeze_watchdog") or {}).get("next_run"),
+        "next_exit_monitor": (jobs.get("kairos_exit_monitor") or {}).get("next_run"),
     }
 
 
@@ -270,6 +272,22 @@ def start_kairos_scheduler() -> None:
             max_instances=1,
             coalesce=True,
             misfire_grace_time=60,
+        )
+        sched.add_job(
+            _job_exit_monitor,
+            CronTrigger(
+                day_of_week="mon-fri",
+                hour="9-15",
+                minute="*",
+                second=f"*/{int(EXIT_MONITOR_INTERVAL_SEC)}",
+                timezone="Asia/Kolkata",
+            ),
+            id="kairos_exit_monitor",
+            name="Kairos active-trade exit monitor (independent of freeze)",
+            replace_existing=True,
+            max_instances=1,
+            coalesce=True,
+            misfire_grace_time=20,
         )
         sched.add_job(
             _job_cleanup_1535,

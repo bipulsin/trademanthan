@@ -1,0 +1,69 @@
+{
+ "scenario": {
+  "instruments": 300,
+  "partial": 180,
+  "ticks_per_frame": 60,
+  "old_frames": 200,
+  "new_frames": 200,
+  "old_wall_cap": 120.0
+ },
+ "old_sql_note": "ddf728c0 SET clause; no changed-only WHERE guard",
+ "storm_note": "storm phase = frames at/after 09:19:00, when the 180 PARTIAL bars should have closed",
+ "OLD_ddf728c0": {
+  "frames_done": 156,
+  "simulated_sec": 46.8,
+  "wall_sec": 121.9,
+  "app_commits": 644220,
+  "pg_xact_commit_delta": 644529,
+  "pg_rows_ins_upd_delta": 644520,
+  "commits_per_wall_sec": 5286.4,
+  "rows_per_wall_sec": 5288.8,
+  "storm_phase": {
+   "frames": 59,
+   "commits": 641220,
+   "commits_per_frame_avg": 10868.1,
+   "demand_commits_per_sim_sec": 36227.1,
+   "achieved_commits_per_wall_sec": 5362.9,
+   "frame_ms_p50": 2020.3,
+   "frame_ms_max": 2158.0
+  },
+  "frame_ms_p50": 34.0,
+  "frame_ms_p95": 2043.1,
+  "frame_ms_max": 2158.0,
+  "lag_sec_final": 75.06,
+  "lag_sec_max": 75.06
+ },
+ "NEW_working_tree": {
+  "frames_done": 200,
+  "storm_phase": {
+   "frames": 103,
+   "commits": 53,
+   "rows_written": 3300,
+   "commits_per_sim_sec": 1.72,
+   "rows_per_sim_sec": 106.8,
+   "frame_ms_p50": 4.5,
+   "frame_ms_max": 12.0
+  },
+  "simulated_sec": 60.0,
+  "wall_sec": 59.7,
+  "app_commits": 103,
+  "app_rows_written": 6299,
+  "pg_xact_commit_delta": 110,
+  "pg_rows_ins_upd_delta": 6599,
+  "commits_per_wall_sec": 1.72,
+  "rows_per_wall_sec": 110.5,
+  "unchanged_skipped": 181,
+  "write_errors": 0,
+  "builder": {
+   "closed_total": 300,
+   "closed_partial_total": 180,
+   "emits_total": 300,
+   "partial_open": 0
+  },
+  "frame_ms_p50": 4.6,
+  "frame_ms_p95": 6.4,
+  "frame_ms_max": 12.0,
+  "lag_sec_final": 0.0,
+  "lag_sec_max": 0.0
+ }
+}

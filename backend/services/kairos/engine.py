@@ -28,6 +28,7 @@ from backend.services.kairos.config import (
     ACC_REJECTED,
     BIAS_BEARISH,
     BIAS_BULLISH,
+    C4_DETECTION_GRACE_SEC,
     CONF4_CANDLE_MINUTES,
     DEFAULT_FUT_TICK,
     MAX_STAGE2_CANDIDATES_PER_SIDE,
@@ -119,6 +120,13 @@ def _to_ist(raw: Any) -> Optional[datetime]:
         return IST.localize(dt) if dt.tzinfo is None else dt.astimezone(IST)
     except ValueError:
         return None
+
+
+def _lag_ms(candle_close: Any, detected: Any) -> Optional[int]:
+    a, b = _to_ist(candle_close), _to_ist(detected)
+    if a is None or b is None:
+        return None
+    return int(round((b - a).total_seconds() * 1000))
 
 
 def _round_opt(v: Optional[float], digits: int = 4) -> Optional[float]:
@@ -590,12 +598,18 @@ def evaluate_stage2(
         return out
 
     def _audit_fields(**extra: Any) -> Dict[str, Any]:
+        # Detection timing is carried forward unchanged unless a NEW confirmation is detected now,
+        # so TERMINAL / FROZEN re-evaluations can never make a late signal look on time.
         base = {
             "evaluated_at": eval_at,
             "candle_source": None,
             "candle_complete": None,
             "evaluation_status": None,
-            "signal_late": False,
+            "signal_late": bool(prev.get("signal_late")),
+            "detected_at": _to_ist(prev.get("detected_at")),
+            "c4_candle_close_at": _to_ist(prev.get("c4_candle_close_at")),
+            "detection_lag_ms": prev.get("detection_lag_ms"),
+            "tradable": prev.get("tradable"),
         }
         base.update(extra)
         return base
@@ -667,7 +681,7 @@ def evaluate_stage2(
                 candle_source=prev.get("candle_source"),
                 candle_complete=False,
                 evaluation_status="LATE_FREEZE_NO_RETRO",
-                signal_late=True,
+                signal_late=True if locked == S2_DATA_INCOMPLETE else bool(prev.get("signal_late")),
             ),
             first_1m_open=prev.get("first_1m_open"),
             first_1m_high=prev.get("first_1m_high"),
@@ -918,6 +932,8 @@ def evaluate_stage2(
                 "vwap": _round_opt(bar_vwap, 4),
                 "candle_volume": bar.get("volume"),
                 "reason": msg,
+                "detected_at": eval_at,
+                "detection_lag_ms": _lag_ms(bar["bar_end"], eval_at),
             }
         )
         state = new_state
@@ -1063,7 +1079,21 @@ def evaluate_stage2(
         signal_at = _to_ist(prev["signal_at"]) or signal_at
 
     ready_hhmm = signal_at.strftime("%H:%M") if signal_at else None
-    signal_late = bool(signal_at and eval_at and (eval_at - signal_at) > timedelta(minutes=2))
+    timing: Dict[str, Any] = {}
+    if state in (S2_CONFIRMED_BUY, S2_CONFIRMED_SELL) and signal_at is not None:
+        # Candle close (signal_at) and detection wall clock (eval_at) are stored separately.
+        # The C4 rule outcome is unchanged; a confirmation detected late is never tradable.
+        detected_at = _to_ist(prev.get("detected_at")) or eval_at
+        lag_ms = _lag_ms(signal_at, detected_at)
+        signal_late = bool(lag_ms is not None and lag_ms > C4_DETECTION_GRACE_SEC * 1000)
+        timing = {
+            "detected_at": detected_at,
+            "c4_candle_close_at": signal_at,
+            "detection_lag_ms": lag_ms,
+            "tradable": not signal_late,
+        }
+    else:
+        signal_late = bool(signal_at and eval_at and (eval_at - signal_at) > timedelta(seconds=C4_DETECTION_GRACE_SEC))
     eval_status = (
         "CONFIRMED"
         if state in (S2_CONFIRMED_BUY, S2_CONFIRMED_SELL)
@@ -1084,6 +1114,7 @@ def evaluate_stage2(
             candle_complete=or_candle_complete,
             evaluation_status=eval_status,
             signal_late=signal_late,
+            **timing,
         ),
         first_1m_open=or_open,
         first_1m_high=or_high,
