@@ -48,8 +48,17 @@ STAGE_READY_SELL = "READY_SELL"
 STAGE_INVALID = "INVALID"
 
 # Stage 2 candidate limit & daily freeze.
-MAX_STAGE2_CANDIDATES_PER_SIDE = 6
+# Cap raised 6 → 10 per side. Ranking, Stage 1 thresholds, C1–C4, and FUT matching are unchanged.
+# Never pad to 10; never replenish beyond 10/side.
+MAX_STAGE2_CANDIDATES_PER_SIDE = 10
 STAGE2_FREEZE_HHMM = (9, 45)
+# Exclusive market-data window: KAIROS priority; non-critical jobs deferred (scheduler stays up).
+EXCLUSIVE_WINDOW_START_HHMM = (9, 10)
+EXCLUSIVE_WINDOW_END_HHMM = (9, 25)
+RESUME_BATCH_GAP_SEC = 8.0
+RESUME_MAX_CONCURRENT = 1
+# Target WS keys for selected Stage 2 FUT contracts (10 bull + 10 bear).
+KAIROS_WS_KEY_TARGET = 20
 
 # Stage 2 four-confirmation states.
 S2_PREOPEN_QUALIFIED = "PREOPEN_QUALIFIED"
@@ -136,7 +145,7 @@ def freeze_lock_key(trade_date: Any) -> int:
 
 # Bounded freeze: the optional final evaluation is time-boxed; the freeze then persists from DB state.
 FREEZE_FINAL_EVAL_BUDGET_SEC = 20.0
-FREEZE_MAX_SYMBOLS = 24
+FREEZE_MAX_SYMBOLS = 32  # 10+10 selected + active-trade FUT keys
 # A freeze IN_PROGRESS longer than this is STUCK: the watchdog cancels it and freezes from DB state.
 FREEZE_STUCK_SEC = 120.0
 # UI shows FREEZE PENDING from this time until the freeze persists.

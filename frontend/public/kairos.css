@@ -706,6 +706,18 @@ body.kr-page .right-panel {
   background: rgba(127, 29, 29, 0.22);
 }
 
+.kr-exclusive-bar.is-active {
+  border-color: rgba(61, 186, 122, 0.55);
+  background: rgba(22, 64, 42, 0.35);
+}
+
+.kr-exclusive-bar .kr-ops-val {
+  max-width: 28rem;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .kr-ops-item {
   display: inline-flex;
   align-items: baseline;
@@ -751,6 +763,10 @@ body.kr-page .right-panel {
   background: linear-gradient(135deg, rgba(30, 58, 95, 0.42), rgba(15, 32, 48, 0.78));
   border: 1px solid rgba(96, 165, 250, 0.5);
   color: #dbeafe;
+}
+
+.kr-freeze-banner[hidden] {
+  display: none !important;
 }
 
 .kr-freeze-banner--pending {

@@ -1,4 +1,4 @@
-"""Core orchestration for TWCTO Kairos Stage 2 (NSE_FO Futures, top-6 limit, 09:45 freeze, monotonic exit monitor).
+"""Core orchestration for TWCTO Kairos Stage 2 (NSE_FO Futures, top-10/side limit, 09:45 freeze, monotonic exit monitor).
 
 Stage 1 (CSV parsing, pre-open filtering, ranking) is untouched and never modified here.
 """
@@ -311,11 +311,13 @@ def _priority_lock_seconds(now: datetime) -> float:
 
 
 # ---------------------------------------------------------------------------
-# Stage 2 Candidate Selection (Max 6 Bullish + Max 6 Bearish + C3 Replenishment)
+# Stage 2 Candidate Selection (Max 10 Bullish + Max 10 Bearish + C3 Replenishment)
 # ---------------------------------------------------------------------------
 
 def ensure_stage2_selection(trade_date: date) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
-    """Ensure initial top-6 Bullish & top-6 Bearish candidates are selected once per trade_date.
+    """Ensure initial top-10 Bullish & top-10 Bearish candidates are selected once per trade_date.
+
+    Never pads to 10. Never selects more than 10/side. Ranking and Stage 1 thresholds unchanged.
 
     Initial selection is one-shot. Confirmation-3 failures are replenished later via
     ``replenish_stage2_slots`` from the Stage 1 ranked reserve pool.
@@ -375,7 +377,7 @@ def ensure_stage2_selection(trade_date: date) -> Tuple[List[Dict[str, Any]], Dic
 
 
 def _active_slot_rows(selected: List[Dict[str, Any]], bias: str) -> List[Dict[str, Any]]:
-    """Candidates currently occupying a display slot for ``bias`` (max 6)."""
+    """Candidates currently occupying a display slot for ``bias`` (max 10)."""
     out = []
     for r in selected:
         if r.get("bias") != bias:
@@ -391,9 +393,9 @@ def replenish_stage2_slots(
     now_ist: Optional[datetime] = None,
     allow_rest_fallback: bool = True,
 ) -> Dict[str, Any]:
-    """Promote next Stage 1-ranked reserves into empty top-6 slots after Confirmation 3 drops.
+    """Promote next Stage 1-ranked reserves into empty top-10 slots after Confirmation 3 drops.
 
-    Deterministic, no duplicates, never exceeds 6 active per side, never after freeze.
+    Deterministic, no duplicates, never exceeds 10 active per side, never after freeze.
     Promoted candidates are evaluated immediately against their own completed 09:15 candle.
     """
     ensure_tables()
@@ -414,7 +416,7 @@ def replenish_stage2_slots(
 
     promoted_total = 0
     for bias, ranked in ((BIAS_BULLISH, bulls_all), (BIAS_BEARISH, bears_all)):
-        # Loop until 6 active slots or reserve exhausted. Each promote is evaluated immediately
+        # Loop until 10 active slots or reserve exhausted. Each promote is evaluated immediately
         # so a C3-failing promote frees the slot again in the same cycle.
         safety = 0
         while safety < 64:
@@ -568,7 +570,18 @@ def _arm_kairos_ws_impl(td: date, *, force_lock_sec: Optional[float] = None) -> 
             ik = _normalize_ik(r.get("fut_instrument_key") or fm.get("fut_instrument_key"))
             if ik and ik not in keys:
                 keys.append(ik)
-        # Always include active trade FUT keys too.
+        # Target <=20 selected FUT keys (10/side). Never pad; never subscribe unselected Stage 1 names.
+        from backend.services.kairos.config import KAIROS_WS_KEY_TARGET
+
+        if len(keys) > int(KAIROS_WS_KEY_TARGET):
+            logger.warning(
+                "kairos WS arm truncated selected FUT keys %s → %s (target <=%s)",
+                len(keys),
+                KAIROS_WS_KEY_TARGET,
+                KAIROS_WS_KEY_TARGET,
+            )
+            keys = keys[: int(KAIROS_WS_KEY_TARGET)]
+        # Always include active trade FUT keys too (independent exit monitoring).
         for tr in list_kairos_trades(td, active_only=True):
             ik = _normalize_ik(tr.get("fut_instrument_key"))
             if ik and ik not in keys:
@@ -1989,7 +2002,7 @@ def freeze_trigger_hint(value: Optional[str] = None) -> str:
 
 
 # ---------------------------------------------------------------------------
-# Stage 1 CSV Upload Entrypoint (Stage 1 parsing untouched; Stage 2 selects top 6/side)
+# Stage 1 CSV Upload Entrypoint (Stage 1 parsing untouched; Stage 2 selects top 10/side)
 # ---------------------------------------------------------------------------
 
 def csv_content_sha256(raw_bytes: bytes) -> str:
@@ -2092,7 +2105,7 @@ def process_csv_upload(
     uploaded_by: Optional[int] = None,
     request_id: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Morning Setup: parse Stage 1 CSV (rules unmodified), rank, select top-6/side, and durably
+    """Morning Setup: parse Stage 1 CSV (rules unmodified), rank, select top-10/side, and durably
     persist Stage 1 + the day's Stage 2 session. Returns right after the commit.
 
     Does NOT arm WS (see ``arm_kairos_ws_tracked``), run Stage 2 cycles (the scheduler owns
@@ -2149,7 +2162,7 @@ def process_csv_upload(
     eq_keys = resolve_equity_keys(filtered_syms)
     badges = sector_badges_for_symbols(filtered_syms)
 
-    # Rank ALL Stage 1 qualified rows, then select top 6/side for initial display.
+    # Rank ALL Stage 1 qualified rows, then select top 10/side for initial display. Never pad.
     bulls_all, bears_all = rank_stage1_candidates(parsed)
     rank_map: Dict[str, int] = {
         r["symbol"]: int(r["stage1_rank"]) for r in (bulls_all + bears_all)
@@ -2460,7 +2473,7 @@ def _lazy_live_freeze_allowed(
 
 
 def get_live_payload(*, trade_date: Optional[date] = None) -> Dict[str, Any]:
-    """Build Stage 2 Live Trade payload with top-6 Bullish & top-6 Bearish candidates, freeze state, events, and active trades."""
+    """Build Stage 2 Live Trade payload with top-10 Bullish & top-10 Bearish candidates, freeze state, events, and active trades."""
     ensure_tables()
     now = _now_ist()
     td = trade_date or _today_ist()
@@ -2558,7 +2571,7 @@ def get_live_payload(*, trade_date: Optional[date] = None) -> Dict[str, Any]:
     bullish.sort(key=_stage2_sort_key)
     bearish.sort(key=_stage2_sort_key)
 
-    # Never display more than six candidates per direction (C3 drops are replaced).
+    # Never display more than ten candidates per direction (C3 drops are replaced, never beyond 10).
     def _cap_display(rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
         occupying = [r for r in rows if occupies_stage2_display_slot(r)]
         return occupying[:MAX_STAGE2_CANDIDATES_PER_SIDE]
@@ -2650,7 +2663,73 @@ def get_live_payload(*, trade_date: Optional[date] = None) -> Dict[str, Any]:
         "last_cycle": dict(_last_cycle),
         "exit_monitor": exit_monitor_heartbeat(),
         "server_time": now.isoformat(),
+        "exclusive_window": _exclusive_window_payload(
+            bullish=bullish,
+            bearish=bearish,
+            ws_diag=ws_diag,
+            ops=ops,
+        ),
+        "no_qualified_candidates": bool(upload) and not bullish and not bearish,
+        "qualified_banner": (
+            "NO QUALIFIED CANDIDATES"
+            if (upload and not bullish and not bearish)
+            else None
+        ),
     }
+
+
+def _exclusive_window_payload(
+    *,
+    bullish: List[Dict[str, Any]],
+    bearish: List[Dict[str, Any]],
+    ws_diag: Dict[str, Any],
+    ops: Dict[str, Any],
+) -> Dict[str, Any]:
+    try:
+        from backend.services.kairos.exclusive_window import snapshot as ew_snapshot
+
+        snap = ew_snapshot()
+    except Exception as exc:
+        snap = {"active": False, "error": str(exc)}
+    selected = [
+        {"symbol": r.get("symbol"), "bias": r.get("bias"), "fut_instrument_key": r.get("fut_instrument_key")}
+        for r in (bullish + bearish)
+    ]
+    kairos_keys = int((ws_diag.get("provider_keys") or {}).get(PRIORITY_PROVIDER_NAME, 0) or 0)
+    write_path = ws_diag.get("write_path") or {}
+    writer = write_path.get("writer") or {}
+    feed_m = write_path.get("feed") or {}
+    snap.update(
+        {
+            "selected_bullish": len(bullish),
+            "selected_bearish": len(bearish),
+            "selected": selected,
+            "ws_kairos_keys": kairos_keys,
+            "ws_universe_keys": ws_diag.get("universe_keys"),
+            "scheduler_health": {
+                "scheduler_running": ops.get("scheduler_running"),
+                "scanner": ops.get("scanner"),
+                "next_scheduled_cycle": ops.get("next_scheduled_cycle"),
+            },
+            "c3_c4": {
+                "dropped_c3": sum(1 for x in (bullish + bearish) if x.get("stage2_state") == S2_DROPPED_CONFIRMATION_3),
+                "dropped_c4": sum(1 for x in (bullish + bearish) if x.get("stage2_state") == S2_DROPPED_CONFIRMATION_4),
+                "confirmed_buy": sum(1 for x in bullish if x.get("stage2_state") == S2_CONFIRMED_BUY),
+                "confirmed_sell": sum(1 for x in bearish if x.get("stage2_state") == S2_CONFIRMED_SELL),
+            },
+            "feed_latency": snap.get("feed_latency")
+            or {
+                "last_frame_ingest_ms": feed_m.get("last_frame_ingest_ms"),
+                "frame_ingest_ms_p50": feed_m.get("frame_ingest_ms_p50"),
+            },
+            "write_commit_rates": snap.get("write_commit_rates")
+            or {
+                "upserts_per_sec_60s": writer.get("upserts_per_sec_60s"),
+                "commits_per_sec_60s": writer.get("commits_per_sec_60s"),
+            },
+        }
+    )
+    return snap
 
 
 def freeze_display_status(
@@ -2777,7 +2856,17 @@ def build_ops_status(
         "execution_mode": ver["execution_mode"],
         "auto_broker_orders": ver["auto_broker_orders"],
         "version": ver,
+        "exclusive_window": _status_exclusive_snapshot(),
     }
+
+
+def _status_exclusive_snapshot() -> Dict[str, Any]:
+    try:
+        from backend.services.kairos.exclusive_window import snapshot as ew_snapshot
+
+        return ew_snapshot()
+    except Exception as exc:
+        return {"active": False, "error": str(exc)}
 
 
 def get_status() -> Dict[str, Any]:
@@ -2803,6 +2892,7 @@ def get_status() -> Dict[str, Any]:
         "last_error": ops["last_error"],
         "next_scheduled_cycle": ops["next_scheduled_cycle"],
         "freeze_job_status": ops["freeze_job_status"],
+        "exclusive_window": ops.get("exclusive_window"),
         "server_time": _now_ist().isoformat(),
     }
 

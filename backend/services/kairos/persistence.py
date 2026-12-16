@@ -91,7 +91,7 @@ CREATE TABLE IF NOT EXISTS kairos_stage2_sessions (
     trade_date DATE PRIMARY KEY,
     selected_bullish_count INTEGER NOT NULL DEFAULT 0,
     selected_bearish_count INTEGER NOT NULL DEFAULT 0,
-    max_per_side INTEGER NOT NULL DEFAULT 6,
+    max_per_side INTEGER NOT NULL DEFAULT 10,
     frozen BOOLEAN NOT NULL DEFAULT FALSE,
     frozen_at TIMESTAMPTZ,
     final_snapshot JSONB,
@@ -796,7 +796,7 @@ def mark_stage2_selection(
     trade_date: date,
     selected_rows: List[Dict[str, Any]],
 ) -> None:
-    """Persist Stage 2 top-6 Bullish & top-6 Bearish candidate selection."""
+    """Persist Stage 2 top-10 Bullish & top-10 Bearish candidate selection."""
     ensure_tables()
     db = SessionLocal()
     try:
@@ -883,7 +883,7 @@ def promote_stage2_candidate(
                 "displayed_rank": int(displayed_rank),
                 "promoted_at": promoted_at,
                 "stage2_state": S2_PREOPEN_QUALIFIED,
-                "reason": f"Promoted into top-6 display slot #{int(displayed_rank)} from Stage 1 rank #{int(stage1_rank)}",
+                "reason": f"Promoted into top-10 display slot #{int(displayed_rank)} from Stage 1 rank #{int(stage1_rank)}",
                 "fut_ik": fut_instrument_key,
                 "fut_sym": fut_symbol,
                 "lot_size": lot_size,

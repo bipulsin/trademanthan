@@ -2,8 +2,8 @@
 
 Remediation for the 15-Dec-2026 Morning Setup incident (CSV/Stage 1/persist/WS arm
 succeeded server-side; the browser saw response-delivery failures; a re-upload then
-deleted Stage 2 data). Strategy rules (C1–C4, ranking, 6/side, 09:45 freeze, official
-candles, observation mode) are unchanged.
+deleted Stage 2 data). Strategy rules (C1–C4, ranking, 09:45 freeze, official
+candles, observation mode) are unchanged. Stage 2 cap is 10/side (never padded).
 
 ## No production deploys 09:00–09:50 IST on trading days
 
@@ -26,7 +26,7 @@ candles, observation mode) are unchanged.
    - same hash already active for the trade date → `200 IDEMPOTENT_EXISTING`
      (nothing written, no enrichment work);
    - otherwise refuse early if replacement would be unsafe → `409`.
-4. Enrich (equity keys, sector badges, FUT contracts for the top 6/side), rank, select.
+4. Enrich (equity keys, sector badges, FUT contracts for the top 10/side), rank, select.
 5. One DB transaction under a per-trade-date advisory lock (15 s lock timeout):
    re-check, then insert upload + Stage 1 rows + upsert the day's Stage 2 session.
 6. Respond. WS arming is queued **after** the response (`status.ws = PENDING`).

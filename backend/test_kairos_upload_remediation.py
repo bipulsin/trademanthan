@@ -194,7 +194,7 @@ def test_process_csv_upload_never_runs_ws_cycle_or_live_payload_inline():
     }
     assert res["status"]["mode"] == "OBSERVATION"
     assert res["csv_sha256"] == svc.csv_content_sha256(CSV_A)
-    assert calls["persist"]["selected_bullish"] == 6 and calls["persist"]["selected_bearish"] == 6
+    assert calls["persist"]["selected_bullish"] == 8 and calls["persist"]["selected_bearish"] == 7
     # Stage 1 rows passed to persistence equal the unmodified Stage 1 parser output.
     expect = {(r["symbol"], r["bias"]) for r in parse_preopen_csv(CSV_A)}
     assert {(r["symbol"], r["bias"]) for r in calls["persist"]["rows"]} == expect
@@ -777,12 +777,12 @@ def test_pg_service_end_to_end_idempotent_then_protected(pg):
             st.enter_context(p)
         first = svc.process_csv_upload(raw_bytes=CSV_A, filename="a.csv", trade_date=TD, request_id="e1")
         assert first["outcome"] == UPLOAD_OUTCOME_CREATED
-        assert first["stage1"]["selected_bullish"] == 6 and first["stage1"]["selected_bearish"] == 6
+        assert first["stage1"]["selected_bullish"] == 8 and first["stage1"]["selected_bearish"] == 7
         sel = pg.q(
             "SELECT symbol, fut_instrument_key FROM kairos_preopen_stocks "
             "WHERE trade_date=:td AND stage2_selected ORDER BY symbol", td=TD,
         )
-        assert len(sel) == 12 and all(r["fut_instrument_key"] for r in sel)
+        assert len(sel) == 15 and all(r["fut_instrument_key"] for r in sel)
         resolve_calls = svc.resolve_futures_contracts.call_count
         again = svc.process_csv_upload(raw_bytes=CSV_A, filename="a.csv", trade_date=TD, request_id="e2")
         assert again["outcome"] == UPLOAD_OUTCOME_IDEMPOTENT and again["upload_id"] == first["upload_id"]
@@ -822,7 +822,7 @@ def test_pg_http_upload_then_ws_arm_with_persisted_keys_and_live_reconcile(pg):
         assert r.status_code == 200, r.text
         assert r.json()["status"]["ws"] == "PENDING"
         # Background arm ran after the response using the persisted FUT keys.
-        assert len(captured) == 1 and len(captured[0]) == 12
+        assert len(captured) == 1 and len(captured[0]) == 15
         assert all(k.startswith("NSE_FO|") for k in captured[0])
 
         # Duplicate submit (e.g. browser timeout then manual re-click) is idempotent.
@@ -842,7 +842,7 @@ def test_pg_http_upload_then_ws_arm_with_persisted_keys_and_live_reconcile(pg):
         assert live["setup"]["stage1_complete"] is True and live["setup"]["session_persisted"] is True
         assert live["setup"]["mode"] == "OBSERVATION"
         assert live["ws"]["state"]["status"] in ("OK", "FAILED")
-        assert len(live["bullish"]) <= 6 and len(live["bearish"]) <= 6
+        assert len(live["bullish"]) <= 10 and len(live["bearish"]) <= 10
 
         # Retry endpoint re-arms idempotently with the same de-duplicated key set.
         n_before = len(captured)

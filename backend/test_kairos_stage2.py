@@ -471,13 +471,15 @@ def test_initial_state_is_preopen_qualified_before_0915():
     assert res["confirmation_4"] == "WAITING"
 
 
-def test_select_top_six_and_rank_reserve_pool():
+def test_select_top_ten_and_rank_reserve_pool():
     rows = [
         {"symbol": f"S{i}", "bias": BIAS_BULLISH if i <= 8 else BIAS_BEARISH, "qty_ratio": 50 - i, "qty_ratio_infinite": False}
         for i in range(1, 12)
     ]
     bulls, bears = select_stage2_candidates_from_rows(rows)
-    assert len(bulls) == MAX_STAGE2_CANDIDATES_PER_SIDE
+    # 8 bullish qualify; cap is 10 so all 8 are selected (never padded).
+    assert len(bulls) == 8
+    assert len(bulls) <= MAX_STAGE2_CANDIDATES_PER_SIDE
     assert len(bears) == 3  # only 3 bearish in fixture set? i=9,10,11 → 3
     ranked_b, ranked_s = rank_stage1_candidates(rows)
     assert len(ranked_b) == 8

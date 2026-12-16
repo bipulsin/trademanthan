@@ -1,4 +1,4 @@
-/* TWCTO KAIROS — Stage 2 Live Confirmation, Top-6 Candidate Limit, 09:45 Freeze & Monotonic Exit Monitor */
+/* TWCTO KAIROS — Stage 2 Live Confirmation, Top-10 Candidate Limit, 09:45 Freeze & Monotonic Exit Monitor */
 (function () {
   "use strict";
 
@@ -492,6 +492,62 @@
     }
   }
 
+  function renderExclusiveBar(data) {
+    var ex = (data && data.exclusive_window) || {};
+    var set = function (id, text) {
+      var el = document.getElementById(id);
+      if (el) el.textContent = text;
+    };
+    set("krExWindow", ex.active ? "ON 09:10–09:25" : "OFF");
+    var tte = ex.seconds_to_0925;
+    set("krExTo0925", tte == null ? "—" : Math.max(0, Math.round(Number(tte))) + "s");
+    set(
+      "krExCounts",
+      String(ex.selected_bullish != null ? ex.selected_bullish : ((data && data.bullish) || []).length) +
+        "+" +
+        String(ex.selected_bearish != null ? ex.selected_bearish : ((data && data.bearish) || []).length)
+    );
+    var names = (ex.selected || []).map(function (r) { return r.symbol; }).filter(Boolean);
+    set("krExList", names.length ? names.join(", ") : "—");
+    set("krExWsKeys", ex.ws_kairos_keys != null ? String(ex.ws_kairos_keys) : "—");
+    var def = ex.deferred_jobs || [];
+    set("krExDeferred", def.length ? def.map(function (d) { return d.job_id || d; }).join(", ") : "none");
+    var lat = ex.feed_latency || {};
+    var lag = lat.last_frame_ingest_ms != null ? lat.last_frame_ingest_ms : lat.frame_ingest_ms_p50;
+    set("krExLatency", lag != null ? String(lag) + " ms" : "—");
+    var wr = ex.write_commit_rates || {};
+    set(
+      "krExWrites",
+      (wr.upserts_per_sec_60s != null ? wr.upserts_per_sec_60s : "—") +
+        " / " +
+        (wr.commits_per_sec_60s != null ? wr.commits_per_sec_60s : "—") +
+        " c/s"
+    );
+    var sh = ex.scheduler_health || {};
+    set("krExSched", sh.scanner || (sh.scheduler_running ? "RUNNING" : "—"));
+    var c = ex.c3_c4 || {};
+    set(
+      "krExC3C4",
+      "C3−" + (c.dropped_c3 || 0) + " C4−" + (c.dropped_c4 || 0) + " BUY " + (c.confirmed_buy || 0) + " SELL " + (c.confirmed_sell || 0)
+    );
+    var ct = ex.contention || {};
+    set(
+      "krExContention",
+      "feed=" + (ct.feed_threads_alive != null ? ct.feed_threads_alive : "—") +
+        " writer=" + (ct.writer_alive ? "1" : "0") +
+        " restarts=" + (ct.full_restarts != null ? ct.full_restarts : "—")
+    );
+    var bar = document.getElementById("krExclusiveBar");
+    if (bar) bar.classList.toggle("is-active", !!ex.active);
+    if (data && data.qualified_banner) {
+      var warnEl = document.getElementById("krOpsWarn");
+      if (warnEl) {
+        warnEl.hidden = false;
+        warnEl.textContent = data.qualified_banner;
+      }
+    }
+  }
+
   var CHIP_TONE = {
     UPLOADED: "is-ok", COMPLETE: "is-ok", PERSISTED: "is-ok", PARSED: "is-ok", ARMED: "is-ok", OBSERVATION: "is-ok",
     FAILED: "is-bad", INVALID: "is-bad", DISCONNECTED: "is-bad", NOT_SAVED: "is-bad", REJECTED: "is-bad",
@@ -546,7 +602,7 @@
     var bull = (data && data.bullish) || [];
     var bear = (data && data.bearish) || [];
     var sess = (data && data.stage2_session) || {};
-    var maxSide = sess.max_per_side || 6;
+    var maxSide = sess.max_per_side || 10;
     var isFrozen = !!sess.frozen;
 
     var dateFull = document.getElementById("krDateFull");
@@ -574,6 +630,7 @@
     }
 
     renderOpsBar(data);
+    renderExclusiveBar(data);
     renderSetupStatus(data);
 
     // Selected candidate counts (e.g. Bullish 6/6, Bearish 4/6)
@@ -593,8 +650,11 @@
     }
 
     renderActiveTrades((data && data.active_trades) || []);
-    renderSideTable("krBullBody", bull, "No Bullish stocks selected for Stage 2 today.", isFrozen);
-    renderSideTable("krBearBody", bear, "No Bearish stocks selected for Stage 2 today.", isFrozen);
+    var noneQual = !!(data && data.no_qualified_candidates);
+    var emptyBull = noneQual ? "NO QUALIFIED CANDIDATES" : "No Bullish stocks selected for Stage 2 today.";
+    var emptyBear = noneQual ? "NO QUALIFIED CANDIDATES" : "No Bearish stocks selected for Stage 2 today.";
+    renderSideTable("krBullBody", bull, emptyBull, isFrozen);
+    renderSideTable("krBearBody", bear, emptyBear, isFrozen);
   }
 
   function directionBadgeHtml(direction) {

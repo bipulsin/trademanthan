@@ -1,7 +1,9 @@
 """APScheduler for TWCTO Kairos (IST, Mon–Fri, skipping NSE holidays).
 
 Schedule:
-  - 09:14:00 IST: Arm Upstox WS with Kairos NSE_FO FUT top-6 Bullish & Bearish priority (+ 09:14–09:30 lock).
+  - 09:10:00 IST: Enter exclusive market-data window (defer non-critical jobs; keep health/feed/exit).
+  - 09:14:00 IST: Arm Upstox WS with Kairos NSE_FO FUT top-10 Bullish & Bearish priority (+ 09:14–09:30 lock).
+  - 09:25:00 IST: End exclusive window; restore shared universe; resume deferred jobs in staggered batches.
   - 09:15:30 IST: Warm live LTPs during opening minute.
   - 09:16–09:44 IST every 1m at :03s: Evaluate completed 1m candles for Stage 2 signals + active trade stops.
   - 09:45:00 IST: Idempotent Daily Stage 2 Freeze (stop scanning & lock final candidate statuses).
@@ -52,6 +54,30 @@ def _within_session() -> bool:
     return dt_time(*MARKET_OPEN_HHMM, 0) <= tt <= dt_time(MARKET_CLOSE_HHMM[0], MARKET_CLOSE_HHMM[1], 30)
 
 
+def _job_exclusive_0910() -> None:
+    if should_skip_scheduled_market_jobs_ist():
+        return
+    try:
+        from backend.services.kairos.exclusive_window import begin_exclusive_window
+
+        res = begin_exclusive_window()
+        logger.info("kairos 09:10 exclusive window: %s", {k: res.get(k) for k in ("ok", "already", "active")})
+    except Exception:
+        logger.exception("kairos 09:10 exclusive window failed")
+
+
+def _job_exclusive_resume_0925() -> None:
+    if should_skip_scheduled_market_jobs_ist():
+        return
+    try:
+        from backend.services.kairos.exclusive_window import end_exclusive_window
+
+        res = end_exclusive_window(resume=True, stagger=True)
+        logger.info("kairos 09:25 exclusive window resume: %s", res.get("resume"))
+    except Exception:
+        logger.exception("kairos 09:25 exclusive window resume failed")
+
+
 def _job_arm_0914() -> None:
     if should_skip_scheduled_market_jobs_ist():
         return
@@ -99,6 +125,14 @@ def _job_1m_tick() -> None:
         from backend.services.kairos.service import freeze_trigger_hint, run_1m_cycle
 
         freeze_trigger_hint("scheduler")
+        try:
+            from backend.services.kairos.exclusive_window import end_exclusive_window, needs_resume
+
+            if needs_resume():
+                logger.warning("kairos exclusive window still flagged after 09:25 — recovering resume")
+                end_exclusive_window(resume=True, stagger=True)
+        except Exception:
+            logger.exception("kairos exclusive window resume recovery failed")
         run_1m_cycle(allow_rest_fallback=True)
     except Exception:
         logger.exception("kairos 1m cycle failed")
@@ -193,6 +227,38 @@ def start_kairos_scheduler() -> None:
 
     try:
         sched = BackgroundScheduler(timezone="Asia/Kolkata")
+        sched.add_job(
+            _job_exclusive_0910,
+            CronTrigger(
+                day_of_week="mon-fri",
+                hour=9,
+                minute=10,
+                second=0,
+                timezone="Asia/Kolkata",
+            ),
+            id="kairos_exclusive_window_0910",
+            name="Kairos 09:10 exclusive market-data window",
+            replace_existing=True,
+            max_instances=1,
+            coalesce=True,
+            misfire_grace_time=120,
+        )
+        sched.add_job(
+            _job_exclusive_resume_0925,
+            CronTrigger(
+                day_of_week="mon-fri",
+                hour=9,
+                minute=25,
+                second=0,
+                timezone="Asia/Kolkata",
+            ),
+            id="kairos_exclusive_resume_0925",
+            name="Kairos 09:25 exclusive window resume",
+            replace_existing=True,
+            max_instances=1,
+            coalesce=True,
+            misfire_grace_time=180,
+        )
         sched.add_job(
             _job_arm_0914,
             CronTrigger(

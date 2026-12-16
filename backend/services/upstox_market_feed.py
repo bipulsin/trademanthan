@@ -52,6 +52,12 @@ _PRIORITY_PROVIDERS: Tuple[str, ...] = ("kairos",)
 _PRIORITY_LOCK_PROVIDER: Optional[str] = None
 _PRIORITY_LOCK_UNTIL_MONO: float = 0.0
 _FEED_LAST_ERROR: Optional[str] = None
+# KAIROS exclusive window (09:10–09:25): one owner for subscription changes.
+_EXCLUSIVE_WS_ACTIVE: bool = False
+_EXCLUSIVE_WS_OWNER: Optional[str] = None
+_EXCLUSIVE_FULL_UNIVERSE: Optional[Tuple[str, ...]] = None
+_EXCLUSIVE_DEFERRED_CHANGES: int = 0
+ESSENTIAL_FEED_PROVIDERS: Tuple[str, ...] = ("kairos", "open_low_high")
 
 _CHUNK = 100
 _CANDLE_LOCK = threading.Lock()
@@ -1744,8 +1750,141 @@ def _provider_key_set() -> set:
     return out
 
 
+def _is_index_key(k: str) -> bool:
+    u = str(k or "").upper()
+    return u.startswith("NSE_INDEX|") or u.startswith("NSE_INDEX:")
+
+
+def exclusive_ws_active() -> bool:
+    return bool(_EXCLUSIVE_WS_ACTIVE)
+
+
+def exclusive_subscribe_keys(full_combined: List[str]) -> List[str]:
+    """Universe during the KAIROS exclusive window.
+
+    Keep: selected KAIROS FUT keys, NSE_INDEX keys, and OLH provider keys
+    (EQ/INDEX/FUT that OLH registered). Drop non-essential sidecar / base F&O
+    keys so KAIROS is not competing with the full ~449-key universe.
+    Essential consumers are not disconnected: their keys stay subscribed.
+    """
+    keep: set = set()
+    for pname in ESSENTIAL_FEED_PROVIDERS:
+        keep.update(_PROVIDER_KEYS.get(pname, ()))
+    for k in full_combined:
+        if _is_index_key(k):
+            keep.add(k)
+    return sorted(keep)
+
+
 def _combined_subscribe_keys(base: List[str]) -> List[str]:
-    return sorted(set(base) | _provider_key_set())
+    full = sorted(set(base) | _provider_key_set())
+    if _EXCLUSIVE_WS_ACTIVE:
+        return exclusive_subscribe_keys(full)
+    return full
+
+
+def exclusive_ws_status() -> Dict[str, Any]:
+    kairos_n = len(_PROVIDER_KEYS.get("kairos", ()))
+    return {
+        "active": bool(_EXCLUSIVE_WS_ACTIVE),
+        "owner": _EXCLUSIVE_WS_OWNER,
+        "kairos_keys": kairos_n,
+        "universe_keys": len(_LAST_KEYS_SIG or ()),
+        "full_universe_snapshot": len(_EXCLUSIVE_FULL_UNIVERSE or ()),
+        "deferred_changes": int(_EXCLUSIVE_DEFERRED_CHANGES),
+        "essential_providers": list(ESSENTIAL_FEED_PROVIDERS),
+        "kairos_key_target": 20,
+    }
+
+
+def begin_exclusive_ws_window(*, owner: str = "kairos_exclusive_window") -> Dict[str, Any]:
+    """Shrink the shared subscribe set without restarting a live socket when possible."""
+    global _EXCLUSIVE_WS_ACTIVE, _EXCLUSIVE_WS_OWNER, _EXCLUSIVE_FULL_UNIVERSE, _EXCLUSIVE_DEFERRED_CHANGES
+
+    full = sorted(set(_BASE_KEYS_SIG or ()) | _provider_key_set())
+    if not _EXCLUSIVE_WS_ACTIVE:
+        _EXCLUSIVE_FULL_UNIVERSE = tuple(_LAST_KEYS_SIG or tuple(full))
+        _EXCLUSIVE_DEFERRED_CHANGES = 0
+    _EXCLUSIVE_WS_ACTIVE = True
+    _EXCLUSIVE_WS_OWNER = (owner or "kairos_exclusive_window").strip()
+    combined = _combined_subscribe_keys(list(_BASE_KEYS_SIG or ()))
+    restarts_before = int((_FEED_METRICS.get("full_restarts") or 0))
+    if combined:
+        _apply_feed_keys(combined, caller=_EXCLUSIVE_WS_OWNER)
+    restarts_after = int((_FEED_METRICS.get("full_restarts") or 0))
+    logger.info(
+        "upstox_market_feed: exclusive WS window owner=%s universe=%s (full snapshot=%s) restarts_delta=%s",
+        _EXCLUSIVE_WS_OWNER,
+        len(combined),
+        len(_EXCLUSIVE_FULL_UNIVERSE or ()),
+        restarts_after - restarts_before,
+    )
+    return {
+        "ok": True,
+        "owner": _EXCLUSIVE_WS_OWNER,
+        "universe_keys": len(combined),
+        "full_snapshot": len(_EXCLUSIVE_FULL_UNIVERSE or ()),
+        "restarted": restarts_after > restarts_before,
+        "kairos_keys": len(_PROVIDER_KEYS.get("kairos", ())),
+    }
+
+
+def end_exclusive_ws_window(*, apply: bool = True) -> Dict[str, Any]:
+    """Restore the pre-window universe via incremental sub/unsub when the socket is live."""
+    global _EXCLUSIVE_WS_ACTIVE, _EXCLUSIVE_WS_OWNER, _EXCLUSIVE_FULL_UNIVERSE
+
+    was = bool(_EXCLUSIVE_WS_ACTIVE)
+    snapshot = list(_EXCLUSIVE_FULL_UNIVERSE or ())
+    _EXCLUSIVE_WS_ACTIVE = False
+    _EXCLUSIVE_WS_OWNER = None
+    _EXCLUSIVE_FULL_UNIVERSE = None
+    combined = _combined_subscribe_keys(list(_BASE_KEYS_SIG or ()))
+    # Prefer the live full merge; snapshot is a floor so we never restore fewer keys
+    # than were present at window start if providers have not changed.
+    if snapshot:
+        combined = sorted(set(combined) | set(snapshot) | _provider_key_set() | set(_BASE_KEYS_SIG or ()))
+        if not _EXCLUSIVE_WS_ACTIVE:
+            # Recompute without exclusive filter (flag already cleared).
+            combined = sorted(set(_BASE_KEYS_SIG or ()) | _provider_key_set() | set(snapshot))
+    restarts_before = int((_FEED_METRICS.get("full_restarts") or 0))
+    if apply and combined:
+        _start_feed_thread(combined)
+    restarts_after = int((_FEED_METRICS.get("full_restarts") or 0))
+    logger.info(
+        "upstox_market_feed: exclusive WS window ended was=%s restored=%s restarts_delta=%s",
+        was,
+        len(combined),
+        restarts_after - restarts_before,
+    )
+    return {
+        "ok": True,
+        "was_active": was,
+        "universe_keys": len(combined),
+        "restarted": restarts_after > restarts_before,
+    }
+
+
+def _apply_feed_keys(combined: List[str], *, caller: Optional[str] = None) -> None:
+    """Single owner path for applying a subscribe set. Non-owners defer during exclusive window."""
+    global _EXCLUSIVE_DEFERRED_CHANGES
+
+    if _EXCLUSIVE_WS_ACTIVE:
+        owner = _EXCLUSIVE_WS_OWNER or "kairos_exclusive_window"
+        caller_n = (caller or "").strip()
+        essential = caller_n in ESSENTIAL_FEED_PROVIDERS or caller_n == owner or caller_n == "kairos"
+        dead = _FEED_THREAD is None or not _FEED_THREAD.is_alive()
+        if not essential and not dead:
+            _EXCLUSIVE_DEFERRED_CHANGES += 1
+            logger.info(
+                "upstox_market_feed: exclusive window deferred subscribe change caller=%s owner=%s",
+                caller_n or "unknown",
+                owner,
+            )
+            return
+        combined = exclusive_subscribe_keys(
+            sorted(set(combined) | set(_BASE_KEYS_SIG or ()) | _provider_key_set())
+        )
+    _start_feed_thread(combined)
 
 
 # gen -> current ordered subscribe list (updated by incremental sub/unsub).
@@ -1815,6 +1954,10 @@ def _start_feed_thread(combined: List[str]) -> None:
     """Apply ``combined`` to the shared feed: incremental sub/unsub when live, else (re)start."""
     global _FEED_THREAD, _LAST_KEYS_SIG, _STOP_EVENT, _FEED_GEN, _FEED_THREAD_STOP
 
+    if _EXCLUSIVE_WS_ACTIVE:
+        combined = exclusive_subscribe_keys(
+            sorted(set(combined) | set(_BASE_KEYS_SIG or ()) | _provider_key_set())
+        )
     sig = tuple(combined)
     if _FEED_THREAD is not None and _FEED_THREAD.is_alive() and sig == _LAST_KEYS_SIG:
         return
@@ -1889,7 +2032,7 @@ def release_priority_ws_lock(name: str) -> None:
         _PRIORITY_LOCK_UNTIL_MONO = 0.0
         combined = _combined_subscribe_keys(list(_BASE_KEYS_SIG or ()))
         if combined and (_LAST_KEYS_SIG != tuple(combined) or _FEED_THREAD is None or not _FEED_THREAD.is_alive()):
-            _start_feed_thread(combined)
+            _apply_feed_keys(combined, caller=pname or "priority_unlock")
 
 
 def set_priority_feed_provider_keys(
@@ -1939,20 +2082,23 @@ def set_priority_feed_provider_keys(
     if not combined:
         return {"ok": True, "provider": pname, "keys": 0, "priority_lock": False}
 
-    _start_feed_thread(combined)
+    _apply_feed_keys(combined, caller=pname)
     logger.info(
-        "upstox_market_feed: priority provider %s armed keys=%s total=%s lock_sec=%s",
+        "upstox_market_feed: priority provider %s armed keys=%s total=%s lock_sec=%s exclusive=%s",
         pname,
         len(keys),
-        len(combined),
+        len(_LAST_KEYS_SIG or combined),
         round(lock_sec, 1),
+        bool(_EXCLUSIVE_WS_ACTIVE),
     )
     return {
         "ok": True,
         "provider": pname,
         "keys": len(keys),
-        "total_subscribed": len(combined),
+        "total_subscribed": len(_LAST_KEYS_SIG or combined),
         "priority_lock": bool(lock_sec > 0 and keys),
+        "exclusive_window": bool(_EXCLUSIVE_WS_ACTIVE),
+        "kairos_keys": len(keys),
     }
 
 
@@ -1985,7 +2131,7 @@ def set_feed_provider_keys(name: str, instrument_keys: List[str]) -> None:
         # Provider unchanged — still recover a dead thread if we have any universe.
         combined = _combined_subscribe_keys(list(_BASE_KEYS_SIG or ()))
         if combined and (_FEED_THREAD is None or not _FEED_THREAD.is_alive()):
-            _start_feed_thread(combined)
+            _apply_feed_keys(combined, caller=pname)
         return
 
     if keys:
@@ -2005,7 +2151,7 @@ def set_feed_provider_keys(name: str, instrument_keys: List[str]) -> None:
             _PRIORITY_LOCK_PROVIDER,
         )
         return
-    _start_feed_thread(combined)
+    _apply_feed_keys(combined, caller=pname)
 
 
 def ensure_market_feed_running(
@@ -2050,7 +2196,7 @@ def ensure_market_feed_running(
             _PRIORITY_LOCK_PROVIDER,
         )
         return
-    _start_feed_thread(combined)
+    _apply_feed_keys(combined, caller="base_universe")
 
 
 def get_ws_1m_candles_in_memory(instrument_key: str, session_date=None) -> List[Dict[str, Any]]:
@@ -2180,6 +2326,7 @@ def feed_status() -> Dict[str, Any]:
         "provider_keys": {n: len(k) for n, k in _PROVIDER_KEYS.items()},
         "priority_providers": list(_PRIORITY_PROVIDERS),
         "priority_lock_provider": _PRIORITY_LOCK_PROVIDER if is_priority_ws_locked() else None,
+        "exclusive_ws": exclusive_ws_status(),
         "concurrent_feed_threads": _feed_threads_alive(),
         "write_path": _safe_write_path_metrics(),
         "upstox_ws_connection_limit_per_user": 2,

@@ -24,8 +24,11 @@ from backend.services import ws_candle_writer as wcw
 from backend.services.kairos import persistence as pers
 from backend.services.kairos import service as svc
 from backend.services.kairos.config import PG_LOCK_KAIROS_FREEZE, freeze_lock_key
+from backend.services.kairos.csv_processor import parse_preopen_csv
+from backend.services.kairos.engine import select_stage2_candidates_from_rows
 from backend.test_kairos_advisory_lock_concurrency import _seed_upload  # noqa: F401
 from backend.test_kairos_upload_remediation import (  # noqa: F401 - `pg` is a fixture
+    CSV_A,
     IST,
     STAGING_URL,
     TD,
@@ -59,14 +62,35 @@ def _stock(pg, sym: str):
     )[0]
 
 
+def _csv_a_qualifying_selection():
+    """CSV_A Stage 2 book under the live 10/side cap: never pad, never exceed cap."""
+    rows = parse_preopen_csv(CSV_A)
+    bulls, bears = select_stage2_candidates_from_rows(rows)
+    return bulls, bears
+
+
 @pytest.fixture
 def seeded(pg):
     _seed_upload()
+    bulls, bears = _csv_a_qualifying_selection()
+    expected = {r["symbol"] for r in bulls + bears}
+    qualifying = {
+        r["symbol"]
+        for r in parse_preopen_csv(CSV_A)
+        if r.get("bias") in ("BULLISH", "BEARISH")
+    }
     sel = pg.q(
         "SELECT symbol FROM kairos_preopen_stocks WHERE trade_date=:td AND stage2_selected ORDER BY symbol",
         td=TD,
     )
-    assert len(sel) == 12
+    selected = {r["symbol"] for r in sel}
+    # Grounded in actual qualifying candidates: CSV_A has 8 bull + 7 bear, all
+    # under the 10/side cap, so the persisted book is the full qualifying set.
+    assert expected == qualifying
+    assert len(bulls) == 8 and len(bears) == 7
+    assert selected == expected
+    assert len(sel) == len(expected)
+    assert "NEUT1" not in selected
     return pg
 
 
