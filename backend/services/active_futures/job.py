@@ -229,10 +229,12 @@ def refresh_snapshot(
 ) -> Dict[str, Any]:
     """Fetch quotes, apply cached daily trend, persist. On failure keep last good data.
 
-    Before 09:00 IST (and on weekends/holidays), never refresh from live quotes.
-    A missing/empty prior-session cache is rebuilt from that day's daily candles.
-    Pass force=True to rebuild the prior session from candles even when a usable
-    cache already exists (ops / recovery).
+    Before 09:00 IST (and on weekends/holidays), keep a usable prior-day snapshot
+    instead of overwriting it on restart. A missing/empty prior-session cache is
+    refilled from live quotes (overnight still carry prior OHLC/LTP) with daily
+    candle gaps filled in. Pass force=True to rebuild even when a usable cache
+    exists; sparse rebuilds that quote far fewer names than the existing cache
+    are refused.
     """
     global _mem_snapshot
     if not _job_lock.acquire(blocking=False):
@@ -259,10 +261,20 @@ def refresh_snapshot(
             raise RuntimeError("arbitrage_master returned no stock futures")
 
         keys = [u["future_key"] for u in universe if u.get("future_key")]
+        # Live quotes still expose prior-session OHLC/LTP overnight; use them for
+        # prior-day fills. Daily candles alone are sparse for many stock futures.
+        quotes = fetch_futures_quotes(keys)
         if prior_only:
-            quotes = fetch_session_day_quotes(keys, as_of)
-        else:
-            quotes = fetch_futures_quotes(keys)
+            missing = [k for k in keys if k not in quotes]
+            if missing:
+                try:
+                    quotes.update(fetch_session_day_quotes(missing, as_of))
+                except Exception:
+                    logger.warning(
+                        "active_futures prior-session candle fill failed for %s keys",
+                        len(missing),
+                        exc_info=True,
+                    )
         if not quotes:
             raise RuntimeError("no usable futures quotes (missing/zero open or LTP)")
 
@@ -326,6 +338,27 @@ def refresh_snapshot(
             "stale": False,
             "last_error": None,
         }
+        # Never replace a richer prior-session cache with a sparse rebuild.
+        if (
+            prior_only
+            and existing
+            and _matches_session(existing, as_of.isoformat())
+            and _snapshot_usable(existing)
+        ):
+            try:
+                prev_q = int(existing.get("quoted_count") or 0)
+            except (TypeError, ValueError):
+                prev_q = 0
+            if prev_q > 0 and len(rows) < max(20, int(prev_q * 0.5)):
+                logger.warning(
+                    "active_futures refusing sparse prior rebuild quoted=%s prev=%s reason=%s",
+                    len(rows),
+                    prev_q,
+                    reason,
+                )
+                _mem_snapshot = existing
+                return _public_payload(existing, now=t)
+
         dbp.save_snapshot(payload, session_date=as_of, stale=False, last_error=None)
         _mem_snapshot = payload
         logger.info(
