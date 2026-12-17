@@ -251,6 +251,64 @@ def compute_daily_trend(
     }
 
 
+COLOR_GREEN = "green"
+COLOR_RED = "red"
+
+
+def candle_color(open_px: Any, close_px: Any) -> Optional[str]:
+    """Green if close > open, red if close < open, None for doji/invalid."""
+    try:
+        o = float(open_px)
+        c = float(close_px)
+    except (TypeError, ValueError):
+        return None
+    if o != o or c != c:  # NaN
+        return None
+    if c > o:
+        return COLOR_GREEN
+    if c < o:
+        return COLOR_RED
+    return None
+
+
+def continuous_last_candle_run(
+    candles: Sequence[Dict[str, Any]],
+    *,
+    oldest_first: bool = True,
+) -> Dict[str, Any]:
+    """
+    Count the run of most recent continuous same-color candles.
+
+    Walks from the latest candle backward until color changes.
+    Doji / unchanged (close == open) breaks the streak (neither green nor red).
+    Empty / no clear last color → count 0 and null label.
+    """
+    empty = {"color": None, "count": 0, "label": None}
+    if not candles:
+        return empty
+    bars = list(candles) if oldest_first else list(reversed(candles))
+    last_color = candle_color(bars[-1].get("open"), bars[-1].get("close"))
+    if last_color is None:
+        return empty
+    count = 1
+    for i in range(len(bars) - 2, -1, -1):
+        c = candle_color(bars[i].get("open"), bars[i].get("close"))
+        if c != last_color:
+            break
+        count += 1
+    label = f"🔥{count}" if last_color == COLOR_GREEN else f"🔴{count}"
+    return {"color": last_color, "count": count, "label": label}
+
+
+def apply_candle_run(row: Dict[str, Any], run: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """Attach candle_run_* fields to a row (mutates and returns)."""
+    r = run or continuous_last_candle_run([])
+    row["candle_run_color"] = r.get("color")
+    row["candle_run_count"] = int(r.get("count") or 0)
+    row["candle_run_label"] = r.get("label")
+    return row
+
+
 def build_row(
     *,
     symbol: str,
@@ -278,6 +336,9 @@ def build_row(
         "instrument_key": instrument_key,
         "sector_star": None,
         "sector_avg": None,
+        "candle_run_color": None,
+        "candle_run_count": 0,
+        "candle_run_label": None,
     }
 
 

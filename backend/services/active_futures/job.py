@@ -154,12 +154,23 @@ def refresh_snapshot(*, reason: str = "scheduled", now: Optional[datetime] = Non
             raise RuntimeError("all symbols skipped (missing or zero open)")
 
         packed = attach_gainers_losers(rows)
+        # 5m continuous runs only for visible movers (±1%) to avoid rate-limit storms.
+        try:
+            from backend.services.active_futures.streak import enrich_rows_with_candle_runs
+
+            movers = list(packed["gainers"]) + list(packed["losers"])
+            streak_fetches = enrich_rows_with_candle_runs(movers, session=as_of, now=t)
+        except Exception:
+            logger.exception("active_futures candle-run enrich failed")
+            streak_fetches = 0
+
         payload = {
             "ok": True,
             "reason": reason,
             "universe_count": len(universe),
             "quoted_count": len(rows),
             "skipped_count": skipped,
+            "streak_fetches": streak_fetches,
             "rows": packed["rows"],
             "gainers": packed["gainers"],
             "losers": packed["losers"],

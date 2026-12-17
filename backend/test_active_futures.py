@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
+
+import pytz
 
 from backend.services.active_futures.compute import (
     TREND_DOWN,
@@ -10,7 +12,9 @@ from backend.services.active_futures.compute import (
     TREND_UP,
     attach_gainers_losers,
     build_row,
+    candle_color,
     compute_daily_trend,
+    continuous_last_candle_run,
     format_pct_change,
     is_gainer,
     is_loser,
@@ -23,6 +27,7 @@ from backend.services.active_futures.compute import (
     sort_losers,
     split_gainers_losers,
 )
+from backend.services.active_futures.streak import completed_session_5m
 
 
 def test_pct_change_from_today_open_not_prev_close():
@@ -331,3 +336,91 @@ def test_trend_state_up_without_higher_low_is_flat_display():
     if out["last_pivot_low"] is not None and out["prev_pivot_low"] is not None:
         if out["last_pivot_low"] <= out["prev_pivot_low"]:
             assert out["trend"] == TREND_FLAT
+
+
+def _ohlc(o: float, c: float) -> dict:
+    hi = max(o, c)
+    lo = min(o, c)
+    return {"open": o, "high": hi, "low": lo, "close": c}
+
+
+def test_candle_color_green_red_doji():
+    assert candle_color(100, 101) == "green"
+    assert candle_color(100, 99) == "red"
+    assert candle_color(100, 100) is None
+    assert candle_color(None, 100) is None
+
+
+def test_continuous_last_run_green_after_mixed():
+    # 2 green, 3 red, 1 green → last continuous run is 1 green → 🔥1
+    bars = [
+        _ohlc(100, 101),
+        _ohlc(101, 102),
+        _ohlc(102, 101),
+        _ohlc(101, 100),
+        _ohlc(100, 99),
+        _ohlc(99, 100),
+    ]
+    run = continuous_last_candle_run(bars)
+    assert run["color"] == "green"
+    assert run["count"] == 1
+    assert run["label"] == "🔥1"
+
+
+def test_continuous_last_run_red():
+    # 4 green then 2 red → 🔴2
+    bars = [
+        _ohlc(100, 101),
+        _ohlc(101, 102),
+        _ohlc(102, 103),
+        _ohlc(103, 104),
+        _ohlc(104, 103),
+        _ohlc(103, 102),
+    ]
+    run = continuous_last_candle_run(bars)
+    assert run["color"] == "red"
+    assert run["count"] == 2
+    assert run["label"] == "🔴2"
+
+
+def test_continuous_last_run_doji_breaks_streak():
+    # 3 green, doji, 2 green → last run is 2 green (doji broke prior streak)
+    bars = [
+        _ohlc(100, 101),
+        _ohlc(101, 102),
+        _ohlc(102, 103),
+        _ohlc(103, 103),  # doji
+        _ohlc(103, 104),
+        _ohlc(104, 105),
+    ]
+    run = continuous_last_candle_run(bars)
+    assert run["color"] == "green"
+    assert run["count"] == 2
+    assert run["label"] == "🔥2"
+
+
+def test_continuous_last_run_ends_on_doji_empty():
+    bars = [_ohlc(100, 101), _ohlc(101, 102), _ohlc(102, 102)]
+    run = continuous_last_candle_run(bars)
+    assert run["color"] is None
+    assert run["count"] == 0
+    assert run["label"] is None
+
+
+def test_continuous_last_run_empty():
+    run = continuous_last_candle_run([])
+    assert run == {"color": None, "count": 0, "label": None}
+
+
+def test_completed_session_5m_drops_forming_bar():
+    IST = pytz.timezone("Asia/Kolkata")
+    session = date(2026, 3, 18)
+    bars = []
+    for h, m in [(9, 15), (9, 20), (9, 25), (9, 30), (9, 35), (9, 40), (9, 45)]:
+        ts = IST.localize(datetime(2026, 3, 18, h, m, 0))
+        bars.append({"timestamp": ts, "open": 100.0, "high": 101.0, "low": 99.0, "close": 100.5})
+    # At 09:47 the 09:45 bar is still forming → drop it
+    now = IST.localize(datetime(2026, 3, 18, 9, 47, 0))
+    done = completed_session_5m(bars, session=session, now=now)
+    assert len(done) == 6
+    assert done[-1]["timestamp"].hour == 9 and done[-1]["timestamp"].minute == 40

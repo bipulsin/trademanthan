@@ -14,7 +14,7 @@
     <link href="https://fonts.googleapis.com/css2?family=Syne:wght@600;700;800&family=DM+Sans:ital,opsz,wght@0,9..40,400;0,9..40,500;0,9..40,600;0,9..40,700&family=IBM+Plex+Mono:wght@400;500;600&display=swap" rel="stylesheet" />
     <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.0.0/css/all.min.css" />
     <link rel="stylesheet" href="theme.css?v=1.4" />
-    <link rel="stylesheet" href="activeFutures.css?v=1" />
+    <link rel="stylesheet" href="activeFutures.css?v=2" />
 </head>
 <body class="af-page theme-page" data-theme="dark">
     <main class="af-wrap">
@@ -33,7 +33,7 @@
         <p class="af-stale" id="afStale" hidden>Showing last good data — latest fetch failed.</p>
         <p class="af-error" id="afError" hidden></p>
         <div class="af-grid">
-            <section class="af-col af-col-gain" aria-labelledby="afGainTitle">
+            <section class="af-col af-col-gain" aria-labelledby="afGainTitle" data-panel="gain">
                 <h2 class="af-col-title" id="afGainTitle">
                     <span><i class="fas fa-arrow-trend-up"></i> Gainers</span>
                     <span class="af-count" id="afGainCount">0</span>
@@ -47,14 +47,23 @@
                                 <th class="num">LTP</th>
                                 <th class="num">% Change</th>
                                 <th class="ctr">Daily Trend</th>
+                                <th class="ctr" title="Continuous same-color 5m candles">Last 5m</th>
                             </tr>
                         </thead>
                         <tbody id="afGainBody"></tbody>
                     </table>
                 </div>
+                <div class="af-panel-controls" id="afGainControls" hidden>
+                    <button type="button" class="af-expand-btn" id="afGainExpand" title="Show all" aria-label="Show all gainers" hidden>
+                        <i class="fas fa-chevron-down" aria-hidden="true"></i>
+                    </button>
+                    <button type="button" class="af-collapse-btn" id="afGainCollapse" title="Show top 10" aria-label="Collapse gainers" hidden>
+                        <i class="fas fa-chevron-up" aria-hidden="true"></i>
+                    </button>
+                </div>
                 <p class="af-empty" id="afGainEmpty">No stock futures with % change above +1%.</p>
             </section>
-            <section class="af-col af-col-lose" aria-labelledby="afLoseTitle">
+            <section class="af-col af-col-lose" aria-labelledby="afLoseTitle" data-panel="lose">
                 <h2 class="af-col-title" id="afLoseTitle">
                     <span><i class="fas fa-arrow-trend-down"></i> Losers</span>
                     <span class="af-count" id="afLoseCount">0</span>
@@ -68,15 +77,24 @@
                                 <th class="num">LTP</th>
                                 <th class="num">% Change</th>
                                 <th class="ctr">Daily Trend</th>
+                                <th class="ctr" title="Continuous same-color 5m candles">Last 5m</th>
                             </tr>
                         </thead>
                         <tbody id="afLoseBody"></tbody>
                     </table>
                 </div>
+                <div class="af-panel-controls" id="afLoseControls" hidden>
+                    <button type="button" class="af-expand-btn" id="afLoseExpand" title="Show all" aria-label="Show all losers" hidden>
+                        <i class="fas fa-chevron-down" aria-hidden="true"></i>
+                    </button>
+                    <button type="button" class="af-collapse-btn" id="afLoseCollapse" title="Show top 10" aria-label="Collapse losers" hidden>
+                        <i class="fas fa-chevron-up" aria-hidden="true"></i>
+                    </button>
+                </div>
                 <p class="af-empty" id="afLoseEmpty">No stock futures with % change below −1%.</p>
             </section>
         </div>
     </main>
-    <script src="activeFutures.js?v=1"></script>
+    <script src="activeFutures.js?v=2"></script>
 </body>
 </html>

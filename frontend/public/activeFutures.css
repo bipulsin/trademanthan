@@ -180,6 +180,63 @@ body.af-page.theme-page {
     font-size: 13px;
 }
 
+.af-sym {
+    background: none;
+    border: none;
+    padding: 0;
+    margin: 0;
+    color: #9fd4b8;
+    font: inherit;
+    font-weight: 600;
+    cursor: pointer;
+    text-decoration: underline;
+    text-decoration-color: rgba(61, 186, 122, 0.35);
+    text-underline-offset: 2px;
+}
+
+.af-sym:hover,
+.af-sym:focus-visible {
+    color: #b8f5d0;
+    text-decoration-color: var(--accent);
+    outline: none;
+}
+
+.af-run {
+    font-family: var(--font-mono);
+    font-size: 13px;
+    letter-spacing: 0.02em;
+}
+
+.af-run-empty {
+    color: var(--muted);
+}
+
+.af-panel-controls {
+    display: flex;
+    justify-content: center;
+    padding: 6px 0 4px;
+}
+
+.af-expand-btn,
+.af-collapse-btn {
+    border: 1px solid var(--line);
+    background: var(--bg2);
+    color: var(--muted);
+    border-radius: 8px;
+    width: 36px;
+    height: 28px;
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+}
+
+.af-expand-btn:hover,
+.af-collapse-btn:hover {
+    color: var(--text);
+    border-color: var(--accent);
+}
+
 @media (max-width: 900px) {
     .af-grid { grid-template-columns: 1fr; }
     .af-header { flex-direction: column; }
