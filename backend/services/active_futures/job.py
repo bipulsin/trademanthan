@@ -14,6 +14,7 @@ from backend.services.active_futures import persistence as dbp
 from backend.services.active_futures.quotes import fetch_futures_quotes
 from backend.services.active_futures.trend import ensure_trends, include_today_candle
 from backend.services.active_futures.universe import load_stock_futures_universe
+from backend.services.lunchedge.calendar_util import is_trading_day, previous_trading_day
 from backend.services.market_holiday import should_skip_scheduled_market_jobs_ist
 
 logger = logging.getLogger(__name__)
@@ -36,6 +37,15 @@ def in_market_hours(now: Optional[datetime] = None) -> bool:
     if should_skip_scheduled_market_jobs_ist(t):
         return False
     return dt_time(9, 15) <= t.time() <= dt_time(15, 30)
+
+
+def session_date_for(now: Optional[datetime] = None):
+    """Last NSE session whose futures open/LTP the snapshot represents."""
+    t = _now_ist(now)
+    d = t.date()
+    if is_trading_day(d) and t.time() >= dt_time(9, 15):
+        return d
+    return previous_trading_day(d)
 
 
 def _public_payload(payload: Dict[str, Any], *, now: Optional[datetime] = None) -> Dict[str, Any]:
@@ -112,7 +122,7 @@ def refresh_snapshot(*, reason: str = "scheduled", now: Optional[datetime] = Non
         if not quotes:
             raise RuntimeError("no usable futures quotes (missing/zero open or LTP)")
 
-        as_of = t.date()
+        as_of = session_date_for(t)
         trends = ensure_trends(
             universe,
             as_of=as_of,
@@ -198,7 +208,7 @@ def debug_symbols(symbols: List[str], *, now: Optional[datetime] = None) -> List
     universe = [u for u in load_stock_futures_universe() if u["symbol"] in wanted]
     keys = [u["future_key"] for u in universe]
     quotes = fetch_futures_quotes(keys) if keys else {}
-    as_of = t.date()
+    as_of = session_date_for(t)
     include_today = include_today_candle(t)
     out: List[Dict[str, Any]] = []
     from backend.services.active_futures.compute import pct_change_from_open

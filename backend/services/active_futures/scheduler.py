@@ -54,7 +54,20 @@ def _startup_fill() -> None:
         if snap:
             get_snapshot(refresh_if_empty=False)
             return
-        refresh_snapshot(reason="startup")
+        import time
+
+        time.sleep(20)
+        last_exc = None
+        for attempt in range(4):
+            try:
+                refresh_snapshot(reason="startup")
+                return
+            except Exception as exc:
+                last_exc = exc
+                logger.warning("active_futures startup fill attempt %s failed: %s", attempt + 1, exc)
+                time.sleep(15 * (attempt + 1))
+        if last_exc:
+            raise last_exc
     except Exception:
         logger.exception("active_futures startup fill failed")
 

@@ -105,7 +105,7 @@ def resolve_trend_for_symbol(
             _mem[cache_key] = cached
             return cached
 
-    today_iso = as_of.isoformat()
+    today_iso = _today_ist().isoformat()
     source = "none"
     completed: List[Dict[str, Any]] = []
 
