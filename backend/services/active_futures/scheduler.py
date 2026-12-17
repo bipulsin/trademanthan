@@ -1,0 +1,115 @@
+"""Active Futures: every 5 minutes 09:15–15:30 IST, plus a post-close run."""
+
+from __future__ import annotations
+
+import logging
+import threading
+from datetime import datetime, time as dt_time
+
+import pytz
+from apscheduler.schedulers.background import BackgroundScheduler
+from apscheduler.triggers.cron import CronTrigger
+
+from backend.services.market_holiday import should_skip_scheduled_market_jobs_ist
+
+logger = logging.getLogger(__name__)
+
+IST = pytz.timezone("Asia/Kolkata")
+_scheduler: BackgroundScheduler | None = None
+_started = False
+_start_lock = threading.Lock()
+
+
+def _run_refresh(reason: str) -> None:
+    from backend.services.active_futures.job import refresh_snapshot
+
+    try:
+        refresh_snapshot(reason=reason)
+    except Exception:
+        logger.exception("active_futures scheduled refresh failed reason=%s", reason)
+
+
+def _session_tick() -> None:
+    if should_skip_scheduled_market_jobs_ist():
+        return
+    now = datetime.now(IST)
+    if not (dt_time(9, 15) <= now.time() <= dt_time(15, 30)):
+        return
+    _run_refresh("session-5m")
+
+
+def _after_close() -> None:
+    if should_skip_scheduled_market_jobs_ist():
+        return
+    _run_refresh("after-close")
+
+
+def _startup_fill() -> None:
+    try:
+        from backend.services.active_futures import persistence as dbp
+        from backend.services.active_futures.job import get_snapshot, refresh_snapshot
+
+        dbp.ensure_tables()
+        snap = dbp.load_snapshot()
+        if snap:
+            get_snapshot(refresh_if_empty=False)
+            return
+        refresh_snapshot(reason="startup")
+    except Exception:
+        logger.exception("active_futures startup fill failed")
+
+
+def start_active_futures_scheduler() -> None:
+    global _scheduler, _started
+    with _start_lock:
+        if _started and _scheduler is not None:
+            return
+        sched = BackgroundScheduler(timezone="Asia/Kolkata")
+        sched.add_job(
+            _session_tick,
+            CronTrigger(
+                day_of_week="mon-fri",
+                hour="9-15",
+                minute="0,5,10,15,20,25,30,35,40,45,50,55",
+                timezone="Asia/Kolkata",
+            ),
+            id="active_futures_5m",
+            name="Active Futures 5m quotes",
+            replace_existing=True,
+            max_instances=1,
+            coalesce=True,
+            misfire_grace_time=90,
+        )
+        sched.add_job(
+            _after_close,
+            CronTrigger(
+                day_of_week="mon-fri",
+                hour=15,
+                minute=35,
+                timezone="Asia/Kolkata",
+            ),
+            id="active_futures_after_close",
+            name="Active Futures after close",
+            replace_existing=True,
+            max_instances=1,
+            coalesce=True,
+            misfire_grace_time=300,
+        )
+        sched.start()
+        _scheduler = sched
+        _started = True
+        threading.Thread(target=_startup_fill, daemon=True, name="active_futures_startup").start()
+        logger.info("active_futures scheduler started (5m 09:15–15:30 IST + 15:35 close)")
+
+
+def stop_active_futures_scheduler() -> None:
+    global _scheduler, _started
+    if _scheduler is None:
+        _started = False
+        return
+    try:
+        _scheduler.shutdown(wait=False)
+    except Exception:
+        logger.exception("active_futures scheduler shutdown failed")
+    _scheduler = None
+    _started = False

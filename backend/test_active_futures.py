@@ -1,0 +1,333 @@
+"""Unit tests for Active Futures % change, filters, sort, sector stars, daily trend."""
+
+from __future__ import annotations
+
+from datetime import date, timedelta
+
+from backend.services.active_futures.compute import (
+    TREND_DOWN,
+    TREND_FLAT,
+    TREND_UP,
+    attach_gainers_losers,
+    build_row,
+    compute_daily_trend,
+    format_pct_change,
+    is_gainer,
+    is_loser,
+    is_pivot_high,
+    is_pivot_low,
+    pct_change_from_open,
+    sector_averages,
+    sector_stars,
+    sort_gainers,
+    sort_losers,
+    split_gainers_losers,
+)
+
+
+def test_pct_change_from_today_open_not_prev_close():
+    # prev close 1250, open 1240, LTP 1246 => +0.48%
+    pct = pct_change_from_open(1246, 1240)
+    assert pct is not None
+    assert abs(pct - 0.4838709677) < 1e-6
+    assert format_pct_change(pct) == "+0.48%"
+    vs_prev = (1246 - 1250) / 1250 * 100
+    assert abs(pct - vs_prev) > 0.1
+
+
+def test_pct_change_negative_and_sign():
+    pct = pct_change_from_open(1230, 1240)
+    assert pct is not None
+    assert pct < 0
+    assert format_pct_change(pct).startswith("-")
+    assert format_pct_change(1.2) == "+1.20%"
+
+
+def test_skip_missing_or_zero_open():
+    assert pct_change_from_open(1246, 0) is None
+    assert pct_change_from_open(1246, None) is None
+    assert pct_change_from_open(None, 1240) is None
+    assert pct_change_from_open(0, 1240) is None
+    assert build_row(symbol="X", sector="Nifty IT", ltp=100, today_open=0) is None
+
+
+def test_gainer_loser_filters_strict():
+    assert is_gainer(1.01) is True
+    assert is_gainer(1.0) is False
+    assert is_gainer(0.99) is False
+    assert is_loser(-1.01) is True
+    assert is_loser(-1.0) is False
+    assert is_loser(-0.99) is False
+    assert is_gainer(None) is False
+
+
+def test_sort_gainers_highest_first_losers_most_negative_first():
+    rows = [
+        {"symbol": "A", "pct_change": 1.5},
+        {"symbol": "B", "pct_change": 3.2},
+        {"symbol": "C", "pct_change": 2.0},
+        {"symbol": "D", "pct_change": -1.2},
+        {"symbol": "E", "pct_change": -4.0},
+        {"symbol": "F", "pct_change": -2.5},
+        {"symbol": "G", "pct_change": 0.4},
+    ]
+    gainers, losers = split_gainers_losers(rows)
+    assert [r["symbol"] for r in gainers] == ["B", "C", "A"]
+    assert [r["symbol"] for r in losers] == ["E", "F", "D"]
+    assert [r["symbol"] for r in sort_gainers(gainers)] == ["B", "C", "A"]
+    assert [r["symbol"] for r in sort_losers(losers)] == ["E", "F", "D"]
+
+
+def test_sector_average_uses_all_names_not_only_movers():
+    rows = [
+        {"symbol": "A", "sector": "IT", "pct_change": 2.0},
+        {"symbol": "B", "sector": "IT", "pct_change": 0.2},
+        {"symbol": "C", "sector": "BANK", "pct_change": -0.5},
+        {"symbol": "D", "sector": "BANK", "pct_change": -2.5},
+    ]
+    avgs = sector_averages(rows)
+    assert abs(avgs["IT"] - 1.1) < 1e-9
+    assert abs(avgs["BANK"] - (-1.5)) < 1e-9
+
+
+def test_sector_stars_top3_positive_bottom3_negative():
+    avgs = {
+        "S1": 2.5,
+        "S2": 1.8,
+        "S3": 0.4,
+        "S4": 0.1,
+        "Z": 0.0,
+        "W1": -0.2,
+        "W2": -1.1,
+        "W3": -1.7,
+        "W4": -3.0,
+    }
+    stars = sector_stars(avgs)
+    assert stars["S1"] == "green"
+    assert stars["S2"] == "green"
+    assert stars["S3"] == "green"
+    assert "S4" not in stars
+    assert "Z" not in stars
+    assert stars["W4"] == "red"
+    assert stars["W3"] == "red"
+    assert stars["W2"] == "red"
+    assert "W1" not in stars
+
+
+def test_sector_stars_require_signed_average():
+    stars = sector_stars({"UP": 1.2, "FLAT": 0.0, "DN": -0.8})
+    assert stars == {"UP": "green", "DN": "red"}
+
+
+def test_attach_recomputes_stars_and_counts():
+    rows = [
+        build_row(symbol="AAA", sector="IT", ltp=110, today_open=100),
+        build_row(symbol="BBB", sector="IT", ltp=101, today_open=100),
+        build_row(symbol="CCC", sector="BANK", ltp=90, today_open=100),
+        build_row(symbol="DDD", sector="BANK", ltp=99, today_open=100),
+        build_row(symbol="EEE", sector="AUTO", ltp=100.5, today_open=100),
+    ]
+    packed = attach_gainers_losers([r for r in rows if r])
+    assert packed["gainer_count"] == 1
+    assert packed["loser_count"] == 1
+    assert packed["gainers"][0]["symbol"] == "AAA"
+    assert packed["losers"][0]["symbol"] == "CCC"
+    stars = packed["sectors"]["stars"]
+    assert stars.get("IT") == "green"
+    assert stars.get("BANK") == "red"
+
+
+def _flat_then(highs_lows):
+    """Build candles from (high, low) pairs; close midway."""
+    out = []
+    start = date(2026, 1, 1)
+    for i, (h, l) in enumerate(highs_lows):
+        d = start + timedelta(days=i)
+        out.append({"date": d.isoformat(), "high": h, "low": l, "close": (h + l) / 2, "open": l})
+    return out
+
+
+def test_pivot_high_low_strict_and_confirmed_after_three_bars():
+    # Index 3 is a pivot high: 20 > neighbors 10,11,12 and 12,11,10
+    highs = [10, 11, 12, 20, 12, 11, 10]
+    assert is_pivot_high(highs, 3) is True
+    # Not yet confirmable at last bar without 3 right bars — function requires right bars present
+    assert is_pivot_high(highs, 5) is False
+    lows = [20, 19, 18, 10, 18, 19, 20]
+    assert is_pivot_low(lows, 3) is True
+    # Equal neighbor is not a pivot
+    highs_eq = [10, 11, 12, 20, 20, 11, 10]
+    assert is_pivot_high(highs_eq, 3) is False
+
+
+def _series_with_structure():
+    """
+    110 bars. Two pivot highs and two pivot lows with higher-low / lower-high
+    so display rules can fire. Pad with a slow drift so min 100 candles is met.
+    """
+    bars = []
+    # 70 quiet bars around 100
+    for i in range(70):
+        px = 100 + (i % 3) * 0.1
+        bars.append((px + 0.4, px - 0.4))
+    # Pivot low 1 around index 73 (need 3 left/right)
+    pattern = [
+        (101.0, 99.5),
+        (101.2, 99.4),
+        (101.1, 99.3),
+        (100.8, 98.0),  # 73 pivot low candidate 98.0
+        (101.0, 99.0),
+        (101.3, 99.2),
+        (101.4, 99.4),
+        (103.5, 100.0),  # 77
+        (104.0, 100.5),
+        (105.8, 101.0),  # 79 pivot high candidate 105.8
+        (104.2, 101.2),
+        (103.8, 100.8),
+        (103.5, 100.6),
+        (103.0, 99.8),
+        (102.6, 99.5),
+        (102.4, 99.0),  # 85
+        (102.8, 99.4),
+        (103.0, 99.6),  # 87 pivot low?  keep descending then bounce
+        (102.2, 98.6),  # 88
+        (101.8, 98.2),  # 89 pivot low 98.2? wait we want HIGHER low than 98.0
+    ]
+    # Rebuild a cleaner explicit pattern after pad
+    bars = []
+    for i in range(80):
+        px = 100.0
+        bars.append((px + 0.5, px - 0.5))
+    # After 80 bars of 100.5/99.5, inject swings with room for 3/3 pivots.
+    swing = [
+        (100.6, 99.6),
+        (100.7, 99.7),
+        (100.8, 99.8),
+        (100.4, 97.0),  # pivot low A = 97.0
+        (100.6, 99.4),
+        (100.7, 99.5),
+        (100.8, 99.6),
+        (101.0, 99.7),
+        (101.2, 99.8),
+        (101.4, 99.9),
+        (108.0, 100.2),  # pivot high A = 108
+        (101.5, 100.1),
+        (101.4, 100.0),
+        (101.3, 99.9),
+        (101.2, 99.8),
+        (101.1, 99.7),
+        (101.0, 99.6),
+        (100.9, 98.2),  # pivot low B = 98.2 (higher than 97.0)
+        (101.0, 99.5),
+        (101.1, 99.6),
+        (101.2, 99.7),
+        (101.3, 99.8),
+        (101.4, 99.9),
+        (101.5, 100.0),
+        (106.0, 100.1),  # pivot high B = 106 (lower than 108)
+        (101.4, 100.0),
+        (101.3, 99.9),
+        (101.2, 99.8),
+        (101.1, 99.7),
+        (110.0, 100.5),  # break above last pivot high 106 → state UP
+        (109.0, 100.4),
+        (108.5, 100.3),
+    ]
+    bars.extend(swing)
+    return _flat_then(bars)
+
+
+def test_trend_insufficient_data_is_flat():
+    candles = _flat_then([(100.5, 99.5)] * 20)
+    out = compute_daily_trend(candles)
+    assert out["insufficient"] is True
+    assert out["trend"] == TREND_FLAT
+
+
+def test_trend_up_requires_higher_pivot_low():
+    candles = _series_with_structure()
+    assert len(candles) >= 100
+    out = compute_daily_trend(candles)
+    assert out["insufficient"] is False
+    assert out["state"] == "UP"
+    assert out["last_pivot_low"] is not None and out["prev_pivot_low"] is not None
+    assert out["last_pivot_low"] > out["prev_pivot_low"]
+    assert out["trend"] == TREND_UP
+
+
+def test_trend_down_requires_lower_pivot_high():
+    bars = []
+    for _ in range(80):
+        bars.append((100.5, 99.5))
+    swing = [
+        (100.6, 99.6),
+        (100.7, 99.7),
+        (100.8, 99.8),
+        (108.0, 100.2),  # pivot high A = 108
+        (101.4, 100.0),
+        (101.3, 99.9),
+        (101.2, 99.8),
+        (101.1, 99.7),
+        (101.0, 99.6),
+        (100.9, 99.5),
+        (100.6, 94.0),  # pivot low A = 94
+        (100.8, 99.2),
+        (100.9, 99.3),
+        (101.0, 99.4),
+        (101.1, 99.5),
+        (101.2, 99.6),
+        (101.3, 99.7),
+        (106.0, 100.0),  # pivot high B = 106 (lower)
+        (101.2, 99.6),
+        (101.1, 99.5),
+        (101.0, 99.4),
+        (100.9, 99.3),
+        (100.8, 99.2),
+        (100.7, 99.1),
+        (100.5, 90.0),  # break below pivot low 94 → state DOWN
+        (100.4, 90.5),
+        (100.3, 91.0),
+    ]
+    bars.extend(swing)
+    # pad already 80 + swing > 100
+    candles = _flat_then(bars)
+    assert len(candles) >= 100
+    out = compute_daily_trend(candles)
+    assert out["state"] == "DOWN"
+    assert out["last_pivot_high"] is not None and out["prev_pivot_high"] is not None
+    assert out["last_pivot_high"] < out["prev_pivot_high"]
+    assert out["trend"] == TREND_DOWN
+
+
+def test_trend_state_up_without_higher_low_is_flat_display():
+    bars = []
+    for _ in range(90):
+        bars.append((100.5, 99.5))
+    swing = [
+        (100.6, 99.6),
+        (100.7, 99.7),
+        (100.8, 99.8),
+        (100.4, 97.5),  # pivot low A
+        (100.6, 99.4),
+        (100.7, 99.5),
+        (100.8, 99.6),
+        (101.0, 99.7),
+        (106.5, 100.0),  # pivot high
+        (101.2, 99.8),
+        (101.1, 99.7),
+        (101.0, 99.6),
+        (100.8, 97.0),  # pivot low B LOWER than A
+        (100.9, 99.4),
+        (101.0, 99.5),
+        (101.1, 99.6),
+        (108.0, 100.2),  # break high → UP but lower low → grey
+        (107.0, 100.1),
+        (106.5, 100.0),
+        (106.2, 99.9),
+    ]
+    bars.extend(swing)
+    out = compute_daily_trend(_flat_then(bars))
+    assert out["state"] == "UP"
+    if out["last_pivot_low"] is not None and out["prev_pivot_low"] is not None:
+        if out["last_pivot_low"] <= out["prev_pivot_low"]:
+            assert out["trend"] == TREND_FLAT

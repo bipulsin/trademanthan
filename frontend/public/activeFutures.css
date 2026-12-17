@@ -1,0 +1,186 @@
+body.af-page,
+body.af-page[data-theme="dark"],
+body.af-page.theme-page {
+    --bg0: #0c1210;
+    --bg1: #121a17;
+    --bg2: #1a2621;
+    --line: rgba(180, 210, 190, 0.14);
+    --text: #e7f0ea;
+    --muted: #8fa398;
+    --accent: #3dba7a;
+    --danger: #e06b6b;
+    --warn: #d4a017;
+    --card: rgba(22, 34, 29, 0.92);
+    --font-display: "Syne", sans-serif;
+    --font-body: "DM Sans", sans-serif;
+    --font-mono: "IBM Plex Mono", monospace;
+    margin: 0;
+    min-height: 100%;
+    color: var(--text);
+    font-family: var(--font-body);
+    background-color: var(--bg0);
+    background-image:
+        repeating-linear-gradient(-18deg, transparent, transparent 12px, rgba(143, 163, 152, 0.045) 12px, rgba(143, 163, 152, 0.045) 13px),
+        radial-gradient(1200px 600px at 10% -10%, rgba(61, 186, 122, 0.16), transparent 60%),
+        linear-gradient(180deg, #0e1613 0%, #0c1210 40%, #0a100e 100%);
+}
+
+.af-wrap {
+    max-width: 1400px;
+    margin: 0 auto;
+    padding: 20px 18px 40px;
+    box-sizing: border-box;
+}
+
+.af-header {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 12px;
+    margin-bottom: 14px;
+}
+
+.af-title {
+    margin: 0;
+    font-family: var(--font-display);
+    font-size: 1.45rem;
+    font-weight: 800;
+}
+
+.af-sub {
+    margin: 4px 0 0;
+    color: var(--muted);
+    font-size: 13px;
+}
+
+.af-header-aside {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+}
+
+.af-updated {
+    font-family: var(--font-mono);
+    font-size: 12px;
+    color: var(--muted);
+    white-space: nowrap;
+}
+
+.af-refresh {
+    border: 1px solid var(--line);
+    background: var(--bg2);
+    color: var(--text);
+    border-radius: 8px;
+    width: 34px;
+    height: 34px;
+    cursor: pointer;
+}
+
+.af-refresh:hover { border-color: var(--accent); }
+
+.af-stale, .af-error {
+    margin: 0 0 12px;
+    padding: 8px 12px;
+    border-radius: 8px;
+    font-size: 13px;
+}
+
+.af-stale {
+    background: rgba(212, 160, 23, 0.16);
+    color: #f0d58a;
+    border: 1px solid rgba(212, 160, 23, 0.4);
+}
+
+.af-error {
+    background: rgba(224, 107, 107, 0.16);
+    color: #f5c0c0;
+    border: 1px solid rgba(224, 107, 107, 0.4);
+}
+
+.af-grid {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 16px;
+}
+
+.af-col {
+    background: var(--card);
+    border: 1px solid var(--line);
+    border-radius: 12px;
+    padding: 12px 12px 8px;
+    min-width: 0;
+}
+
+.af-col-title {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    margin: 0 0 10px;
+    font-size: 1.05rem;
+    font-family: var(--font-display);
+}
+
+.af-col-gain .af-col-title { color: #b8f5d0; }
+.af-col-lose .af-col-title { color: #f5c0c0; }
+
+.af-count {
+    font-family: var(--font-mono);
+    font-size: 12px;
+    padding: 2px 8px;
+    border-radius: 999px;
+    background: var(--bg2);
+    color: var(--text);
+}
+
+.af-table-wrap { overflow-x: auto; }
+
+.af-table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 13px;
+}
+
+.af-table th,
+.af-table td {
+    padding: 7px 8px;
+    border-bottom: 1px solid var(--line);
+    white-space: nowrap;
+    text-align: left;
+}
+
+.af-table th {
+    color: var(--muted);
+    font-size: 11px;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    background: var(--bg2);
+}
+
+.af-table td.num, .af-table th.num { text-align: right; font-family: var(--font-mono); }
+.af-table td.ctr, .af-table th.ctr { text-align: center; }
+
+.af-table tbody tr:hover { background: rgba(61, 186, 122, 0.08); }
+
+.af-pct-up { color: #3dba7a; font-weight: 600; }
+.af-pct-down { color: #e06b6b; font-weight: 600; }
+
+.af-star { margin-left: 4px; font-size: 12px; }
+.af-star-green { color: #3dba7a; }
+.af-star-red { color: #e06b6b; }
+
+.af-trend { font-size: 14px; }
+.af-trend-up { color: #3dba7a; }
+.af-trend-down { color: #e06b6b; }
+.af-trend-flat { color: #8fa398; }
+
+.af-empty {
+    margin: 12px 4px 8px;
+    color: var(--muted);
+    font-style: italic;
+    font-size: 13px;
+}
+
+@media (max-width: 900px) {
+    .af-grid { grid-template-columns: 1fr; }
+    .af-header { flex-direction: column; }
+}

@@ -1,0 +1,82 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate" />
+    <meta http-equiv="Pragma" content="no-cache" />
+    <meta http-equiv="Expires" content="0" />
+    <title>Active Futures - TradeWithCTO</title>
+    <link rel="icon" type="image/x-icon" href="favicon.ico?v=3" />
+    <script src="auth-check.js?v=1"></script>
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link href="https://fonts.googleapis.com/css2?family=Syne:wght@600;700;800&family=DM+Sans:ital,opsz,wght@0,9..40,400;0,9..40,500;0,9..40,600;0,9..40,700&family=IBM+Plex+Mono:wght@400;500;600&display=swap" rel="stylesheet" />
+    <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.0.0/css/all.min.css" />
+    <link rel="stylesheet" href="theme.css?v=1.4" />
+    <link rel="stylesheet" href="activeFutures.css?v=1" />
+</head>
+<body class="af-page theme-page" data-theme="dark">
+    <main class="af-wrap">
+        <header class="af-header">
+            <div>
+                <h1 class="af-title"><i class="fas fa-chart-line" aria-hidden="true"></i> Active Futures</h1>
+                <p class="af-sub">Current-month stock futures · % change vs today’s open</p>
+            </div>
+            <div class="af-header-aside">
+                <span class="af-updated" id="afUpdated">Last updated —</span>
+                <button type="button" class="af-refresh" id="afRefresh" title="Reload data" aria-label="Reload data">
+                    <i class="fas fa-sync-alt"></i>
+                </button>
+            </div>
+        </header>
+        <p class="af-stale" id="afStale" hidden>Showing last good data — latest fetch failed.</p>
+        <p class="af-error" id="afError" hidden></p>
+        <div class="af-grid">
+            <section class="af-col af-col-gain" aria-labelledby="afGainTitle">
+                <h2 class="af-col-title" id="afGainTitle">
+                    <span><i class="fas fa-arrow-trend-up"></i> Gainers</span>
+                    <span class="af-count" id="afGainCount">0</span>
+                </h2>
+                <div class="af-table-wrap">
+                    <table class="af-table">
+                        <thead>
+                            <tr>
+                                <th>Symbol</th>
+                                <th>Sector</th>
+                                <th class="num">LTP</th>
+                                <th class="num">% Change</th>
+                                <th class="ctr">Daily Trend</th>
+                            </tr>
+                        </thead>
+                        <tbody id="afGainBody"></tbody>
+                    </table>
+                </div>
+                <p class="af-empty" id="afGainEmpty">No stock futures with % change above +1%.</p>
+            </section>
+            <section class="af-col af-col-lose" aria-labelledby="afLoseTitle">
+                <h2 class="af-col-title" id="afLoseTitle">
+                    <span><i class="fas fa-arrow-trend-down"></i> Losers</span>
+                    <span class="af-count" id="afLoseCount">0</span>
+                </h2>
+                <div class="af-table-wrap">
+                    <table class="af-table">
+                        <thead>
+                            <tr>
+                                <th>Symbol</th>
+                                <th>Sector</th>
+                                <th class="num">LTP</th>
+                                <th class="num">% Change</th>
+                                <th class="ctr">Daily Trend</th>
+                            </tr>
+                        </thead>
+                        <tbody id="afLoseBody"></tbody>
+                    </table>
+                </div>
+                <p class="af-empty" id="afLoseEmpty">No stock futures with % change below −1%.</p>
+            </section>
+        </div>
+    </main>
+    <script src="activeFutures.js?v=1"></script>
+</body>
+</html>

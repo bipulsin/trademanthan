@@ -68,6 +68,7 @@ import backend.routers.kavach_bt_checkpoint as kavach_bt_checkpoint
 import backend.routers.ticker as ticker
 import backend.routers.analysis as analysis_page_router
 import backend.routers.left_menu_visibility as left_menu_visibility
+import backend.routers.active_futures as active_futures
 # OLD SCHEDULERS - DISABLED - Migrated to smart_future_algo
 # from backend.services.master_stock_scheduler import start_scheduler, stop_scheduler
 # from backend.services.instruments_downloader import start_instruments_scheduler, stop_instruments_scheduler
@@ -136,6 +137,10 @@ from backend.services.camarilla_edge.scheduler import (
 from backend.services.kairos.scheduler import (
     start_kairos_scheduler,
     stop_kairos_scheduler,
+)
+from backend.services.active_futures.scheduler import (
+    start_active_futures_scheduler,
+    stop_active_futures_scheduler,
 )
 # Configure logging with file handler - MUST be done before any loggers are created
 log_dir = os.path.join(os.path.dirname(os.path.dirname(__file__)), 'logs')
@@ -358,6 +363,14 @@ async def lifespan(app: FastAPI):
             logger.warning("⚠️ Continuing without Camarilla Edge scheduler")
 
         try:
+            logger.info("Starting Active Futures scheduler (5m quotes 09:15–15:30 IST)...")
+            start_active_futures_scheduler()
+            logger.info("✅ Active Futures scheduler: STARTED")
+        except Exception as e:
+            logger.error(f"❌ Active Futures scheduler: FAILED - {e}", exc_info=True)
+            logger.warning("⚠️ Continuing without Active Futures scheduler")
+
+        try:
             logger.info("Starting TWCTO Kairos scheduler (09:14 priority WS arm, 1m momentum ticks)...")
             start_kairos_scheduler()
             logger.info("✅ TWCTO Kairos scheduler: STARTED")
@@ -564,6 +577,12 @@ async def lifespan(app: FastAPI):
     except Exception as e:
         logger.error(f"⚠️ Error stopping TWCTO Kairos scheduler: {e}", exc_info=True)
 
+    try:
+        stop_active_futures_scheduler()
+        logger.info("✅ Active Futures scheduler stopped")
+    except Exception as e:
+        logger.error(f"⚠️ Error stopping Active Futures scheduler: {e}", exc_info=True)
+
     logger.info("✅ Shutdown complete")
 
 app = FastAPI(
@@ -658,6 +677,8 @@ app.include_router(kairos.router, prefix="/api")
 app.include_router(kairos.router, prefix="")
 app.include_router(lunchedge.router, prefix="/api")
 app.include_router(lunchedge.router, prefix="")
+app.include_router(active_futures.router, prefix="/api")
+app.include_router(active_futures.router, prefix="")
 app.include_router(nk_vm_bull_backtest.router, prefix="/api")
 app.include_router(nk_vm_bull_backtest.router, prefix="")
 app.include_router(security_chart.router, prefix="/api")
