@@ -1,4 +1,4 @@
-"""Active Futures: every 5 minutes 09:15–15:30 IST, plus a post-close run."""
+"""Active Futures: 09:00 session reset, every 5 minutes 09:15–15:30 IST, plus post-close."""
 
 from __future__ import annotations
 
@@ -27,6 +27,13 @@ def _run_refresh(reason: str) -> None:
         refresh_snapshot(reason=reason)
     except Exception:
         logger.exception("active_futures scheduled refresh failed reason=%s", reason)
+
+
+def _session_open_reset() -> None:
+    """09:00 IST trading-day cutover: compute fresh snapshot for today."""
+    if should_skip_scheduled_market_jobs_ist():
+        return
+    _run_refresh("session-open-0900")
 
 
 def _session_tick() -> None:
@@ -79,6 +86,21 @@ def start_active_futures_scheduler() -> None:
             return
         sched = BackgroundScheduler(timezone="Asia/Kolkata")
         sched.add_job(
+            _session_open_reset,
+            CronTrigger(
+                day_of_week="mon-fri",
+                hour=9,
+                minute=0,
+                timezone="Asia/Kolkata",
+            ),
+            id="active_futures_session_open",
+            name="Active Futures 09:00 session reset",
+            replace_existing=True,
+            max_instances=1,
+            coalesce=True,
+            misfire_grace_time=180,
+        )
+        sched.add_job(
             _session_tick,
             CronTrigger(
                 day_of_week="mon-fri",
@@ -112,7 +134,9 @@ def start_active_futures_scheduler() -> None:
         _scheduler = sched
         _started = True
         threading.Thread(target=_startup_fill, daemon=True, name="active_futures_startup").start()
-        logger.info("active_futures scheduler started (5m 09:15–15:30 IST + 15:35 close)")
+        logger.info(
+            "active_futures scheduler started (09:00 reset + 5m 09:15–15:30 IST + 15:35 close)"
+        )
 
 
 def stop_active_futures_scheduler() -> None:

@@ -196,6 +196,17 @@
     renderPanel("gain");
     renderPanel("lose");
     $("afUpdated").textContent = (data && data.last_updated_label) || "Last updated —";
+    var sessionEl = $("afSessionLabel");
+    if (sessionEl) {
+      var sess =
+        (data && (data.display_session_label || data.display_session || data.as_of_date || data.session_date)) ||
+        "";
+      if (sess) {
+        sessionEl.textContent = data.showing_prior_session ? "showing " + sess : "session " + sess;
+      } else {
+        sessionEl.textContent = "session —";
+      }
+    }
     var staleEl = $("afStale");
     if (data && data.stale) {
       staleEl.hidden = false;

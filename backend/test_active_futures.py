@@ -27,7 +27,9 @@ from backend.services.active_futures.compute import (
     sort_losers,
     split_gainers_losers,
 )
+from backend.services.active_futures.job import session_date_for, shows_today_session
 from backend.services.active_futures.streak import completed_session_5m
+from backend.services.lunchedge.calendar_util import previous_trading_day
 
 
 def test_pct_change_from_today_open_not_prev_close():
@@ -424,3 +426,40 @@ def test_completed_session_5m_drops_forming_bar():
     done = completed_session_5m(bars, session=session, now=now)
     assert len(done) == 6
     assert done[-1]["timestamp"].hour == 9 and done[-1]["timestamp"].minute == 40
+
+
+def _af_ist(y: int, m: int, d: int, hh: int, mm: int) -> datetime:
+    return pytz.timezone("Asia/Kolkata").localize(datetime(y, m, d, hh, mm, 0))
+
+
+def test_session_date_weekday_before_0855_is_prev_day():
+    # Wednesday 18 Mar 2026 08:54 → previous trading day Tue 17 Mar
+    now = _af_ist(2026, 3, 18, 8, 54)
+    assert shows_today_session(now) is False
+    assert session_date_for(now) == date(2026, 3, 17)
+    # 08:55–08:59 still previous day (no prepare window)
+    assert session_date_for(_af_ist(2026, 3, 18, 8, 55)) == date(2026, 3, 17)
+    assert session_date_for(_af_ist(2026, 3, 18, 8, 59)) == date(2026, 3, 17)
+
+
+def test_session_date_weekday_at_or_after_0900_is_today():
+    now = _af_ist(2026, 3, 18, 9, 0)
+    assert shows_today_session(now) is True
+    assert session_date_for(now) == date(2026, 3, 18)
+    assert session_date_for(_af_ist(2026, 3, 18, 15, 30)) == date(2026, 3, 18)
+
+
+def test_session_date_weekend_is_last_trading_day():
+    # Saturday 21 Mar 2026 → Friday 20 Mar
+    sat = _af_ist(2026, 3, 21, 12, 0)
+    assert session_date_for(sat) == date(2026, 3, 20)
+    assert session_date_for(sat) == previous_trading_day(date(2026, 3, 21))
+    # Sunday morning also last trading day
+    assert session_date_for(_af_ist(2026, 3, 22, 8, 0)) == date(2026, 3, 20)
+
+
+def test_session_date_holiday_is_last_trading_day():
+    # Republic Day 2026-01-26 (Mon) in NSE_KNOWN_HOLIDAYS → Fri 23 Jan
+    hol = _af_ist(2026, 1, 26, 10, 0)
+    assert session_date_for(hol) == date(2026, 1, 23)
+    assert session_date_for(hol) == previous_trading_day(date(2026, 1, 26))

@@ -1,10 +1,17 @@
-"""Refresh Active Futures snapshot: quotes every run, trend once per day."""
+"""Refresh Active Futures snapshot: quotes every run, trend once per day.
+
+Session-day display (IST, NSE calendar via lunchedge.calendar_util):
+- Trading day before 09:00 → show previous trading day's snapshot
+  (08:55–08:59 still previous day; no separate prepare window).
+- Trading day at/after 09:00 → show / refresh that trading day.
+- Weekends and holidays → last trading day.
+"""
 
 from __future__ import annotations
 
 import logging
 import threading
-from datetime import datetime, time as dt_time
+from datetime import date, datetime, time as dt_time
 from typing import Any, Dict, List, Optional
 
 import pytz
@@ -20,6 +27,8 @@ from backend.services.market_holiday import should_skip_scheduled_market_jobs_is
 logger = logging.getLogger(__name__)
 
 IST = pytz.timezone("Asia/Kolkata")
+# Page switches from previous session → today at 09:00 IST (not 08:55).
+SESSION_DISPLAY_CUTOVER = dt_time(9, 0)
 _job_lock = threading.Lock()
 _mem_snapshot: Optional[Dict[str, Any]] = None
 
@@ -39,40 +48,87 @@ def in_market_hours(now: Optional[datetime] = None) -> bool:
     return dt_time(9, 15) <= t.time() <= dt_time(15, 30)
 
 
-def session_date_for(now: Optional[datetime] = None):
-    """Last NSE session whose futures open/LTP the snapshot represents."""
+def shows_today_session(now: Optional[datetime] = None) -> bool:
+    """True when the UI should show today's Active Futures session (trading day ≥ 09:00 IST)."""
+    t = _now_ist(now)
+    return is_trading_day(t.date()) and t.time() >= SESSION_DISPLAY_CUTOVER
+
+
+def session_date_for(now: Optional[datetime] = None) -> date:
+    """NSE session date the page should display for *now* (IST).
+
+    Cutover is 09:00 IST on trading days. Until then (including 08:55–08:59),
+    weekends, and holidays, return the previous trading day so the UI keeps a
+    complete prior snapshot instead of empty/mid-calc today data.
+    """
     t = _now_ist(now)
     d = t.date()
-    if is_trading_day(d) and t.time() >= dt_time(9, 15):
+    if shows_today_session(t):
         return d
     return previous_trading_day(d)
+
+
+def _format_session_short(session: Optional[str]) -> str:
+    if not session:
+        return "—"
+    try:
+        d = date.fromisoformat(str(session)[:10])
+    except ValueError:
+        return str(session)
+    return f"{d.day} {d.strftime('%b')}"
 
 
 def _public_payload(payload: Dict[str, Any], *, now: Optional[datetime] = None) -> Dict[str, Any]:
     t = _now_ist(now)
     out = dict(payload)
+    wanted = session_date_for(t)
+    session = str(out.get("session_date") or wanted.isoformat())
+    out["session_date"] = session
+    out["as_of_date"] = session
+    out["display_session"] = session
+    out["display_session_label"] = _format_session_short(session)
+    out["showing_prior_session"] = session != t.date().isoformat() or not shows_today_session(t)
     out["market_open"] = in_market_hours(t)
     out["server_time_ist"] = t.strftime("%H:%M")
     updated = str(out.get("updated_hhmm") or "")
-    session = str(out.get("session_date") or "")
-    if out["market_open"]:
+    date_short = out["display_session_label"]
+    if out["market_open"] and not out["showing_prior_session"]:
         out["last_updated_label"] = f"Last updated {updated} IST" if updated else "Last updated —"
+    elif out["showing_prior_session"]:
+        time_bit = f" · {updated} IST" if updated else ""
+        out["last_updated_label"] = f"Showing {date_short}{time_bit}"
     else:
-        date_bit = session or "—"
         time_bit = f" {updated} IST" if updated else ""
-        out["last_updated_label"] = f"Last session {date_bit}{time_bit}"
+        out["last_updated_label"] = f"Last session {date_short}{time_bit}"
     return out
 
 
-def get_snapshot(*, refresh_if_empty: bool = True) -> Dict[str, Any]:
+def get_snapshot(*, refresh_if_empty: bool = True, now: Optional[datetime] = None) -> Dict[str, Any]:
     global _mem_snapshot
+    t = _now_ist(now)
+    wanted = session_date_for(t)
+    wanted_iso = wanted.isoformat()
     payload = _mem_snapshot or dbp.load_snapshot()
     if payload:
+        stored = str(payload.get("session_date") or "")
+        # After 09:00 cutover, refresh once if cache is still the prior session.
+        if shows_today_session(t) and stored and stored != wanted_iso:
+            if refresh_if_empty:
+                try:
+                    return refresh_snapshot(reason="session-cutover", now=t)
+                except Exception as exc:
+                    logger.exception("active_futures session-cutover refresh failed")
+                    stale = dict(payload)
+                    stale["stale"] = True
+                    stale["last_error"] = str(exc)
+                    _mem_snapshot = stale
+                    return _public_payload(stale, now=t)
+            return _public_payload(payload, now=t)
         _mem_snapshot = payload
-        return _public_payload(payload)
+        return _public_payload(payload, now=t)
     if refresh_if_empty:
         try:
-            return refresh_snapshot(reason="empty-cache")
+            return refresh_snapshot(reason="empty-cache", now=t)
         except Exception as exc:
             logger.exception("active_futures empty-cache refresh failed")
             return _public_payload(
@@ -85,8 +141,9 @@ def get_snapshot(*, refresh_if_empty: bool = True) -> Dict[str, Any]:
                     "stale": True,
                     "last_error": str(exc),
                     "updated_hhmm": None,
-                    "session_date": None,
-                }
+                    "session_date": wanted_iso,
+                },
+                now=t,
             )
     return _public_payload(
         {
@@ -97,8 +154,9 @@ def get_snapshot(*, refresh_if_empty: bool = True) -> Dict[str, Any]:
             "loser_count": 0,
             "stale": False,
             "updated_hhmm": None,
-            "session_date": None,
-        }
+            "session_date": wanted_iso,
+        },
+        now=t,
     )
 
 
@@ -113,6 +171,15 @@ def refresh_snapshot(*, reason: str = "scheduled", now: Optional[datetime] = Non
     try:
         dbp.ensure_tables()
         t = _now_ist(now)
+        as_of = session_date_for(t)
+        # Before 09:00 (and on non-sessions), keep the prior-day snapshot instead of
+        # overwriting with pre-open / mid-calc live quotes.
+        if not shows_today_session(t):
+            existing = _mem_snapshot or dbp.load_snapshot()
+            if existing and str(existing.get("session_date") or "") == as_of.isoformat():
+                _mem_snapshot = existing
+                return _public_payload(existing, now=t)
+
         universe = load_stock_futures_universe()
         if not universe:
             raise RuntimeError("arbitrage_master returned no stock futures")
@@ -122,7 +189,6 @@ def refresh_snapshot(*, reason: str = "scheduled", now: Optional[datetime] = Non
         if not quotes:
             raise RuntimeError("no usable futures quotes (missing/zero open or LTP)")
 
-        as_of = session_date_for(t)
         trends = ensure_trends(
             universe,
             as_of=as_of,
