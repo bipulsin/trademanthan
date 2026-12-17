@@ -18,7 +18,7 @@ import pytz
 
 from backend.services.active_futures.compute import attach_gainers_losers, build_row
 from backend.services.active_futures import persistence as dbp
-from backend.services.active_futures.quotes import fetch_futures_quotes
+from backend.services.active_futures.quotes import fetch_futures_quotes, fetch_session_day_quotes
 from backend.services.active_futures.trend import ensure_trends, include_today_candle
 from backend.services.active_futures.universe import load_stock_futures_universe
 from backend.services.lunchedge.calendar_util import is_trading_day, previous_trading_day
@@ -78,6 +78,32 @@ def _format_session_short(session: Optional[str]) -> str:
     return f"{d.day} {d.strftime('%b')}"
 
 
+def _snapshot_usable(payload: Optional[Dict[str, Any]]) -> bool:
+    """True when payload has real quoted rows / movers (not an empty shell)."""
+    if not payload or not isinstance(payload, dict):
+        return False
+    try:
+        quoted = int(payload.get("quoted_count") or 0)
+    except (TypeError, ValueError):
+        quoted = 0
+    if quoted > 0:
+        return True
+    rows = payload.get("rows") or []
+    if isinstance(rows, list) and len(rows) > 0:
+        return True
+    for key in ("gainers", "losers"):
+        items = payload.get(key) or []
+        if isinstance(items, list) and len(items) > 0:
+            return True
+    return False
+
+
+def _matches_session(payload: Optional[Dict[str, Any]], session_iso: str) -> bool:
+    if not payload:
+        return False
+    return str(payload.get("session_date") or "") == session_iso
+
+
 def _public_payload(payload: Dict[str, Any], *, now: Optional[datetime] = None) -> Dict[str, Any]:
     t = _now_ist(now)
     out = dict(payload)
@@ -124,11 +150,46 @@ def get_snapshot(*, refresh_if_empty: bool = True, now: Optional[datetime] = Non
                     _mem_snapshot = stale
                     return _public_payload(stale, now=t)
             return _public_payload(payload, now=t)
+        # Before 09:00 / non-session: serve prior day only. Refill from daily candles
+        # if cache is missing that session or is an empty shell.
+        if not shows_today_session(t):
+            if _matches_session(payload, wanted_iso) and _snapshot_usable(payload):
+                _mem_snapshot = payload
+                return _public_payload(payload, now=t)
+            if refresh_if_empty:
+                try:
+                    return refresh_snapshot(reason="prior-session-fill", now=t)
+                except Exception as exc:
+                    logger.exception("active_futures prior-session-fill failed")
+                    if _snapshot_usable(payload):
+                        stale = dict(payload)
+                        stale["stale"] = True
+                        stale["last_error"] = str(exc)
+                        _mem_snapshot = stale
+                        return _public_payload(stale, now=t)
+                    return _public_payload(
+                        {
+                            "ok": False,
+                            "gainers": [],
+                            "losers": [],
+                            "gainer_count": 0,
+                            "loser_count": 0,
+                            "stale": True,
+                            "last_error": str(exc),
+                            "updated_hhmm": None,
+                            "session_date": wanted_iso,
+                        },
+                        now=t,
+                    )
+            if _snapshot_usable(payload):
+                _mem_snapshot = payload
+                return _public_payload(payload, now=t)
         _mem_snapshot = payload
         return _public_payload(payload, now=t)
     if refresh_if_empty:
         try:
-            return refresh_snapshot(reason="empty-cache", now=t)
+            reason = "prior-session-fill" if not shows_today_session(t) else "empty-cache"
+            return refresh_snapshot(reason=reason, now=t)
         except Exception as exc:
             logger.exception("active_futures empty-cache refresh failed")
             return _public_payload(
@@ -160,8 +221,19 @@ def get_snapshot(*, refresh_if_empty: bool = True, now: Optional[datetime] = Non
     )
 
 
-def refresh_snapshot(*, reason: str = "scheduled", now: Optional[datetime] = None) -> Dict[str, Any]:
-    """Fetch quotes, apply cached daily trend, persist. On failure keep last good data."""
+def refresh_snapshot(
+    *,
+    reason: str = "scheduled",
+    now: Optional[datetime] = None,
+    force: bool = False,
+) -> Dict[str, Any]:
+    """Fetch quotes, apply cached daily trend, persist. On failure keep last good data.
+
+    Before 09:00 IST (and on weekends/holidays), never refresh from live quotes.
+    A missing/empty prior-session cache is rebuilt from that day's daily candles.
+    Pass force=True to rebuild the prior session from candles even when a usable
+    cache already exists (ops / recovery).
+    """
     global _mem_snapshot
     if not _job_lock.acquire(blocking=False):
         existing = _mem_snapshot or dbp.load_snapshot()
@@ -172,11 +244,13 @@ def refresh_snapshot(*, reason: str = "scheduled", now: Optional[datetime] = Non
         dbp.ensure_tables()
         t = _now_ist(now)
         as_of = session_date_for(t)
-        # Before 09:00 (and on non-sessions), keep the prior-day snapshot instead of
-        # overwriting with pre-open / mid-calc live quotes.
-        if not shows_today_session(t):
-            existing = _mem_snapshot or dbp.load_snapshot()
-            if existing and str(existing.get("session_date") or "") == as_of.isoformat():
+        prior_only = not shows_today_session(t)
+        existing = _mem_snapshot or dbp.load_snapshot()
+        # Before 09:00 (and on non-sessions), keep a usable prior-day snapshot.
+        # Never overwrite it with live pre-open quotes; refill only from that
+        # session's completed daily candles when the cache is missing/empty.
+        if prior_only and not force:
+            if _matches_session(existing, as_of.isoformat()) and _snapshot_usable(existing):
                 _mem_snapshot = existing
                 return _public_payload(existing, now=t)
 
@@ -185,14 +259,17 @@ def refresh_snapshot(*, reason: str = "scheduled", now: Optional[datetime] = Non
             raise RuntimeError("arbitrage_master returned no stock futures")
 
         keys = [u["future_key"] for u in universe if u.get("future_key")]
-        quotes = fetch_futures_quotes(keys)
+        if prior_only:
+            quotes = fetch_session_day_quotes(keys, as_of)
+        else:
+            quotes = fetch_futures_quotes(keys)
         if not quotes:
             raise RuntimeError("no usable futures quotes (missing/zero open or LTP)")
 
         trends = ensure_trends(
             universe,
             as_of=as_of,
-            include_today=include_today_candle(t),
+            include_today=include_today_candle(t) and not prior_only,
         )
 
         rows: List[Dict[str, Any]] = []

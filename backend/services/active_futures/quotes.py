@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import time
+from datetime import date
 from typing import Any, Dict, List, Optional, Tuple
 
 from backend.services.upstox_service import _parse_ts_to_aware_ist, upstox_service
@@ -84,35 +85,84 @@ def _quote_chunk(ux: Any, chunk: List[str]) -> Dict[str, Dict[str, Any]]:
     return {}
 
 
-def _candle_fallback(ux: Any, instrument_key: str) -> Optional[Dict[str, Any]]:
-    """Last daily futures bar: open + close as LTP when live quotes are unavailable."""
+def _candle_to_quote(c: Dict[str, Any], *, bar_date: str) -> Optional[Dict[str, Any]]:
+    try:
+        op = float(c.get("open") or 0)
+        cl = float(c.get("close") or 0)
+    except (TypeError, ValueError):
+        return None
+    if op <= 0 or cl <= 0:
+        return None
+    return {"open": op, "ltp": cl, "source": "daily_candle", "bar_date": bar_date}
+
+
+def _candle_fallback(
+    ux: Any,
+    instrument_key: str,
+    *,
+    session: Optional[date] = None,
+) -> Optional[Dict[str, Any]]:
+    """Daily futures bar → open + close as LTP.
+
+    When *session* is set, prefer that calendar day's bar (prior-session rebuild).
+    Otherwise use the latest available daily bar.
+    """
     try:
         raw = ux.get_historical_candles_by_instrument_key(
-            instrument_key, interval="days/1", days_back=10
+            instrument_key,
+            interval="days/1",
+            days_back=15,
+            range_end_date=session,
         ) or []
     except Exception:
         logger.debug("active_futures candle fallback failed %s", instrument_key, exc_info=True)
         return None
+    wanted = session.isoformat() if session else None
     best = None
     best_day = ""
+    exact = None
     for c in raw:
         ts = _parse_ts_to_aware_ist(c.get("timestamp"))
         if ts is None:
             continue
         day = ts.date().isoformat()
+        if wanted and day == wanted:
+            exact = c
+            break
         if day >= best_day:
             best_day = day
             best = c
+    if wanted and exact is not None:
+        return _candle_to_quote(exact, bar_date=wanted)
+    if wanted:
+        # Exact session bar missing — do not silently use another day.
+        return None
     if not best:
         return None
-    try:
-        op = float(best.get("open") or 0)
-        cl = float(best.get("close") or 0)
-    except (TypeError, ValueError):
-        return None
-    if op <= 0 or cl <= 0:
-        return None
-    return {"open": op, "ltp": cl, "source": "daily_candle", "bar_date": best_day}
+    return _candle_to_quote(best, bar_date=best_day)
+
+
+def fetch_session_day_quotes(
+    instrument_keys: List[str],
+    session: date,
+) -> Dict[str, Dict[str, Any]]:
+    """Rebuild open/LTP from that session's completed daily futures candles (no live quotes)."""
+    keys = [k for k in instrument_keys if k]
+    if not keys:
+        return {}
+    ux = upstox_service
+    _ensure_token(ux)
+    if not ux:
+        raise RuntimeError("Upstox service unavailable")
+    out: Dict[str, Dict[str, Any]] = {}
+    for ik in keys:
+        fb = _candle_fallback(ux, ik, session=session)
+        if fb:
+            out[ik] = fb
+        time.sleep(0.05)
+    if not out:
+        raise RuntimeError(f"no daily candles for session {session.isoformat()}")
+    return out
 
 
 def fetch_futures_quotes(instrument_keys: List[str]) -> Dict[str, Dict[str, Any]]:

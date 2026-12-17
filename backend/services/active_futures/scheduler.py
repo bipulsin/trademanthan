@@ -54,20 +54,28 @@ def _after_close() -> None:
 def _startup_fill() -> None:
     try:
         from backend.services.active_futures import persistence as dbp
-        from backend.services.active_futures.job import get_snapshot, refresh_snapshot
+        from backend.services.active_futures.job import (
+            get_snapshot,
+            refresh_snapshot,
+            shows_today_session,
+            _snapshot_usable,
+        )
 
         dbp.ensure_tables()
         snap = dbp.load_snapshot()
-        if snap:
+        if snap and _snapshot_usable(snap):
+            # Load into memory only — never overwrite a good prior-session cache
+            # with overnight live quotes on container restart.
             get_snapshot(refresh_if_empty=False)
             return
         import time
 
         time.sleep(20)
         last_exc = None
+        fill_reason = "startup" if shows_today_session() else "prior-session-startup"
         for attempt in range(4):
             try:
-                refresh_snapshot(reason="startup")
+                refresh_snapshot(reason=fill_reason)
                 return
             except Exception as exc:
                 last_exc = exc

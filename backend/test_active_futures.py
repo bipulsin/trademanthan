@@ -27,7 +27,11 @@ from backend.services.active_futures.compute import (
     sort_losers,
     split_gainers_losers,
 )
-from backend.services.active_futures.job import session_date_for, shows_today_session
+from backend.services.active_futures.job import (
+    _snapshot_usable,
+    session_date_for,
+    shows_today_session,
+)
 from backend.services.active_futures.streak import completed_session_5m
 from backend.services.lunchedge.calendar_util import previous_trading_day
 
@@ -463,3 +467,19 @@ def test_session_date_holiday_is_last_trading_day():
     hol = _af_ist(2026, 1, 26, 10, 0)
     assert session_date_for(hol) == date(2026, 1, 23)
     assert session_date_for(hol) == previous_trading_day(date(2026, 1, 26))
+
+
+def test_snapshot_usable_requires_rows_or_movers():
+    assert _snapshot_usable(None) is False
+    assert _snapshot_usable({}) is False
+    assert _snapshot_usable({"ok": True, "gainer_count": 0, "loser_count": 0}) is False
+    assert _snapshot_usable({"quoted_count": 10, "rows": []}) is True
+    assert _snapshot_usable({"gainers": [{"symbol": "X"}], "losers": []}) is True
+    assert _snapshot_usable({"rows": [{"symbol": "X", "pct_change": 0.1}]}) is True
+
+
+def test_session_date_friday_0200_is_thursday():
+    # Fri 18 Dec 2026 02:00 IST → Thu 17 Dec (before 09:00 cutover)
+    now = _af_ist(2026, 12, 18, 2, 0)
+    assert shows_today_session(now) is False
+    assert session_date_for(now) == date(2026, 12, 17)
