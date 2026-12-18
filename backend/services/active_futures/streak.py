@@ -32,11 +32,14 @@ _SLEEP_SEC = 0.05
 _STREAK_DAYS_BACK = 2
 _RVOL_CALENDAR_DAYS = 18  # ~10 trading days + buffer
 # Hard caps so enrich never blocks the AF job lock under Upstox RL pressure.
-_ENRICH_BUDGET_SEC = 20.0
-_MAX_NETWORK_FETCHES = 30
+# Budget/fetches sized for full ±1% gainer+loser panels (interleaved), not top-N only.
+_ENRICH_BUDGET_SEC = 45.0
+_MAX_NETWORK_FETCHES = 80
 _PER_FETCH_MAX_WAIT = 2.5
 # Cache: (instrument_key, bucket_hhmm) → metrics dict (run + rvol)
 _mem: Dict[Tuple[str, str], Dict[str, Any]] = {}
+# Last successful metrics by instrument_key (any bucket) — used when budget/cap skips
+_last_by_ik: Dict[str, Dict[str, Any]] = {}
 # Cache: (instrument_key, session_iso) → TOD average pack (built once per day)
 _tod_mem: Dict[Tuple[str, str], Dict[str, Any]] = {}
 
@@ -67,15 +70,13 @@ def _now_ist(now: Optional[datetime] = None) -> datetime:
 
 def _bucket_key(now: datetime) -> str:
     """
-    Cache invalidation key.
+    Cache invalidation key for streak + completed-slot RVOL.
 
-    Floors to 5 minutes so forming-bar RVOL refreshes on each AF LTP cycle
-    (scheduler is ~5m). A 15m key would freeze partial-slot volume for the
-    whole candle and diverge from TradingView.
+    Floors to the NSE 15m bar start so metrics refresh when a new 15m
+    candle completes (LTP still refreshes on the ~5m AF job cycle).
     """
-    t = _now_ist(now)
-    minute = (t.minute // 5) * 5
-    return t.strftime("%Y-%m-%d %H:") + f"{minute:02d}"
+    floored = floor_15m_ist(_now_ist(now))
+    return floored.strftime("%Y-%m-%d %H:%M")
 
 
 def _forming_bar_start(now: datetime) -> datetime:
@@ -115,13 +116,13 @@ def session_15m_bars(
     """
     Oldest-first 15m bars for the session day.
 
-    When ``include_forming`` is False (streak), drops the currently forming bar
-    (timestamp == floor_15m(now)).
+    When ``include_forming`` is False (default: streak + RVOL), drops the
+    currently forming bar (timestamp == floor_15m(now)) so metrics use the
+    last completed 15m slot only.
 
-    When True (RVOL / day cum volume), keeps the in-progress bar so numerator
-    matches TradingView: current-slot volume / same-TOD 10d average.
-    After the last session slot completes (or outside hours), both modes yield
-    the same last completed bar.
+    When True, keeps the in-progress bar (legacy / diagnostics). After the
+    last session slot completes (or outside hours), both modes yield the same
+    last completed bar.
     """
     t = _now_ist(now)
     cut = _forming_bar_start(t)
@@ -268,8 +269,10 @@ def _metrics_from_bars(
     instrument_key: str = "",
 ) -> Dict[str, Any]:
     """
-    Streak from completed bars only; RVOL + day cum from bars that include the
-    forming slot (TradingView TWCTO_RVol alignment).
+    Streak and RVOL both from completed 15m bars only.
+
+    RVOL numerator = volume of the last completed 15m slot; denominator =
+    same-TOD average over prior trading days (TOD pack excludes today).
     """
     run = continuous_last_candle_run(streak_bars)
     day_vol = 0.0
@@ -320,6 +323,35 @@ def _metrics_from_bars(
         "day_volume": round(day_vol, 2) if rvol_bars else None,
         "rvol_tod": tod,
     }
+
+
+def interleave_gainers_losers(
+    gainers: Sequence[Dict[str, Any]],
+    losers: Sequence[Dict[str, Any]],
+) -> List[Dict[str, Any]]:
+    """
+    Round-robin gainer/loser rows so enrich budget is shared fairly.
+
+    Without this, ``gainers + losers`` + a fetch cap leaves the entire Losers
+    panel blank whenever gainers alone exceed the cap.
+    """
+    out: List[Dict[str, Any]] = []
+    i = j = 0
+    while i < len(gainers) or j < len(losers):
+        if i < len(gainers):
+            out.append(gainers[i])
+            i += 1
+        if j < len(losers):
+            out.append(losers[j])
+            j += 1
+    return out
+
+
+def _stale_metrics(ik: str) -> Dict[str, Any]:
+    hit = _last_by_ik.get(ik)
+    if hit is not None:
+        return dict(hit)
+    return _empty_metrics()
 
 
 def _ensure_tod_pack(
@@ -377,25 +409,24 @@ def resolve_candle_run(
             return hit
 
     tod_pack, long_bars, fetched_long = _ensure_tod_pack(ik, session=session, max_wait=max_wait)
-    # Prefer a short refresh for the latest (forming) bar when TOD cache already exists.
+    # Prefer a short refresh for the latest completed bars when TOD cache already exists.
     if fetched_long:
         bars_src = long_bars
     else:
         short = _fetch_15m(ik, days_back=_STREAK_DAYS_BACK, max_wait=max_wait)
         bars_src = short if short else long_bars
 
-    streak_bars = completed_session_15m(bars_src, session=session, now=t)
-    rvol_bars = session_15m_bars(
-        bars_src, session=session, now=t, include_forming=True
-    )
+    # Streak + RVOL both use last completed 15m slot only (drop forming bar).
+    completed = completed_session_15m(bars_src, session=session, now=t)
     metrics = _metrics_from_bars(
-        streak_bars,
-        rvol_bars,
+        completed,
+        completed,
         session=session,
         tod_pack=tod_pack,
         instrument_key=ik,
     )
     _mem[cache_key] = metrics
+    _last_by_ik[ik] = metrics
     return metrics
 
 
@@ -411,7 +442,9 @@ def enrich_rows_with_candle_runs(
     Attach candle_run_* and rvol_* to each row that has an instrument_key.
 
     Best-effort: hard wall-clock budget and fetch cap so Upstox RL never blocks
-    the AF publish path. Dedupes by instrument_key. Returns network fetches attempted.
+    the AF publish path. Dedupes by instrument_key (caller should pass
+    interleaved gainers+losers). On budget/cap skip, reuses last successful
+    metrics for that key when available. Returns network fetches attempted.
     Never raises.
     """
     t = _now_ist(now)
@@ -427,6 +460,7 @@ def enrich_rows_with_candle_runs(
 
     fetched = 0
     skipped = 0
+    stale_hits = 0
     timed_out = False
     by_key: Dict[str, Dict[str, Any]] = {}
     started = time.monotonic()
@@ -442,11 +476,15 @@ def enrich_rows_with_candle_runs(
             if time.monotonic() >= deadline:
                 timed_out = True
                 skipped += 1
-                by_key[ik] = _empty_metrics()
+                by_key[ik] = _stale_metrics(ik)
+                if ik in _last_by_ik:
+                    stale_hits += 1
                 continue
             if fetched >= fetch_cap:
                 skipped += 1
-                by_key[ik] = _empty_metrics()
+                by_key[ik] = _stale_metrics(ik)
+                if ik in _last_by_ik:
+                    stale_hits += 1
                 continue
             try:
                 metrics = resolve_candle_run(ik, session=session, now=t)
@@ -456,7 +494,7 @@ def enrich_rows_with_candle_runs(
                     ik,
                     exc_info=True,
                 )
-                metrics = _empty_metrics()
+                metrics = _stale_metrics(ik)
             by_key[ik] = metrics
             fetched += 1
             if time.monotonic() >= deadline:
@@ -498,10 +536,11 @@ def enrich_rows_with_candle_runs(
     if timed_out or skipped:
         logger.info(
             "active_futures candle-run enrich partial keys=%s fetches=%s skipped=%s "
-            "timed_out=%s budget=%.1fs elapsed≈%.1fs",
+            "stale_hits=%s timed_out=%s budget=%.1fs elapsed≈%.1fs",
             len(keys),
             fetched,
             skipped,
+            stale_hits,
             timed_out,
             budget_sec,
             elapsed,

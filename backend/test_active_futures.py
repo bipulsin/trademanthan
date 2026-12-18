@@ -42,6 +42,7 @@ from backend.services.active_futures.job import (
 from backend.services.active_futures.streak import (
     completed_session_15m,
     enrich_rows_with_candle_runs,
+    interleave_gainers_losers,
     session_15m_bars,
     _bucket_key,
     _metrics_from_bars,
@@ -454,15 +455,15 @@ def test_completed_session_15m_drops_forming_bar():
     assert done[-1]["timestamp"].hour == 10 and done[-1]["timestamp"].minute == 0
 
 
-def test_session_15m_include_forming_for_rvol():
-    """RVOL uses forming slot; streak still drops it (TV TWCTO_RVol alignment)."""
+def test_rvol_uses_last_completed_15m_slot_not_forming():
+    """RVOL numerator = last completed 15m bar; forming slot is excluded."""
     IST = pytz.timezone("Asia/Kolkata")
     session = date(2026, 12, 18)
     bars = []
     for h, m, vol in [
         (14, 15, 300.0),
-        (14, 30, 610.0),  # completed prior slot (would yield ~152% if misused)
-        (14, 45, 222.25),  # forming — TV numerator
+        (14, 30, 610.0),  # last completed at 14:58 → RVOL numerator
+        (14, 45, 222.25),  # forming — must NOT be used
     ]:
         ts = IST.localize(datetime(2026, 12, 18, h, m, 0))
         bars.append(
@@ -477,14 +478,14 @@ def test_session_15m_include_forming_for_rvol():
         )
     now = IST.localize(datetime(2026, 12, 18, 14, 58, 0))
     streak = completed_session_15m(bars, session=session, now=now)
-    rvol_bars = session_15m_bars(bars, session=session, now=now, include_forming=True)
+    rvol_bars = session_15m_bars(bars, session=session, now=now, include_forming=False)
+    assert streak is not None
     assert len(streak) == 2
     assert streak[-1]["timestamp"].minute == 30
-    assert len(rvol_bars) == 3
-    assert rvol_bars[-1]["timestamp"].minute == 45
-    assert rvol_bars[-1]["volume"] == 222.25
+    assert len(rvol_bars) == 2
+    assert rvol_bars[-1]["timestamp"].minute == 30
+    assert rvol_bars[-1]["volume"] == 610.0
 
-    # Same-TOD 10d avg ≈ 401.32 → RVOL ≈ 55% (not prior-slot 152%)
     tod_pack = {
         "averages": {"14:30": 400.0, "14:45": 401.32},
         "counts": {"14:30": 10, "14:45": 10},
@@ -492,23 +493,87 @@ def test_session_15m_include_forming_for_rvol():
     metrics = _metrics_from_bars(
         streak, rvol_bars, session=session, tod_pack=tod_pack, instrument_key="NSE_FO|RBL"
     )
-    assert metrics["rvol_tod"] == "14:45"
-    assert abs(metrics["rvol_slot_volume"] - 222.25) < 1e-9
-    assert abs(metrics["rvol_avg_volume"] - 401.32) < 1e-9
-    assert abs(metrics["rvol"] - (222.25 / 401.32) * 100.0) < 0.05
-    # Wrong prior-slot math that produced ~152% on the live bug
-    wrong = compute_slot_rvol(610.0, 400.0)
-    assert wrong is not None and wrong > 140
+    assert metrics["rvol_tod"] == "14:30"
+    assert abs(metrics["rvol_slot_volume"] - 610.0) < 1e-9
+    assert abs(metrics["rvol_avg_volume"] - 400.0) < 1e-9
+    assert abs(metrics["rvol"] - (610.0 / 400.0) * 100.0) < 0.05
+    # Forming-slot math must not be used (~55%)
+    forming_wrong = compute_slot_rvol(222.25, 401.32)
+    assert forming_wrong is not None and forming_wrong < 60
 
 
-def test_rvol_cache_bucket_is_5m_not_15m():
+def test_rvol_cache_bucket_is_15m():
+    """Metrics cache invalidates when a new 15m candle completes."""
     IST = pytz.timezone("Asia/Kolkata")
     a = _bucket_key(IST.localize(datetime(2026, 12, 18, 14, 51, 0)))
-    b = _bucket_key(IST.localize(datetime(2026, 12, 18, 14, 54, 0)))
-    c = _bucket_key(IST.localize(datetime(2026, 12, 18, 14, 56, 0)))
-    assert a == b == "2026-12-18 14:50"
-    assert c == "2026-12-18 14:55"
+    b = _bucket_key(IST.localize(datetime(2026, 12, 18, 14, 58, 0)))
+    c = _bucket_key(IST.localize(datetime(2026, 12, 18, 15, 0, 0)))
+    assert a == b == "2026-12-18 14:45"
+    assert c == "2026-12-18 15:00"
     assert a != c
+
+
+def test_interleave_gainers_losers_fair_order():
+    gainers = [{"symbol": f"G{i}", "instrument_key": f"kG{i}"} for i in range(5)]
+    losers = [{"symbol": f"L{i}", "instrument_key": f"kL{i}"} for i in range(3)]
+    mixed = interleave_gainers_losers(gainers, losers)
+    assert [r["symbol"] for r in mixed] == [
+        "G0",
+        "L0",
+        "G1",
+        "L1",
+        "G2",
+        "L2",
+        "G3",
+        "G4",
+    ]
+
+
+def test_enrich_interleave_reaches_losers_under_fetch_cap(monkeypatch):
+    """With gainers-first ordering, losers were blank; interleaved order fills both."""
+    import backend.services.active_futures.streak as streak_mod
+
+    streak_mod._mem.clear()
+    streak_mod._tod_mem.clear()
+    streak_mod._last_by_ik.clear()
+
+    def fake_resolve(instrument_key, *, session, now=None, force=False, max_wait=2.5):
+        return {
+            "color": "green",
+            "count": 2,
+            "label": "2↑",
+            "rvol": 150.0,
+            "rvol_days": 10,
+            "rvol_slot_volume": 100.0,
+            "rvol_avg_volume": 66.0,
+            "day_volume": 500.0,
+            "rvol_tod": "14:30",
+        }
+
+    monkeypatch.setattr(streak_mod, "resolve_candle_run", fake_resolve)
+    monkeypatch.setattr(streak_mod, "_SLEEP_SEC", 0.0)
+
+    gainers = [
+        {"symbol": f"G{i}", "instrument_key": f"NSE_FO|G{i}", "pct_change": 2.0 + i * 0.1}
+        for i in range(8)
+    ]
+    losers = [
+        {"symbol": f"L{i}", "instrument_key": f"NSE_FO|L{i}", "pct_change": -2.0 - i * 0.1}
+        for i in range(8)
+    ]
+    movers = interleave_gainers_losers(gainers, losers)
+    enrich_rows_with_candle_runs(
+        movers,
+        session=date(2026, 12, 18),
+        now=_af_ist(2026, 12, 18, 14, 50),
+        budget_sec=30.0,
+        max_fetches=8,
+    )
+    # Cap=8 with interleave → 4 gainers + 4 losers enriched (not 8 gainers)
+    g_ok = sum(1 for r in gainers if r.get("rvol") is not None)
+    l_ok = sum(1 for r in losers if r.get("rvol") is not None)
+    assert g_ok == 4
+    assert l_ok == 4
 
 
 def test_resample_5m_to_15m_session_aligned():
@@ -710,6 +775,7 @@ def test_enrich_respects_budget_and_never_raises(monkeypatch):
 
     streak_mod._mem.clear()
     streak_mod._tod_mem.clear()
+    streak_mod._last_by_ik.clear()
     calls = []
 
     def slow_fetch(instrument_key, *, days_back=2, max_wait=2.5):
@@ -744,6 +810,7 @@ def test_enrich_max_fetches_cap(monkeypatch):
 
     streak_mod._mem.clear()
     streak_mod._tod_mem.clear()
+    streak_mod._last_by_ik.clear()
 
     def instant_fetch(instrument_key, *, days_back=2, max_wait=2.5):
         return []

@@ -375,7 +375,7 @@ def compute_slot_rvol(
     last_volume: Any,
     avg_volume: Any,
 ) -> Optional[float]:
-    """RVOL% = current/last 15m slot volume / same-TOD average × 100."""
+    """RVOL% = last completed 15m slot volume / same-TOD average × 100."""
     try:
         last_v = float(last_volume)
         avg_v = float(avg_volume)

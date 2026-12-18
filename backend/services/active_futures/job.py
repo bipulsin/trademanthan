@@ -365,9 +365,12 @@ def refresh_snapshot(
         # skip-on-error inside enrich; never let failure or RL block the next LTP tick.
         # Metrics cache by 15m bucket so mid-bucket quote refreshes stay cheap.
         try:
-            from backend.services.active_futures.streak import enrich_rows_with_candle_runs
+            from backend.services.active_futures.streak import (
+                enrich_rows_with_candle_runs,
+                interleave_gainers_losers,
+            )
 
-            movers = list(packed["gainers"]) + list(packed["losers"])
+            movers = interleave_gainers_losers(packed["gainers"], packed["losers"])
             streak_fetches = enrich_rows_with_candle_runs(movers, session=as_of, now=t)
             payload["streak_fetches"] = streak_fetches
             # Re-pack lists so gainers/losers carry enrich fields from shared row objects
