@@ -1,4 +1,4 @@
-"""5-minute continuous candle-run for Active Futures movers."""
+"""15-minute continuous candle-run + RVOL for Active Futures movers."""
 
 from __future__ import annotations
 
@@ -10,20 +10,35 @@ from typing import Any, Dict, Iterable, Iterator, List, Optional, Sequence, Tupl
 
 import pytz
 
-from backend.services.active_futures.compute import apply_candle_run, continuous_last_candle_run
+from backend.services.active_futures.compute import (
+    RVOL_LOOKBACK_DAYS,
+    RVOL_MIN_DAYS,
+    apply_candle_run,
+    apply_rvol,
+    build_tod_volume_averages,
+    compute_slot_rvol,
+    continuous_last_candle_run,
+    floor_15m_ist,
+    resample_5m_to_15m,
+    tod_hhmm,
+)
+from backend.services.lunchedge.calendar_util import previous_trading_day
 from backend.services.upstox_service import _parse_ts_to_aware_ist, upstox_service
 
 logger = logging.getLogger(__name__)
 
 IST = pytz.timezone("Asia/Kolkata")
 _SLEEP_SEC = 0.05
-_DAYS_BACK = 2
+_STREAK_DAYS_BACK = 2
+_RVOL_CALENDAR_DAYS = 18  # ~10 trading days + buffer
 # Hard caps so enrich never blocks the AF job lock under Upstox RL pressure.
 _ENRICH_BUDGET_SEC = 20.0
 _MAX_NETWORK_FETCHES = 30
 _PER_FETCH_MAX_WAIT = 2.5
-# Cache: (instrument_key, bucket_hhmm) → run dict
+# Cache: (instrument_key, bucket_hhmm) → metrics dict (run + rvol)
 _mem: Dict[Tuple[str, str], Dict[str, Any]] = {}
+# Cache: (instrument_key, session_iso) → TOD average pack (built once per day)
+_tod_mem: Dict[Tuple[str, str], Dict[str, Any]] = {}
 
 
 @contextmanager
@@ -51,19 +66,17 @@ def _now_ist(now: Optional[datetime] = None) -> datetime:
 
 
 def _bucket_key(now: datetime) -> str:
-    """5-minute wall-clock bucket for cache invalidation when a new bar completes."""
+    """15-minute wall-clock bucket for cache invalidation when a new bar completes."""
     t = _now_ist(now)
-    m = (t.minute // 5) * 5
-    return t.strftime("%Y-%m-%d ") + f"{t.hour:02d}:{m:02d}"
+    floored = floor_15m_ist(t)
+    return floored.strftime("%Y-%m-%d %H:%M")
 
 
 def _forming_bar_start(now: datetime) -> datetime:
-    t = _now_ist(now)
-    m = (t.minute // 5) * 5
-    return t.replace(minute=m, second=0, microsecond=0)
+    return floor_15m_ist(_now_ist(now))
 
 
-def _normalize_5m(raw: Optional[List[Dict[str, Any]]]) -> List[Dict[str, Any]]:
+def _normalize_bars(raw: Optional[List[Dict[str, Any]]]) -> List[Dict[str, Any]]:
     out: List[Dict[str, Any]] = []
     for c in raw or []:
         ts = _parse_ts_to_aware_ist(c.get("timestamp"))
@@ -77,6 +90,7 @@ def _normalize_5m(raw: Optional[List[Dict[str, Any]]]) -> List[Dict[str, Any]]:
                     "high": float(c.get("high") or 0),
                     "low": float(c.get("low") or 0),
                     "close": float(c.get("close") or 0),
+                    "volume": float(c.get("volume") or 0),
                 }
             )
         except (TypeError, ValueError):
@@ -85,15 +99,15 @@ def _normalize_5m(raw: Optional[List[Dict[str, Any]]]) -> List[Dict[str, Any]]:
     return out
 
 
-def completed_session_5m(
+def completed_session_15m(
     candles: Sequence[Dict[str, Any]],
     *,
     session: date,
     now: Optional[datetime] = None,
 ) -> List[Dict[str, Any]]:
     """
-    Oldest-first completed 5m bars for the session day.
-    Drops the currently forming bar (timestamp == floor_5m(now)).
+    Oldest-first completed 15m bars for the session day.
+    Drops the currently forming bar (timestamp == floor_15m(now)).
     """
     t = _now_ist(now)
     cut = _forming_bar_start(t)
@@ -113,29 +127,178 @@ def completed_session_5m(
             continue
         if ts >= cut:
             continue
-        out.append(c)
+        out.append({**c, "timestamp": ts})
     return out
 
 
-def _fetch_5m(
+# Back-compat alias used by older tests / imports
+completed_session_5m = completed_session_15m
+
+
+def _prior_trading_dates(session: date, n: int = RVOL_LOOKBACK_DAYS) -> List[date]:
+    out: List[date] = []
+    d = previous_trading_day(session)
+    for _ in range(max(1, int(n)) * 3):
+        if len(out) >= int(n):
+            break
+        out.append(d)
+        d = previous_trading_day(d)
+    return list(reversed(out))
+
+
+def _fetch_candles(
     instrument_key: str,
     *,
+    interval: str,
+    days_back: int,
     max_wait: float = _PER_FETCH_MAX_WAIT,
 ) -> List[Dict[str, Any]]:
-    """Fetch 5m candles with a short RL wait — never use scheduled 300s max_wait."""
     if not instrument_key or not upstox_service:
         return []
     try:
         with _short_candle_slot_wait(max_wait):
             raw = upstox_service.get_historical_candles_by_instrument_key(
                 instrument_key,
-                interval="minutes/5",
-                days_back=_DAYS_BACK,
+                interval=interval,
+                days_back=days_back,
             )
     except Exception:
-        logger.debug("active_futures 5m fetch failed %s", instrument_key, exc_info=True)
+        logger.debug(
+            "active_futures candle fetch failed %s interval=%s",
+            instrument_key,
+            interval,
+            exc_info=True,
+        )
         return []
-    return _normalize_5m(raw)
+    return _normalize_bars(raw)
+
+
+def _fetch_15m(
+    instrument_key: str,
+    *,
+    days_back: int = _STREAK_DAYS_BACK,
+    max_wait: float = _PER_FETCH_MAX_WAIT,
+) -> List[Dict[str, Any]]:
+    """Fetch 15m candles; if empty, resample 5m → session-aligned 15m."""
+    bars = _fetch_candles(
+        instrument_key,
+        interval="minutes/15",
+        days_back=days_back,
+        max_wait=max_wait,
+    )
+    if bars:
+        return bars
+    bars5 = _fetch_candles(
+        instrument_key,
+        interval="minutes/5",
+        days_back=days_back,
+        max_wait=max_wait,
+    )
+    if not bars5:
+        return []
+    return resample_5m_to_15m(bars5)
+
+
+# Back-compat for tests that monkeypatch _fetch_5m
+def _fetch_5m(
+    instrument_key: str,
+    *,
+    max_wait: float = _PER_FETCH_MAX_WAIT,
+) -> List[Dict[str, Any]]:
+    return _fetch_15m(instrument_key, days_back=_STREAK_DAYS_BACK, max_wait=max_wait)
+
+
+def _empty_metrics() -> Dict[str, Any]:
+    run = continuous_last_candle_run([])
+    return {
+        "color": run.get("color"),
+        "count": int(run.get("count") or 0),
+        "label": run.get("label"),
+        "rvol": None,
+        "rvol_days": 0,
+        "rvol_slot_volume": None,
+        "rvol_avg_volume": None,
+        "day_volume": None,
+        "rvol_tod": None,
+    }
+
+
+def _metrics_from_bars(
+    bars15: Sequence[Dict[str, Any]],
+    *,
+    session: date,
+    tod_pack: Dict[str, Any],
+) -> Dict[str, Any]:
+    run = continuous_last_candle_run(bars15)
+    day_vol = 0.0
+    for c in bars15:
+        try:
+            day_vol += float(c.get("volume") or 0)
+        except (TypeError, ValueError):
+            pass
+    rvol = None
+    rvol_days = 0
+    slot_vol = None
+    avg_vol = None
+    tod = None
+    if bars15:
+        last = bars15[-1]
+        tod = tod_hhmm(last["timestamp"])
+        try:
+            slot_vol = float(last.get("volume") or 0)
+        except (TypeError, ValueError):
+            slot_vol = None
+        avgs = (tod_pack or {}).get("averages") or {}
+        counts = (tod_pack or {}).get("counts") or {}
+        avg_vol = avgs.get(tod)
+        rvol_days = int(counts.get(tod) or 0)
+        if avg_vol is not None and slot_vol is not None:
+            rvol = compute_slot_rvol(slot_vol, avg_vol)
+    return {
+        "color": run.get("color"),
+        "count": int(run.get("count") or 0),
+        "label": run.get("label"),
+        "rvol": None if rvol is None else float(rvol),
+        "rvol_days": rvol_days,
+        "rvol_slot_volume": slot_vol,
+        "rvol_avg_volume": None if avg_vol is None else float(avg_vol),
+        "day_volume": round(day_vol, 2) if bars15 else None,
+        "rvol_tod": tod,
+    }
+
+
+def _ensure_tod_pack(
+    instrument_key: str,
+    *,
+    session: date,
+    max_wait: float,
+) -> Tuple[Dict[str, Any], List[Dict[str, Any]], bool]:
+    """
+    Return (tod_pack, long_bars, did_network_fetch).
+    TOD averages are built once per instrument+session day.
+    """
+    tod_key = (instrument_key, session.isoformat())
+    hit = _tod_mem.get(tod_key)
+    if hit is not None:
+        return hit, list(hit.get("_bars") or []), False
+
+    long_bars = _fetch_15m(
+        instrument_key,
+        days_back=_RVOL_CALENDAR_DAYS,
+        max_wait=max_wait,
+    )
+    priors = _prior_trading_dates(session, RVOL_LOOKBACK_DAYS)
+    pack = build_tod_volume_averages(
+        long_bars,
+        session=session,
+        lookback_days=RVOL_LOOKBACK_DAYS,
+        min_days=RVOL_MIN_DAYS,
+        prior_dates=priors,
+    )
+    pack["_bars"] = long_bars
+    pack["_built_at"] = datetime.now(IST).isoformat()
+    _tod_mem[tod_key] = pack
+    return pack, long_bars, True
 
 
 def resolve_candle_run(
@@ -146,8 +309,8 @@ def resolve_candle_run(
     force: bool = False,
     max_wait: float = _PER_FETCH_MAX_WAIT,
 ) -> Dict[str, Any]:
-    """Return continuous_last_candle_run result for one futures key (cached per 5m bucket)."""
-    empty = continuous_last_candle_run([])
+    """Return streak + RVOL metrics for one futures key (cached per 15m bucket)."""
+    empty = _empty_metrics()
     ik = (instrument_key or "").strip()
     if not ik:
         return empty
@@ -157,14 +320,19 @@ def resolve_candle_run(
         hit = _mem.get(cache_key)
         if hit is not None:
             return hit
-    bars = completed_session_5m(
-        _fetch_5m(ik, max_wait=max_wait),
-        session=session,
-        now=t,
-    )
-    run = continuous_last_candle_run(bars)
-    _mem[cache_key] = run
-    return run
+
+    tod_pack, long_bars, fetched_long = _ensure_tod_pack(ik, session=session, max_wait=max_wait)
+    # Prefer a short refresh for the latest completed bar when TOD cache already exists.
+    if fetched_long:
+        bars_src = long_bars
+    else:
+        short = _fetch_15m(ik, days_back=_STREAK_DAYS_BACK, max_wait=max_wait)
+        bars_src = short if short else long_bars
+
+    bars = completed_session_15m(bars_src, session=session, now=t)
+    metrics = _metrics_from_bars(bars, session=session, tod_pack=tod_pack)
+    _mem[cache_key] = metrics
+    return metrics
 
 
 def enrich_rows_with_candle_runs(
@@ -176,7 +344,7 @@ def enrich_rows_with_candle_runs(
     max_fetches: int = _MAX_NETWORK_FETCHES,
 ) -> int:
     """
-    Attach candle_run_* to each row that has an instrument_key.
+    Attach candle_run_* and rvol_* to each row that has an instrument_key.
 
     Best-effort: hard wall-clock budget and fetch cap so Upstox RL never blocks
     the AF publish path. Dedupes by instrument_key. Returns network fetches attempted.
@@ -210,22 +378,22 @@ def enrich_rows_with_candle_runs(
             if time.monotonic() >= deadline:
                 timed_out = True
                 skipped += 1
-                by_key[ik] = continuous_last_candle_run([])
+                by_key[ik] = _empty_metrics()
                 continue
             if fetched >= fetch_cap:
                 skipped += 1
-                by_key[ik] = continuous_last_candle_run([])
+                by_key[ik] = _empty_metrics()
                 continue
             try:
-                run = resolve_candle_run(ik, session=session, now=t)
+                metrics = resolve_candle_run(ik, session=session, now=t)
             except Exception:
                 logger.debug(
                     "active_futures candle-run resolve failed %s",
                     ik,
                     exc_info=True,
                 )
-                run = continuous_last_candle_run([])
-            by_key[ik] = run
+                metrics = _empty_metrics()
+            by_key[ik] = metrics
             fetched += 1
             if time.monotonic() >= deadline:
                 timed_out = True
@@ -234,7 +402,16 @@ def enrich_rows_with_candle_runs(
 
         for row in material:
             ik = str(row.get("instrument_key") or "").strip()
-            apply_candle_run(row, by_key.get(ik) if ik else None)
+            metrics = by_key.get(ik) if ik else None
+            apply_candle_run(
+                row,
+                {
+                    "color": (metrics or {}).get("color"),
+                    "count": (metrics or {}).get("count") or 0,
+                    "label": (metrics or {}).get("label"),
+                },
+            )
+            apply_rvol(row, metrics)
     except Exception:
         logger.warning("active_futures candle-run enrich failed", exc_info=True)
         return fetched

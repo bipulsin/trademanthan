@@ -1,7 +1,8 @@
-"""Pure Active Futures math: % vs open, filters, sort, sector stars, daily trend."""
+"""Pure Active Futures math: % vs open, filters, sort, sector stars, daily trend, RVOL."""
 
 from __future__ import annotations
 
+from datetime import datetime
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
 PIVOT_LEFT = 3
@@ -17,6 +18,12 @@ TREND_FLAT = "flat"
 
 STATE_UP = "UP"
 STATE_DOWN = "DOWN"
+
+# 15m RVOL / glow (mirrored in frontend AF_CONFIG for display tuning)
+RVOL_LOOKBACK_DAYS = 10
+RVOL_MIN_DAYS = 3
+RVOL_GLOW_PCT = 120.0
+BAR_MINUTES_15 = 15
 
 
 def pct_change_from_open(ltp: Any, today_open: Any) -> Optional[float]:
@@ -309,6 +316,254 @@ def apply_candle_run(row: Dict[str, Any], run: Optional[Dict[str, Any]] = None) 
     return row
 
 
+def floor_15m_ist(ts: datetime) -> datetime:
+    """Floor to NSE-aligned 15m boundary (09:15, 09:30, 09:45, …)."""
+    m = (int(ts.minute) // BAR_MINUTES_15) * BAR_MINUTES_15
+    return ts.replace(minute=m, second=0, microsecond=0)
+
+
+def tod_hhmm(ts: datetime) -> str:
+    floored = floor_15m_ist(ts)
+    return f"{floored.hour:02d}:{floored.minute:02d}"
+
+
+def resample_5m_to_15m(candles: Sequence[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """
+    Aggregate 5m OHLCV into session-aligned 15m bars (09:15, 09:30, …).
+    Timestamps are bar starts. Volume is summed.
+    """
+    buckets: Dict[str, List[Dict[str, Any]]] = {}
+    order: List[str] = []
+    for c in candles or []:
+        ts = c.get("timestamp")
+        if not isinstance(ts, datetime):
+            continue
+        key_dt = floor_15m_ist(ts)
+        key = key_dt.isoformat()
+        if key not in buckets:
+            buckets[key] = []
+            order.append(key)
+        buckets[key].append(c)
+    out: List[Dict[str, Any]] = []
+    for key in order:
+        rows = buckets[key]
+        if not rows:
+            continue
+        rows_sorted = sorted(rows, key=lambda x: x["timestamp"])
+        first, last = rows_sorted[0], rows_sorted[-1]
+        try:
+            highs = [float(r.get("high") or 0) for r in rows_sorted]
+            lows = [float(r.get("low") or 0) for r in rows_sorted]
+            vols = [float(r.get("volume") or 0) for r in rows_sorted]
+            out.append(
+                {
+                    "timestamp": floor_15m_ist(rows_sorted[0]["timestamp"]),
+                    "open": float(first.get("open") or 0),
+                    "high": max(highs) if highs else 0.0,
+                    "low": min(lows) if lows else 0.0,
+                    "close": float(last.get("close") or 0),
+                    "volume": float(sum(vols)),
+                }
+            )
+        except (TypeError, ValueError):
+            continue
+    out.sort(key=lambda x: x["timestamp"])
+    return out
+
+
+def compute_slot_rvol(
+    last_volume: Any,
+    avg_volume: Any,
+) -> Optional[float]:
+    """RVOL% = last completed slot volume / same-TOD average × 100."""
+    try:
+        last_v = float(last_volume)
+        avg_v = float(avg_volume)
+    except (TypeError, ValueError):
+        return None
+    if avg_v <= 0 or last_v != last_v or avg_v != avg_v:
+        return None
+    return (last_v / avg_v) * 100.0
+
+
+def build_tod_volume_averages(
+    candles: Sequence[Dict[str, Any]],
+    *,
+    session: Any,
+    lookback_days: int = RVOL_LOOKBACK_DAYS,
+    min_days: int = RVOL_MIN_DAYS,
+    prior_dates: Optional[Sequence[Any]] = None,
+) -> Dict[str, Any]:
+    """
+    Average volume per 15m time-of-day over prior trading days (exclude session day).
+
+    ``prior_dates`` should be oldest→newest prior sessions (up to lookback_days).
+    If omitted, every distinct date in ``candles`` before ``session`` is used (capped).
+    """
+    session_d = session if hasattr(session, "isoformat") else session
+    by_day: Dict[Any, Dict[str, float]] = {}
+    for c in candles or []:
+        ts = c.get("timestamp")
+        if not isinstance(ts, datetime):
+            continue
+        d = ts.date()
+        if d >= session_d:
+            continue
+        tod = tod_hhmm(ts)
+        try:
+            vol = float(c.get("volume") or 0)
+        except (TypeError, ValueError):
+            vol = 0.0
+        by_day.setdefault(d, {})[tod] = vol
+
+    if prior_dates is not None:
+        priors = list(prior_dates)[-int(lookback_days) :]
+    else:
+        priors = sorted(by_day.keys())[-int(lookback_days) :]
+
+    tod_vols: Dict[str, List[float]] = {}
+    days_with_data = 0
+    for d in priors:
+        day_map = by_day.get(d)
+        if not day_map:
+            continue
+        days_with_data += 1
+        for tod, vol in day_map.items():
+            tod_vols.setdefault(tod, []).append(float(vol))
+
+    averages: Dict[str, float] = {}
+    counts: Dict[str, int] = {}
+    for tod, vols in tod_vols.items():
+        if len(vols) >= int(min_days):
+            averages[tod] = sum(vols) / float(len(vols))
+            counts[tod] = len(vols)
+
+    return {
+        "averages": averages,
+        "counts": counts,
+        "prior_days_requested": len(priors),
+        "prior_days_with_data": days_with_data,
+        "min_days": int(min_days),
+    }
+
+
+def apply_rvol(row: Dict[str, Any], info: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """Attach rvol_* / day_volume fields (mutates and returns)."""
+    info = info or {}
+    rvol = info.get("rvol")
+    row["rvol"] = None if rvol is None else round(float(rvol), 1)
+    row["rvol_days"] = int(info.get("rvol_days") or 0)
+    row["rvol_slot_volume"] = info.get("rvol_slot_volume")
+    row["rvol_avg_volume"] = info.get("rvol_avg_volume")
+    row["day_volume"] = info.get("day_volume")
+    row["rvol_tod"] = info.get("rvol_tod")
+    return row
+
+
+def row_qualifies_glow(
+    row: Dict[str, Any],
+    *,
+    panel: str,
+    rvol_threshold: float = RVOL_GLOW_PCT,
+) -> bool:
+    """
+    Yellow-glow row: Daily Trend aligned + RVOL > threshold + top sector star.
+
+    Gainers: trend up + green star. Losers: trend down + red star.
+    Uses the same ``sector_star`` field as the Sector column (single source of truth).
+    """
+    try:
+        rvol = float(row.get("rvol")) if row.get("rvol") is not None else None
+    except (TypeError, ValueError):
+        rvol = None
+    if rvol is None or rvol <= float(rvol_threshold):
+        return False
+    trend = str(row.get("trend") or "")
+    star = row.get("sector_star")
+    if panel == "gain":
+        return trend == TREND_UP and star == "green"
+    if panel == "lose":
+        return trend == TREND_DOWN and star == "red"
+    return False
+
+
+def weighted_sort_score(
+    row: Dict[str, Any],
+    *,
+    panel: str,
+    pct_cap: float = 5.0,
+    pct_pts: float = 30.0,
+    star_pts: float = 20.0,
+    trend_pts: float = 20.0,
+    rvol_cap: float = 300.0,
+    rvol_pts: float = 20.0,
+    streak_cap: float = 6.0,
+    streak_pts: float = 10.0,
+) -> Dict[str, Any]:
+    """Weighted rank score (highest first). Losers mirror with direction flipped."""
+    try:
+        pct = float(row.get("pct_change"))
+    except (TypeError, ValueError):
+        pct = 0.0
+    mag = abs(pct)
+    f_pct = min(mag, pct_cap) / pct_cap * pct_pts if pct_cap else 0.0
+
+    star = row.get("sector_star")
+    want_star = "green" if panel == "gain" else "red"
+    f_star = star_pts if star == want_star else 0.0
+
+    trend = str(row.get("trend") or "")
+    want_trend = TREND_UP if panel == "gain" else TREND_DOWN
+    f_trend = trend_pts if trend == want_trend else 0.0
+
+    try:
+        rvol = float(row.get("rvol")) if row.get("rvol") is not None else 0.0
+    except (TypeError, ValueError):
+        rvol = 0.0
+    f_rvol = min(max(rvol, 0.0), rvol_cap) / rvol_cap * rvol_pts if rvol_cap else 0.0
+
+    try:
+        streak = float(row.get("candle_run_count") or 0)
+    except (TypeError, ValueError):
+        streak = 0.0
+    # Only count streak when color matches panel direction
+    color = row.get("candle_run_color")
+    want_color = "green" if panel == "gain" else "red"
+    if color != want_color:
+        streak = 0.0
+    f_streak = min(streak, streak_cap) / streak_cap * streak_pts if streak_cap else 0.0
+
+    total = f_pct + f_star + f_trend + f_rvol + f_streak
+    return {
+        "score": round(total, 4),
+        "pct": round(f_pct, 4),
+        "star": round(f_star, 4),
+        "trend": round(f_trend, 4),
+        "rvol": round(f_rvol, 4),
+        "streak": round(f_streak, 4),
+        "pct_change": pct,
+    }
+
+
+def sort_by_weighted_score(
+    rows: Sequence[Dict[str, Any]],
+    *,
+    panel: str,
+) -> List[Dict[str, Any]]:
+    """Highest score first; tie-break |%chg| then symbol A–Z."""
+
+    def key(r: Dict[str, Any]) -> Tuple[float, float, str]:
+        sc = weighted_sort_score(r, panel=panel)
+        try:
+            pct = abs(float(r.get("pct_change") or 0))
+        except (TypeError, ValueError):
+            pct = 0.0
+        sym = str(r.get("symbol") or "")
+        return (-float(sc["score"]), -pct, sym)
+
+    return sorted(rows, key=key)
+
+
 def build_row(
     *,
     symbol: str,
@@ -339,6 +594,12 @@ def build_row(
         "candle_run_color": None,
         "candle_run_count": 0,
         "candle_run_label": None,
+        "rvol": None,
+        "rvol_days": 0,
+        "rvol_slot_volume": None,
+        "rvol_avg_volume": None,
+        "day_volume": None,
+        "rvol_tod": None,
     }
 
 

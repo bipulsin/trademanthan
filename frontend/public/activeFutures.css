@@ -1,16 +1,19 @@
+/* Active Futures — charcoal / grey visual language (aligned with multiLegOptions / stockOptions) */
 body.af-page,
 body.af-page[data-theme="dark"],
 body.af-page.theme-page {
-    --bg0: #0c1210;
-    --bg1: #121a17;
-    --bg2: #1a2621;
-    --line: rgba(180, 210, 190, 0.14);
-    --text: #e7f0ea;
-    --muted: #8fa398;
+    --bg0: #0c1014;
+    --bg1: #141a20;
+    --bg2: #1c242c;
+    --line: rgba(170, 185, 200, 0.14);
+    --text: #e6ebf0;
+    --muted: #8b97a5;
     --accent: #3dba7a;
+    --accent-dim: #2a8f5c;
     --danger: #e06b6b;
     --warn: #d4a017;
-    --card: rgba(22, 34, 29, 0.92);
+    --glow: #f0c84a;
+    --card: rgba(20, 26, 32, 0.94);
     --font-display: "Syne", sans-serif;
     --font-body: "DM Sans", sans-serif;
     --font-mono: "IBM Plex Mono", monospace;
@@ -20,13 +23,14 @@ body.af-page.theme-page {
     font-family: var(--font-body);
     background-color: var(--bg0);
     background-image:
-        repeating-linear-gradient(-18deg, transparent, transparent 12px, rgba(143, 163, 152, 0.045) 12px, rgba(143, 163, 152, 0.045) 13px),
-        radial-gradient(1200px 600px at 10% -10%, rgba(61, 186, 122, 0.16), transparent 60%),
-        linear-gradient(180deg, #0e1613 0%, #0c1210 40%, #0a100e 100%);
+        repeating-linear-gradient(-18deg, transparent, transparent 12px, rgba(140, 155, 170, 0.04) 12px, rgba(140, 155, 170, 0.04) 13px),
+        radial-gradient(1100px 520px at 8% -8%, rgba(61, 186, 122, 0.1), transparent 58%),
+        radial-gradient(900px 480px at 92% 0%, rgba(120, 140, 160, 0.08), transparent 55%),
+        linear-gradient(180deg, #10161c 0%, #0c1014 42%, #0a0e12 100%);
 }
 
 .af-wrap {
-    max-width: 1400px;
+    max-width: 1480px;
     margin: 0 auto;
     padding: 20px 18px 40px;
     box-sizing: border-box;
@@ -45,7 +49,10 @@ body.af-page.theme-page {
     font-family: var(--font-display);
     font-size: 1.45rem;
     font-weight: 800;
+    color: var(--accent);
 }
+
+.af-title i { color: var(--accent); }
 
 .af-sub {
     margin: 4px 0 0;
@@ -83,7 +90,7 @@ body.af-page.theme-page {
     cursor: pointer;
 }
 
-.af-refresh:hover { border-color: var(--accent); }
+.af-refresh:hover { border-color: var(--accent); color: var(--accent); }
 
 .af-stale, .af-error {
     margin: 0 0 12px;
@@ -93,15 +100,15 @@ body.af-page.theme-page {
 }
 
 .af-stale {
-    background: rgba(212, 160, 23, 0.16);
+    background: rgba(212, 160, 23, 0.14);
     color: #f0d58a;
-    border: 1px solid rgba(212, 160, 23, 0.4);
+    border: 1px solid rgba(212, 160, 23, 0.35);
 }
 
 .af-error {
-    background: rgba(224, 107, 107, 0.16);
+    background: rgba(224, 107, 107, 0.14);
     color: #f5c0c0;
-    border: 1px solid rgba(224, 107, 107, 0.4);
+    border: 1px solid rgba(224, 107, 107, 0.35);
 }
 
 .af-grid {
@@ -116,6 +123,7 @@ body.af-page.theme-page {
     border-radius: 12px;
     padding: 12px 12px 8px;
     min-width: 0;
+    box-shadow: 0 8px 28px rgba(0, 0, 0, 0.28);
 }
 
 .af-col-title {
@@ -137,13 +145,15 @@ body.af-page.theme-page {
     border-radius: 999px;
     background: var(--bg2);
     color: var(--text);
+    border: 1px solid var(--line);
 }
 
 .af-table-wrap { overflow-x: auto; }
 
 .af-table {
     width: 100%;
-    border-collapse: collapse;
+    border-collapse: separate;
+    border-spacing: 0;
     font-size: 13px;
 }
 
@@ -163,10 +173,13 @@ body.af-page.theme-page {
     background: var(--bg2);
 }
 
+.af-table thead th:first-child { border-radius: 8px 0 0 0; }
+.af-table thead th:last-child { border-radius: 0 8px 0 0; }
+
 .af-table td.num, .af-table th.num { text-align: right; font-family: var(--font-mono); }
 .af-table td.ctr, .af-table th.ctr { text-align: center; }
 
-.af-table tbody tr:hover { background: rgba(61, 186, 122, 0.08); }
+.af-table tbody tr:hover td { background: rgba(61, 186, 122, 0.06); }
 
 .af-pct-up { color: #3dba7a; font-weight: 600; }
 .af-pct-down { color: #e06b6b; font-weight: 600; }
@@ -178,7 +191,7 @@ body.af-page.theme-page {
 .af-trend { font-size: 14px; }
 .af-trend-up { color: #3dba7a; }
 .af-trend-down { color: #e06b6b; }
-.af-trend-flat { color: #8fa398; }
+.af-trend-flat { color: #8b97a5; }
 
 .af-empty {
     margin: 12px 4px 8px;
@@ -192,18 +205,18 @@ body.af-page.theme-page {
     border: none;
     padding: 0;
     margin: 0;
-    color: #9fd4b8;
+    color: #9db7c9;
     font: inherit;
     font-weight: 600;
     cursor: pointer;
     text-decoration: underline;
-    text-decoration-color: rgba(61, 186, 122, 0.35);
+    text-decoration-color: rgba(157, 183, 201, 0.35);
     text-underline-offset: 2px;
 }
 
 .af-sym:hover,
 .af-sym:focus-visible {
-    color: #b8f5d0;
+    color: #c5d8e6;
     text-decoration-color: var(--accent);
     outline: none;
 }
@@ -214,8 +227,69 @@ body.af-page.theme-page {
     letter-spacing: 0.02em;
 }
 
-.af-run-empty {
+.af-run-empty,
+.af-rvol-empty {
     color: var(--muted);
+}
+
+.af-rvol {
+    font-family: var(--font-mono);
+    font-size: 12px;
+    letter-spacing: 0.01em;
+    white-space: nowrap;
+}
+
+/* Yellow glow on qualifying rows — inset shadows, no layout shift */
+.af-table tbody tr.af-row-glow td {
+    background: rgba(240, 200, 74, 0.06);
+    box-shadow:
+        inset 0 1px 0 rgba(240, 200, 74, 0.35),
+        inset 0 -1px 0 rgba(240, 200, 74, 0.35),
+        inset 0 0 14px rgba(240, 200, 74, 0.18);
+    animation: af-glow-pulse 2.8s ease-in-out infinite;
+}
+
+.af-table tbody tr.af-row-glow td:first-child {
+    box-shadow:
+        inset 2px 0 0 rgba(240, 200, 74, 0.75),
+        inset 0 1px 0 rgba(240, 200, 74, 0.35),
+        inset 0 -1px 0 rgba(240, 200, 74, 0.35),
+        inset 0 0 14px rgba(240, 200, 74, 0.18);
+}
+
+.af-table tbody tr.af-row-glow td:last-child {
+    box-shadow:
+        inset -2px 0 0 rgba(240, 200, 74, 0.75),
+        inset 0 1px 0 rgba(240, 200, 74, 0.35),
+        inset 0 -1px 0 rgba(240, 200, 74, 0.35),
+        inset 0 0 14px rgba(240, 200, 74, 0.18);
+}
+
+.af-table tbody tr.af-row-glow:hover td {
+    background: rgba(240, 200, 74, 0.1);
+}
+
+@keyframes af-glow-pulse {
+    0%, 100% {
+        box-shadow:
+            inset 0 1px 0 rgba(240, 200, 74, 0.28),
+            inset 0 -1px 0 rgba(240, 200, 74, 0.28),
+            inset 0 0 10px rgba(240, 200, 74, 0.12);
+    }
+    50% {
+        box-shadow:
+            inset 0 1px 0 rgba(240, 200, 74, 0.55),
+            inset 0 -1px 0 rgba(240, 200, 74, 0.55),
+            inset 0 0 20px rgba(240, 200, 74, 0.28);
+    }
+}
+
+@media (prefers-reduced-motion: reduce) {
+    .af-table tbody tr.af-row-glow td,
+    .af-table tbody tr.af-row-glow td:first-child,
+    .af-table tbody tr.af-row-glow td:last-child {
+        animation: none;
+    }
 }
 
 .af-panel-controls {

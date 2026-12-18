@@ -12,20 +12,27 @@ from backend.services.active_futures.compute import (
     TREND_UP,
     attach_gainers_losers,
     build_row,
+    build_tod_volume_averages,
     candle_color,
     compute_daily_trend,
+    compute_slot_rvol,
     continuous_last_candle_run,
+    floor_15m_ist,
     format_pct_change,
     is_gainer,
     is_loser,
     is_pivot_high,
     is_pivot_low,
     pct_change_from_open,
+    resample_5m_to_15m,
+    row_qualifies_glow,
     sector_averages,
     sector_stars,
+    sort_by_weighted_score,
     sort_gainers,
     sort_losers,
     split_gainers_losers,
+    weighted_sort_score,
 )
 from backend.services.active_futures.job import (
     _snapshot_usable,
@@ -33,7 +40,7 @@ from backend.services.active_futures.job import (
     shows_today_session,
 )
 from backend.services.active_futures.streak import (
-    completed_session_5m,
+    completed_session_15m,
     enrich_rows_with_candle_runs,
 )
 from backend.services.lunchedge.calendar_util import previous_trading_day
@@ -421,18 +428,167 @@ def test_continuous_last_run_empty():
     assert run == {"color": None, "count": 0, "label": None}
 
 
-def test_completed_session_5m_drops_forming_bar():
+def test_completed_session_15m_drops_forming_bar():
     IST = pytz.timezone("Asia/Kolkata")
     session = date(2026, 3, 18)
     bars = []
-    for h, m in [(9, 15), (9, 20), (9, 25), (9, 30), (9, 35), (9, 40), (9, 45)]:
+    for h, m in [(9, 15), (9, 30), (9, 45), (10, 0), (10, 15)]:
         ts = IST.localize(datetime(2026, 3, 18, h, m, 0))
-        bars.append({"timestamp": ts, "open": 100.0, "high": 101.0, "low": 99.0, "close": 100.5})
-    # At 09:47 the 09:45 bar is still forming → drop it
-    now = IST.localize(datetime(2026, 3, 18, 9, 47, 0))
-    done = completed_session_5m(bars, session=session, now=now)
-    assert len(done) == 6
-    assert done[-1]["timestamp"].hour == 9 and done[-1]["timestamp"].minute == 40
+        bars.append(
+            {
+                "timestamp": ts,
+                "open": 100.0,
+                "high": 101.0,
+                "low": 99.0,
+                "close": 100.5,
+                "volume": 1000.0,
+            }
+        )
+    # At 10:17 the 10:15 bar is still forming → drop it
+    now = IST.localize(datetime(2026, 3, 18, 10, 17, 0))
+    done = completed_session_15m(bars, session=session, now=now)
+    assert len(done) == 4
+    assert done[-1]["timestamp"].hour == 10 and done[-1]["timestamp"].minute == 0
+
+
+def test_resample_5m_to_15m_session_aligned():
+    IST = pytz.timezone("Asia/Kolkata")
+    bars5 = []
+    for m, o, c, v in [(15, 100, 101, 10), (20, 101, 102, 20), (25, 102, 103, 30)]:
+        ts = IST.localize(datetime(2026, 3, 18, 9, m, 0))
+        bars5.append(
+            {"timestamp": ts, "open": o, "high": max(o, c), "low": min(o, c), "close": c, "volume": v}
+        )
+    ts = IST.localize(datetime(2026, 3, 18, 9, 30, 0))
+    bars5.append(
+        {"timestamp": ts, "open": 103, "high": 104, "low": 102, "close": 103.5, "volume": 40}
+    )
+    out = resample_5m_to_15m(bars5)
+    assert len(out) == 2
+    assert out[0]["timestamp"].hour == 9 and out[0]["timestamp"].minute == 15
+    assert out[0]["open"] == 100
+    assert out[0]["close"] == 103
+    assert out[0]["volume"] == 60
+    assert out[1]["timestamp"].minute == 30
+    assert floor_15m_ist(IST.localize(datetime(2026, 3, 18, 9, 47, 0))).minute == 45
+
+
+def test_rvol_slot_calc_and_min_days():
+    assert compute_slot_rvol(200, 100) == 200.0
+    assert compute_slot_rvol(50, 100) == 50.0
+    assert compute_slot_rvol(10, 0) is None
+    assert compute_slot_rvol(None, 100) is None
+
+    IST = pytz.timezone("Asia/Kolkata")
+    session = date(2026, 3, 18)
+    candles = []
+    for d in (date(2026, 3, 16), date(2026, 3, 17)):
+        ts = IST.localize(datetime(d.year, d.month, d.day, 10, 15, 0))
+        candles.append(
+            {"timestamp": ts, "open": 1, "high": 1, "low": 1, "close": 1, "volume": 100.0}
+        )
+    pack = build_tod_volume_averages(
+        candles,
+        session=session,
+        lookback_days=10,
+        min_days=3,
+        prior_dates=[date(2026, 3, 16), date(2026, 3, 17)],
+    )
+    assert "10:15" not in pack["averages"]
+
+    ts = IST.localize(datetime(2026, 3, 13, 10, 15, 0))
+    candles.append(
+        {"timestamp": ts, "open": 1, "high": 1, "low": 1, "close": 1, "volume": 200.0}
+    )
+    pack2 = build_tod_volume_averages(
+        candles,
+        session=session,
+        lookback_days=10,
+        min_days=3,
+        prior_dates=[date(2026, 3, 13), date(2026, 3, 16), date(2026, 3, 17)],
+    )
+    assert abs(pack2["averages"]["10:15"] - (100 + 100 + 200) / 3) < 1e-9
+    assert pack2["counts"]["10:15"] == 3
+    sess_bar = IST.localize(datetime(2026, 3, 18, 10, 15, 0))
+    candles_with_today = candles + [
+        {"timestamp": sess_bar, "open": 1, "high": 1, "low": 1, "close": 1, "volume": 9999.0}
+    ]
+    pack3 = build_tod_volume_averages(
+        candles_with_today,
+        session=session,
+        lookback_days=10,
+        min_days=3,
+        prior_dates=[date(2026, 3, 13), date(2026, 3, 16), date(2026, 3, 17)],
+    )
+    assert abs(pack3["averages"]["10:15"] - pack2["averages"]["10:15"]) < 1e-9
+
+
+def test_glow_requires_all_three_conditions():
+    base = {
+        "symbol": "AAA",
+        "trend": "up",
+        "sector_star": "green",
+        "rvol": 150.0,
+    }
+    assert row_qualifies_glow(base, panel="gain") is True
+    assert row_qualifies_glow({**base, "trend": "down"}, panel="gain") is False
+    assert row_qualifies_glow({**base, "sector_star": "red"}, panel="gain") is False
+    assert row_qualifies_glow({**base, "rvol": 120.0}, panel="gain") is False
+    assert row_qualifies_glow({**base, "rvol": None}, panel="gain") is False
+
+    lose = {"symbol": "BBB", "trend": "down", "sector_star": "red", "rvol": 200.0}
+    assert row_qualifies_glow(lose, panel="lose") is True
+    assert row_qualifies_glow({**lose, "trend": "up"}, panel="lose") is False
+    assert row_qualifies_glow({**lose, "sector_star": "green"}, panel="lose") is False
+    assert row_qualifies_glow({**lose, "rvol": 100.0}, panel="lose") is False
+
+
+def test_weighted_sort_score_and_tiebreak():
+    rows = [
+        {
+            "symbol": "B",
+            "pct_change": 5.0,
+            "sector_star": "green",
+            "trend": "up",
+            "rvol": 300,
+            "candle_run_count": 6,
+            "candle_run_color": "green",
+        },
+        {
+            "symbol": "A",
+            "pct_change": 4.0,
+            "sector_star": None,
+            "trend": "flat",
+            "rvol": None,
+            "candle_run_count": 0,
+            "candle_run_color": None,
+        },
+        {
+            "symbol": "C",
+            "pct_change": 2.0,
+            "sector_star": "green",
+            "trend": "up",
+            "rvol": 150,
+            "candle_run_count": 3,
+            "candle_run_color": "green",
+        },
+    ]
+    sc_b = weighted_sort_score(rows[0], panel="gain")
+    sc_a = weighted_sort_score(rows[1], panel="gain")
+    assert sc_b["score"] > sc_a["score"]
+    # Full max: 30+20+20+20+10 = 100 (needs |%chg| >= 5)
+    assert abs(sc_b["score"] - 100.0) < 1e-6
+    # Missing factors → 0; only pct: min(4,5)/5*30 = 24
+    assert abs(sc_a["score"] - 24.0) < 1e-6
+    ordered = sort_by_weighted_score(rows, panel="gain")
+    assert [r["symbol"] for r in ordered] == ["B", "C", "A"]
+    tie = [
+        {"symbol": "Z", "pct_change": 3.0, "rvol": None, "trend": "flat", "sector_star": None},
+        {"symbol": "Y", "pct_change": 3.0, "rvol": None, "trend": "flat", "sector_star": None},
+        {"symbol": "X", "pct_change": 2.5, "rvol": None, "trend": "flat", "sector_star": None},
+    ]
+    ordered_tie = sort_by_weighted_score(tie, panel="gain")
+    assert [r["symbol"] for r in ordered_tie] == ["Y", "Z", "X"]
 
 
 def _af_ist(y: int, m: int, d: int, hh: int, mm: int) -> datetime:
@@ -493,16 +649,17 @@ def test_enrich_respects_budget_and_never_raises(monkeypatch):
     import backend.services.active_futures.streak as streak_mod
 
     streak_mod._mem.clear()
+    streak_mod._tod_mem.clear()
     calls = []
 
-    def slow_fetch(instrument_key, *, max_wait=2.5):
+    def slow_fetch(instrument_key, *, days_back=2, max_wait=2.5):
         calls.append(instrument_key)
         import time as _time
 
         _time.sleep(0.12)
         return []
 
-    monkeypatch.setattr(streak_mod, "_fetch_5m", slow_fetch)
+    monkeypatch.setattr(streak_mod, "_fetch_15m", slow_fetch)
     monkeypatch.setattr(streak_mod, "_SLEEP_SEC", 0.0)
 
     rows = [
@@ -515,21 +672,23 @@ def test_enrich_respects_budget_and_never_raises(monkeypatch):
         rows, session=session, now=now, budget_sec=0.35, max_fetches=50
     )
     assert fetched < 20
-    assert len(calls) == fetched
+    assert len(calls) >= fetched  # long fetch may call once per resolve
     for r in rows:
         assert "candle_run_count" in r
         assert r.get("candle_run_label") is None or isinstance(r["candle_run_label"], str)
+        assert "rvol" in r  # present even when missing (None)
 
 
 def test_enrich_max_fetches_cap(monkeypatch):
     import backend.services.active_futures.streak as streak_mod
 
     streak_mod._mem.clear()
+    streak_mod._tod_mem.clear()
 
-    def instant_fetch(instrument_key, *, max_wait=2.5):
+    def instant_fetch(instrument_key, *, days_back=2, max_wait=2.5):
         return []
 
-    monkeypatch.setattr(streak_mod, "_fetch_5m", instant_fetch)
+    monkeypatch.setattr(streak_mod, "_fetch_15m", instant_fetch)
     monkeypatch.setattr(streak_mod, "_SLEEP_SEC", 0.0)
 
     rows = [

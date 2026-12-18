@@ -309,7 +309,7 @@ def refresh_snapshot(
             raise RuntimeError("all symbols skipped (missing or zero open)")
 
         packed = attach_gainers_losers(rows)
-        # Publish quotes/% first — never wait on 5m candle enrich (Upstox RL).
+        # Publish quotes/% first — never wait on 15m candle/RVOL enrich (Upstox RL).
         payload = {
             "ok": True,
             "reason": reason,
@@ -361,14 +361,22 @@ def refresh_snapshot(
             skipped,
         )
 
-        # Best-effort streak enrich AFTER publish. Hard timeout / skip-on-error
-        # inside enrich; never let failure or RL block the next 5m tick.
+        # Best-effort 15m streak + RVOL enrich AFTER publish. Hard timeout /
+        # skip-on-error inside enrich; never let failure or RL block the next LTP tick.
+        # Metrics cache by 15m bucket so mid-bucket quote refreshes stay cheap.
         try:
             from backend.services.active_futures.streak import enrich_rows_with_candle_runs
 
             movers = list(packed["gainers"]) + list(packed["losers"])
             streak_fetches = enrich_rows_with_candle_runs(movers, session=as_of, now=t)
             payload["streak_fetches"] = streak_fetches
+            # Re-pack lists so gainers/losers carry enrich fields from shared row objects
+            packed2 = attach_gainers_losers(packed["rows"])
+            payload["gainers"] = packed2["gainers"]
+            payload["losers"] = packed2["losers"]
+            payload["gainer_count"] = packed2["gainer_count"]
+            payload["loser_count"] = packed2["loser_count"]
+            payload["sectors"] = packed2["sectors"]
             dbp.save_snapshot(payload, session_date=as_of, stale=False, last_error=None)
             _mem_snapshot = payload
         except Exception:

@@ -1,4 +1,4 @@
-"""Active Futures: 09:00 session reset, every 5 minutes 09:15–15:30 IST, plus post-close."""
+"""Active Futures: 09:00 session reset, LTP every 5m, 15m candle metrics on bar close."""
 
 from __future__ import annotations
 
@@ -42,7 +42,8 @@ def _session_tick() -> None:
     now = datetime.now(IST)
     if not (dt_time(9, 15) <= now.time() <= dt_time(15, 30)):
         return
-    _run_refresh("session-5m")
+    # 5m cadence keeps LTP/% fresh; 15m streak/RVOL resolve is cached per 15m bucket.
+    _run_refresh("session-ltp")
 
 
 def _after_close() -> None:
@@ -116,8 +117,8 @@ def start_active_futures_scheduler() -> None:
                 minute="0,5,10,15,20,25,30,35,40,45,50,55",
                 timezone="Asia/Kolkata",
             ),
-            id="active_futures_5m",
-            name="Active Futures 5m quotes",
+            id="active_futures_ltp",
+            name="Active Futures LTP quotes (5m)",
             replace_existing=True,
             max_instances=1,
             coalesce=True,
@@ -143,7 +144,8 @@ def start_active_futures_scheduler() -> None:
         _started = True
         threading.Thread(target=_startup_fill, daemon=True, name="active_futures_startup").start()
         logger.info(
-            "active_futures scheduler started (09:00 reset + 5m 09:15–15:30 IST + 15:35 close)"
+            "active_futures scheduler started "
+            "(09:00 reset + LTP 5m 09:15–15:30 IST; 15m streak/RVOL on bar close + 15:35 close)"
         )
 
 

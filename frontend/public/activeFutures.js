@@ -1,8 +1,37 @@
 (function () {
   "use strict";
 
-  var POLL_MS = 30000;
-  var TOP_N = 10;
+  /**
+   * Tunable Active Futures display / ranking thresholds.
+   * Backend RVOL math uses the same glow floor conceptually (120%).
+   */
+  var AF_CONFIG = {
+    POLL_MS: 30000,
+    TOP_N: 10,
+    GAINER_MIN: 1,
+    LOSER_MAX: -1,
+    RVOL: {
+      /** Display icons */
+      hot: 200,
+      elevated: 150,
+      warn: 100,
+      /** Yellow row glow requires RVOL strictly above this */
+      glow: 120,
+    },
+    SORT: {
+      pctCap: 5,
+      pctPts: 30,
+      starPts: 20,
+      trendPts: 20,
+      rvolCap: 300,
+      rvolPts: 20,
+      streakCap: 6,
+      streakPts: 10,
+    },
+  };
+
+  var POLL_MS = AF_CONFIG.POLL_MS;
+  var TOP_N = AF_CONFIG.TOP_N;
   var OPENALGO_MODAL_SRC = "./openalgo-chart/openalgo-chart-modal.js?v=5";
   var lastGood = null;
   var pollTimer = null;
@@ -51,6 +80,15 @@
     return n.toFixed(2);
   }
 
+  function formatVolume(v) {
+    var n = Number(v);
+    if (!isFinite(n) || n < 0) return "—";
+    if (n >= 1e7) return (n / 1e7).toFixed(2) + " Cr";
+    if (n >= 1e5) return (n / 1e5).toFixed(2) + " L";
+    if (n >= 1e3) return (n / 1e3).toFixed(1) + " K";
+    return String(Math.round(n));
+  }
+
   function trendHtml(trend) {
     if (trend === "up") {
       return '<span class="af-trend af-trend-up" title="Daily uptrend">▲</span>';
@@ -62,33 +100,150 @@
   }
 
   function starHtml(star) {
-    if (star === "green") return '<span class="af-star af-star-green" title="Top sector">★</span>';
-    if (star === "red") return '<span class="af-star af-star-red" title="Weak sector">★</span>';
+    if (star === "green") return '<span class="af-star af-star-green" title="Top gainer sector">★</span>';
+    if (star === "red") return '<span class="af-star af-star-red" title="Top loser sector">★</span>';
     return "";
   }
 
   function candleRunHtml(r) {
     var label = (r && r.candle_run_label) || "";
     if (!label) {
-      return '<span class="af-run af-run-empty" title="No clear 5m run">—</span>';
+      return '<span class="af-run af-run-empty" title="No clear 15m run">—</span>';
     }
     var title =
       r.candle_run_color === "green"
-        ? "Continuous green 5m candles"
+        ? "Continuous green 15m candles"
         : r.candle_run_color === "red"
-          ? "Continuous red 5m candles"
-          : "Continuous 5m candles";
+          ? "Continuous red 15m candles"
+          : "Continuous 15m candles";
     return '<span class="af-run" title="' + escapeHtml(title) + '">' + escapeHtml(label) + "</span>";
   }
 
-  function rowHtml(r) {
+  function rvolIcon(pct) {
+    var cfg = AF_CONFIG.RVOL;
+    if (pct > cfg.hot) return "🔥";
+    if (pct >= cfg.elevated) return "⬆";
+    if (pct >= cfg.warn) return "⚠️";
+    return "❌";
+  }
+
+  function rvolHtml(r) {
+    var raw = r && r.rvol;
+    var n = raw == null || raw === "" ? NaN : Number(raw);
+    if (!isFinite(n)) {
+      return '<span class="af-rvol af-rvol-empty" title="RVOL unavailable">—</span>';
+    }
+    var tip =
+      "RVOL " +
+      n.toFixed(0) +
+      "% · day cum volume " +
+      formatVolume(r.day_volume) +
+      (r.rvol_tod ? " · slot " + r.rvol_tod : "") +
+      (r.rvol_days ? " · " + r.rvol_days + "d avg" : "");
+    return (
+      '<span class="af-rvol" title="' +
+      escapeAttr(tip) +
+      '">' +
+      rvolIcon(n) +
+      " " +
+      Math.round(n) +
+      "%</span>"
+    );
+  }
+
+  function weightedSortScore(row, panel) {
+    var cfg = AF_CONFIG.SORT;
+    var pct = Number(row && row.pct_change);
+    if (!isFinite(pct)) pct = 0;
+    var mag = Math.abs(pct);
+    var fPct = cfg.pctCap ? (Math.min(mag, cfg.pctCap) / cfg.pctCap) * cfg.pctPts : 0;
+
+    var star = row && row.sector_star;
+    var wantStar = panel === "gain" ? "green" : "red";
+    var fStar = star === wantStar ? cfg.starPts : 0;
+
+    var trend = (row && row.trend) || "";
+    var wantTrend = panel === "gain" ? "up" : "down";
+    var fTrend = trend === wantTrend ? cfg.trendPts : 0;
+
+    var rvol = row && row.rvol != null && row.rvol !== "" ? Number(row.rvol) : 0;
+    if (!isFinite(rvol) || rvol < 0) rvol = 0;
+    var fRvol = cfg.rvolCap ? (Math.min(rvol, cfg.rvolCap) / cfg.rvolCap) * cfg.rvolPts : 0;
+
+    var streak = Number(row && row.candle_run_count);
+    if (!isFinite(streak) || streak < 0) streak = 0;
+    var wantColor = panel === "gain" ? "green" : "red";
+    if ((row && row.candle_run_color) !== wantColor) streak = 0;
+    var fStreak = cfg.streakCap
+      ? (Math.min(streak, cfg.streakCap) / cfg.streakCap) * cfg.streakPts
+      : 0;
+
+    var total = fPct + fStar + fTrend + fRvol + fStreak;
+    return {
+      score: total,
+      pct: fPct,
+      star: fStar,
+      trend: fTrend,
+      rvol: fRvol,
+      streak: fStreak,
+      pct_change: pct,
+    };
+  }
+
+  function scoreTooltip(row, panel) {
+    var sc = weightedSortScore(row, panel);
+    return (
+      "Score " +
+      sc.score.toFixed(1) +
+      " · %chg " +
+      sc.pct.toFixed(1) +
+      " · star " +
+      sc.star.toFixed(0) +
+      " · trend " +
+      sc.trend.toFixed(0) +
+      " · RVOL " +
+      sc.rvol.toFixed(1) +
+      " · streak " +
+      sc.streak.toFixed(1)
+    );
+  }
+
+  function compareWeighted(a, b, panel) {
+    var sa = weightedSortScore(a, panel).score;
+    var sb = weightedSortScore(b, panel).score;
+    if (sb !== sa) return sb - sa;
+    var pa = Math.abs(Number(a.pct_change) || 0);
+    var pb = Math.abs(Number(b.pct_change) || 0);
+    if (pb !== pa) return pb - pa;
+    return String(a.symbol || "").localeCompare(String(b.symbol || ""));
+  }
+
+  function qualifiesGlow(row, panel) {
+    var rvol = row && row.rvol != null && row.rvol !== "" ? Number(row.rvol) : NaN;
+    if (!isFinite(rvol) || !(rvol > AF_CONFIG.RVOL.glow)) return false;
+    if (panel === "gain") {
+      return row.trend === "up" && row.sector_star === "green";
+    }
+    if (panel === "lose") {
+      return row.trend === "down" && row.sector_star === "red";
+    }
+    return false;
+  }
+
+  function rowHtml(r, panel) {
     var pct = Number(r.pct_change);
     var sym = escapeHtml(r.symbol || "");
     var futSym = escapeAttr(r.future_symbol || "");
     var ik = escapeAttr(r.instrument_key || "");
+    var glow = qualifiesGlow(r, panel);
+    var tip = escapeAttr(scoreTooltip(r, panel));
     return (
-      "<tr>" +
-      "<td><button type=\"button\" class=\"af-sym\" data-symbol=\"" +
+      '<tr class="' +
+      (glow ? "af-row-glow" : "") +
+      '">' +
+      "<td><button type=\"button\" class=\"af-sym\" title=\"" +
+      tip +
+      "\" data-symbol=\"" +
       sym +
       "\" data-future-symbol=\"" +
       futSym +
@@ -114,6 +269,9 @@
       "</td>" +
       '<td class="ctr">' +
       candleRunHtml(r) +
+      "</td>" +
+      '<td class="ctr">' +
+      rvolHtml(r) +
       "</td>" +
       "</tr>"
     );
@@ -161,7 +319,11 @@
     var countEl = $(isGain ? "afGainCount" : "afLoseCount");
     countEl.textContent = String(list.length);
     var slice = visibleSlice(list, expanded[panel]);
-    body.innerHTML = slice.map(rowHtml).join("");
+    body.innerHTML = slice
+      .map(function (r) {
+        return rowHtml(r, panel);
+      })
+      .join("");
     empty.hidden = list.length > 0;
     syncPanelControls(panel, list.length);
   }
@@ -170,24 +332,30 @@
     var rows = (data && data.rows) || [];
     var gainers;
     var losers;
+    var gMin = AF_CONFIG.GAINER_MIN;
+    var lMax = AF_CONFIG.LOSER_MAX;
     if (rows.length) {
       gainers = rows
         .filter(function (r) {
-          return Number(r.pct_change) > 1;
+          return Number(r.pct_change) > gMin;
         })
         .sort(function (a, b) {
-          return Number(b.pct_change) - Number(a.pct_change);
+          return compareWeighted(a, b, "gain");
         });
       losers = rows
         .filter(function (r) {
-          return Number(r.pct_change) < -1;
+          return Number(r.pct_change) < lMax;
         })
         .sort(function (a, b) {
-          return Number(a.pct_change) - Number(b.pct_change);
+          return compareWeighted(a, b, "lose");
         });
     } else {
-      gainers = (data && data.gainers) || [];
-      losers = (data && data.losers) || [];
+      gainers = ((data && data.gainers) || []).slice().sort(function (a, b) {
+        return compareWeighted(a, b, "gain");
+      });
+      losers = ((data && data.losers) || []).slice().sort(function (a, b) {
+        return compareWeighted(a, b, "lose");
+      });
     }
     cachedLists.gain = gainers;
     cachedLists.lose = losers;
@@ -277,7 +445,7 @@
           instrumentType: "FUT",
           instrumentKey: instrumentKey,
           displaySymbol: futureSymbol || symbol + " FUT",
-          timeframe: "5m",
+          timeframe: "15m",
           persistKey: false,
         });
       })
@@ -296,6 +464,17 @@
     ev.preventDefault();
     openChartFromButton(btn);
   }
+
+  // Expose for unit tests / console debugging
+  window.AF_CONFIG = AF_CONFIG;
+  window.__afTest = {
+    weightedSortScore: weightedSortScore,
+    compareWeighted: compareWeighted,
+    qualifiesGlow: qualifiesGlow,
+    rvolIcon: rvolIcon,
+    rvolHtml: rvolHtml,
+    formatVolume: formatVolume,
+  };
 
   document.addEventListener("DOMContentLoaded", function () {
     $("afRefresh").addEventListener("click", function () {
