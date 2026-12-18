@@ -73,6 +73,17 @@ test("rvolHtml handles missing volume without throwing", () => {
   assert.doesNotThrow(() => t.rvolHtml({ rvol: null, day_volume: null }));
   assert.match(t.rvolHtml({}), /—|-/);
   assert.match(t.rvolHtml({ rvol: 250, day_volume: 1e6 }), /🔥/);
+  assert.match(
+    t.rvolHtml({
+      rvol: 55,
+      day_volume: 4.55e6,
+      rvol_slot_volume: 222250,
+      rvol_avg_volume: 401320,
+      rvol_tod: "14:45",
+      rvol_days: 10,
+    }),
+    /vol .* \/ avg /
+  );
   assert.equal(t.rvolIcon(250), "🔥");
   assert.equal(t.rvolIcon(175), "⬆");
   assert.equal(t.rvolIcon(120), "⚠️");

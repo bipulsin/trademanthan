@@ -66,10 +66,16 @@ def _now_ist(now: Optional[datetime] = None) -> datetime:
 
 
 def _bucket_key(now: datetime) -> str:
-    """15-minute wall-clock bucket for cache invalidation when a new bar completes."""
+    """
+    Cache invalidation key.
+
+    Floors to 5 minutes so forming-bar RVOL refreshes on each AF LTP cycle
+    (scheduler is ~5m). A 15m key would freeze partial-slot volume for the
+    whole candle and diverge from TradingView.
+    """
     t = _now_ist(now)
-    floored = floor_15m_ist(t)
-    return floored.strftime("%Y-%m-%d %H:%M")
+    minute = (t.minute // 5) * 5
+    return t.strftime("%Y-%m-%d %H:") + f"{minute:02d}"
 
 
 def _forming_bar_start(now: datetime) -> datetime:
@@ -99,19 +105,30 @@ def _normalize_bars(raw: Optional[List[Dict[str, Any]]]) -> List[Dict[str, Any]]
     return out
 
 
-def completed_session_15m(
+def session_15m_bars(
     candles: Sequence[Dict[str, Any]],
     *,
     session: date,
     now: Optional[datetime] = None,
+    include_forming: bool = False,
 ) -> List[Dict[str, Any]]:
     """
-    Oldest-first completed 15m bars for the session day.
-    Drops the currently forming bar (timestamp == floor_15m(now)).
+    Oldest-first 15m bars for the session day.
+
+    When ``include_forming`` is False (streak), drops the currently forming bar
+    (timestamp == floor_15m(now)).
+
+    When True (RVOL / day cum volume), keeps the in-progress bar so numerator
+    matches TradingView: current-slot volume / same-TOD 10d average.
+    After the last session slot completes (or outside hours), both modes yield
+    the same last completed bar.
     """
     t = _now_ist(now)
     cut = _forming_bar_start(t)
     session_open = IST.localize(datetime.combine(session, dt_time(9, 15)))
+    # Last NSE equity FUT 15m slot starts 15:15; after close always include it.
+    session_last_slot = IST.localize(datetime.combine(session, dt_time(15, 15)))
+    after_close = t >= IST.localize(datetime.combine(session, dt_time(15, 30)))
     out: List[Dict[str, Any]] = []
     for c in candles:
         ts = c.get("timestamp")
@@ -125,10 +142,29 @@ def completed_session_15m(
             continue
         if ts < session_open:
             continue
-        if ts >= cut:
+        if ts > session_last_slot:
             continue
+        if include_forming or after_close:
+            # Keep forming bar (ts == cut); drop only future slots.
+            if ts > cut and not after_close:
+                continue
+        else:
+            if ts >= cut:
+                continue
         out.append({**c, "timestamp": ts})
     return out
+
+
+def completed_session_15m(
+    candles: Sequence[Dict[str, Any]],
+    *,
+    session: date,
+    now: Optional[datetime] = None,
+) -> List[Dict[str, Any]]:
+    """Oldest-first completed 15m bars (drops currently forming bar)."""
+    return session_15m_bars(
+        candles, session=session, now=now, include_forming=False
+    )
 
 
 # Back-compat alias used by older tests / imports
@@ -224,14 +260,20 @@ def _empty_metrics() -> Dict[str, Any]:
 
 
 def _metrics_from_bars(
-    bars15: Sequence[Dict[str, Any]],
+    streak_bars: Sequence[Dict[str, Any]],
+    rvol_bars: Sequence[Dict[str, Any]],
     *,
     session: date,
     tod_pack: Dict[str, Any],
+    instrument_key: str = "",
 ) -> Dict[str, Any]:
-    run = continuous_last_candle_run(bars15)
+    """
+    Streak from completed bars only; RVOL + day cum from bars that include the
+    forming slot (TradingView TWCTO_RVol alignment).
+    """
+    run = continuous_last_candle_run(streak_bars)
     day_vol = 0.0
-    for c in bars15:
+    for c in rvol_bars:
         try:
             day_vol += float(c.get("volume") or 0)
         except (TypeError, ValueError):
@@ -241,8 +283,8 @@ def _metrics_from_bars(
     slot_vol = None
     avg_vol = None
     tod = None
-    if bars15:
-        last = bars15[-1]
+    if rvol_bars:
+        last = rvol_bars[-1]
         tod = tod_hhmm(last["timestamp"])
         try:
             slot_vol = float(last.get("volume") or 0)
@@ -254,6 +296,19 @@ def _metrics_from_bars(
         rvol_days = int(counts.get(tod) or 0)
         if avg_vol is not None and slot_vol is not None:
             rvol = compute_slot_rvol(slot_vol, avg_vol)
+    logger.debug(
+        "active_futures rvol ik=%s session=%s tod=%s slot_vol=%s avg_vol=%s "
+        "days=%s rvol=%s streak_bars=%s rvol_bars=%s",
+        instrument_key,
+        session.isoformat() if hasattr(session, "isoformat") else session,
+        tod,
+        slot_vol,
+        avg_vol,
+        rvol_days,
+        None if rvol is None else round(float(rvol), 1),
+        len(streak_bars),
+        len(rvol_bars),
+    )
     return {
         "color": run.get("color"),
         "count": int(run.get("count") or 0),
@@ -262,7 +317,7 @@ def _metrics_from_bars(
         "rvol_days": rvol_days,
         "rvol_slot_volume": slot_vol,
         "rvol_avg_volume": None if avg_vol is None else float(avg_vol),
-        "day_volume": round(day_vol, 2) if bars15 else None,
+        "day_volume": round(day_vol, 2) if rvol_bars else None,
         "rvol_tod": tod,
     }
 
@@ -322,15 +377,24 @@ def resolve_candle_run(
             return hit
 
     tod_pack, long_bars, fetched_long = _ensure_tod_pack(ik, session=session, max_wait=max_wait)
-    # Prefer a short refresh for the latest completed bar when TOD cache already exists.
+    # Prefer a short refresh for the latest (forming) bar when TOD cache already exists.
     if fetched_long:
         bars_src = long_bars
     else:
         short = _fetch_15m(ik, days_back=_STREAK_DAYS_BACK, max_wait=max_wait)
         bars_src = short if short else long_bars
 
-    bars = completed_session_15m(bars_src, session=session, now=t)
-    metrics = _metrics_from_bars(bars, session=session, tod_pack=tod_pack)
+    streak_bars = completed_session_15m(bars_src, session=session, now=t)
+    rvol_bars = session_15m_bars(
+        bars_src, session=session, now=t, include_forming=True
+    )
+    metrics = _metrics_from_bars(
+        streak_bars,
+        rvol_bars,
+        session=session,
+        tod_pack=tod_pack,
+        instrument_key=ik,
+    )
     _mem[cache_key] = metrics
     return metrics
 
@@ -412,6 +476,20 @@ def enrich_rows_with_candle_runs(
                 },
             )
             apply_rvol(row, metrics)
+            sym = str(row.get("symbol") or "").upper()
+            if sym == "RBLBANK" and metrics:
+                logger.info(
+                    "active_futures rvol debug symbol=%s ik=%s tod=%s slot_vol=%s "
+                    "avg_vol=%s days=%s rvol=%s day_vol=%s",
+                    sym,
+                    ik,
+                    metrics.get("rvol_tod"),
+                    metrics.get("rvol_slot_volume"),
+                    metrics.get("rvol_avg_volume"),
+                    metrics.get("rvol_days"),
+                    metrics.get("rvol"),
+                    metrics.get("day_volume"),
+                )
     except Exception:
         logger.warning("active_futures candle-run enrich failed", exc_info=True)
         return fetched

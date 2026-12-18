@@ -42,6 +42,9 @@ from backend.services.active_futures.job import (
 from backend.services.active_futures.streak import (
     completed_session_15m,
     enrich_rows_with_candle_runs,
+    session_15m_bars,
+    _bucket_key,
+    _metrics_from_bars,
 )
 from backend.services.lunchedge.calendar_util import previous_trading_day
 
@@ -449,6 +452,63 @@ def test_completed_session_15m_drops_forming_bar():
     done = completed_session_15m(bars, session=session, now=now)
     assert len(done) == 4
     assert done[-1]["timestamp"].hour == 10 and done[-1]["timestamp"].minute == 0
+
+
+def test_session_15m_include_forming_for_rvol():
+    """RVOL uses forming slot; streak still drops it (TV TWCTO_RVol alignment)."""
+    IST = pytz.timezone("Asia/Kolkata")
+    session = date(2026, 12, 18)
+    bars = []
+    for h, m, vol in [
+        (14, 15, 300.0),
+        (14, 30, 610.0),  # completed prior slot (would yield ~152% if misused)
+        (14, 45, 222.25),  # forming — TV numerator
+    ]:
+        ts = IST.localize(datetime(2026, 12, 18, h, m, 0))
+        bars.append(
+            {
+                "timestamp": ts,
+                "open": 100.0,
+                "high": 101.0,
+                "low": 99.0,
+                "close": 100.5,
+                "volume": vol,
+            }
+        )
+    now = IST.localize(datetime(2026, 12, 18, 14, 58, 0))
+    streak = completed_session_15m(bars, session=session, now=now)
+    rvol_bars = session_15m_bars(bars, session=session, now=now, include_forming=True)
+    assert len(streak) == 2
+    assert streak[-1]["timestamp"].minute == 30
+    assert len(rvol_bars) == 3
+    assert rvol_bars[-1]["timestamp"].minute == 45
+    assert rvol_bars[-1]["volume"] == 222.25
+
+    # Same-TOD 10d avg ≈ 401.32 → RVOL ≈ 55% (not prior-slot 152%)
+    tod_pack = {
+        "averages": {"14:30": 400.0, "14:45": 401.32},
+        "counts": {"14:30": 10, "14:45": 10},
+    }
+    metrics = _metrics_from_bars(
+        streak, rvol_bars, session=session, tod_pack=tod_pack, instrument_key="NSE_FO|RBL"
+    )
+    assert metrics["rvol_tod"] == "14:45"
+    assert abs(metrics["rvol_slot_volume"] - 222.25) < 1e-9
+    assert abs(metrics["rvol_avg_volume"] - 401.32) < 1e-9
+    assert abs(metrics["rvol"] - (222.25 / 401.32) * 100.0) < 0.05
+    # Wrong prior-slot math that produced ~152% on the live bug
+    wrong = compute_slot_rvol(610.0, 400.0)
+    assert wrong is not None and wrong > 140
+
+
+def test_rvol_cache_bucket_is_5m_not_15m():
+    IST = pytz.timezone("Asia/Kolkata")
+    a = _bucket_key(IST.localize(datetime(2026, 12, 18, 14, 51, 0)))
+    b = _bucket_key(IST.localize(datetime(2026, 12, 18, 14, 54, 0)))
+    c = _bucket_key(IST.localize(datetime(2026, 12, 18, 14, 56, 0)))
+    assert a == b == "2026-12-18 14:50"
+    assert c == "2026-12-18 14:55"
+    assert a != c
 
 
 def test_resample_5m_to_15m_session_aligned():

@@ -1,32 +1,52 @@
-/* Active Futures — charcoal / grey visual language (aligned with multiLegOptions / stockOptions) */
+/* Active Futures — charcoal / green-black (aligned with stockOptions / multiLegOptions).
+ * Must override theme.css navy slate (!important background) for body.theme-page. */
 body.af-page,
 body.af-page[data-theme="dark"],
 body.af-page.theme-page {
-    --bg0: #0c1014;
-    --bg1: #141a20;
-    --bg2: #1c242c;
-    --line: rgba(170, 185, 200, 0.14);
-    --text: #e6ebf0;
-    --muted: #8b97a5;
+    --bg0: #0c1210;
+    --bg1: #121a17;
+    --bg2: #1a2621;
+    --line: rgba(180, 210, 190, 0.14);
+    --text: #e7f0ea;
+    --muted: #8fa398;
     --accent: #3dba7a;
     --accent-dim: #2a8f5c;
     --danger: #e06b6b;
     --warn: #d4a017;
     --glow: #f0c84a;
-    --card: rgba(20, 26, 32, 0.94);
+    --card: rgba(22, 34, 29, 0.92);
+    --card-inner: #121a17;
     --font-display: "Syne", sans-serif;
     --font-body: "DM Sans", sans-serif;
     --font-mono: "IBM Plex Mono", monospace;
+
+    --theme-bg: transparent;
+    --theme-card: var(--card);
+    --theme-card-alt: var(--card-inner);
+    --theme-border: var(--line);
+    --theme-text: var(--text);
+    --theme-muted: var(--muted);
+    --theme-accent: var(--accent);
+    --theme-accent-hover: #4fd48c;
+    --theme-success: var(--accent);
+    --theme-danger: var(--danger);
+
     margin: 0;
     min-height: 100%;
-    color: var(--text);
+    color: var(--theme-text) !important;
     font-family: var(--font-body);
-    background-color: var(--bg0);
+    background-color: var(--bg0) !important;
     background-image:
-        repeating-linear-gradient(-18deg, transparent, transparent 12px, rgba(140, 155, 170, 0.04) 12px, rgba(140, 155, 170, 0.04) 13px),
-        radial-gradient(1100px 520px at 8% -8%, rgba(61, 186, 122, 0.1), transparent 58%),
-        radial-gradient(900px 480px at 92% 0%, rgba(120, 140, 160, 0.08), transparent 55%),
-        linear-gradient(180deg, #10161c 0%, #0c1014 42%, #0a0e12 100%);
+        repeating-linear-gradient(
+            -18deg,
+            transparent,
+            transparent 12px,
+            rgba(143, 163, 152, 0.045) 12px,
+            rgba(143, 163, 152, 0.045) 13px
+        ),
+        radial-gradient(1200px 600px at 10% -10%, rgba(61, 186, 122, 0.16), transparent 60%),
+        radial-gradient(900px 500px at 100% 0%, rgba(40, 90, 70, 0.25), transparent 55%),
+        linear-gradient(180deg, #0e1613 0%, #0c1210 40%, #0a100e 100%) !important;
 }
 
 .af-wrap {
@@ -191,7 +211,7 @@ body.af-page.theme-page {
 .af-trend { font-size: 14px; }
 .af-trend-up { color: #3dba7a; }
 .af-trend-down { color: #e06b6b; }
-.af-trend-flat { color: #8b97a5; }
+.af-trend-flat { color: #8fa398; }
 
 .af-empty {
     margin: 12px 4px 8px;
@@ -205,18 +225,18 @@ body.af-page.theme-page {
     border: none;
     padding: 0;
     margin: 0;
-    color: #9db7c9;
+    color: #86efac;
     font: inherit;
     font-weight: 600;
     cursor: pointer;
     text-decoration: underline;
-    text-decoration-color: rgba(157, 183, 201, 0.35);
+    text-decoration-color: rgba(134, 239, 172, 0.35);
     text-underline-offset: 2px;
 }
 
 .af-sym:hover,
 .af-sym:focus-visible {
-    color: #c5d8e6;
+    color: #b8f5d0;
     text-decoration-color: var(--accent);
     outline: none;
 }

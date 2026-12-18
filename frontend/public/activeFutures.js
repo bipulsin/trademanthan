@@ -138,6 +138,12 @@
       n.toFixed(0) +
       "% · day cum volume " +
       formatVolume(r.day_volume) +
+      (r.rvol_slot_volume != null
+        ? " · vol " + formatVolume(r.rvol_slot_volume)
+        : "") +
+      (r.rvol_avg_volume != null
+        ? " / avg " + formatVolume(r.rvol_avg_volume)
+        : "") +
       (r.rvol_tod ? " · slot " + r.rvol_tod : "") +
       (r.rvol_days ? " · " + r.rvol_days + "d avg" : "");
     return (
