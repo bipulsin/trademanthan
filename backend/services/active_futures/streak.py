@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import logging
 import time
+from contextlib import contextmanager
 from datetime import date, datetime, time as dt_time
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Any, Dict, Iterable, Iterator, List, Optional, Sequence, Tuple
 
 import pytz
 
@@ -15,10 +16,30 @@ from backend.services.upstox_service import _parse_ts_to_aware_ist, upstox_servi
 logger = logging.getLogger(__name__)
 
 IST = pytz.timezone("Asia/Kolkata")
-_SLEEP_SEC = 0.1
+_SLEEP_SEC = 0.05
 _DAYS_BACK = 2
+# Hard caps so enrich never blocks the AF job lock under Upstox RL pressure.
+_ENRICH_BUDGET_SEC = 20.0
+_MAX_NETWORK_FETCHES = 30
+_PER_FETCH_MAX_WAIT = 2.5
 # Cache: (instrument_key, bucket_hhmm) → run dict
 _mem: Dict[Tuple[str, str], Dict[str, Any]] = {}
+
+
+@contextmanager
+def _short_candle_slot_wait(seconds: float) -> Iterator[None]:
+    """Bound candle RL acquire wait for AF enrich without using scheduled 300s budget."""
+    from backend.services import upstox_rate_limiter as rl
+
+    prev: Optional[float]
+    with rl._max_wait_override_lock:
+        prev = rl._max_wait_override
+        rl._max_wait_override = float(seconds)
+    try:
+        yield
+    finally:
+        with rl._max_wait_override_lock:
+            rl._max_wait_override = prev
 
 
 def _now_ist(now: Optional[datetime] = None) -> datetime:
@@ -96,13 +117,16 @@ def completed_session_5m(
     return out
 
 
-def _fetch_5m(instrument_key: str) -> List[Dict[str, Any]]:
+def _fetch_5m(
+    instrument_key: str,
+    *,
+    max_wait: float = _PER_FETCH_MAX_WAIT,
+) -> List[Dict[str, Any]]:
+    """Fetch 5m candles with a short RL wait — never use scheduled 300s max_wait."""
     if not instrument_key or not upstox_service:
         return []
     try:
-        from backend.services.upstox_rate_limiter import scheduled_candle_worker
-
-        with scheduled_candle_worker():
+        with _short_candle_slot_wait(max_wait):
             raw = upstox_service.get_historical_candles_by_instrument_key(
                 instrument_key,
                 interval="minutes/5",
@@ -120,6 +144,7 @@ def resolve_candle_run(
     session: date,
     now: Optional[datetime] = None,
     force: bool = False,
+    max_wait: float = _PER_FETCH_MAX_WAIT,
 ) -> Dict[str, Any]:
     """Return continuous_last_candle_run result for one futures key (cached per 5m bucket)."""
     empty = continuous_last_candle_run([])
@@ -132,7 +157,11 @@ def resolve_candle_run(
         hit = _mem.get(cache_key)
         if hit is not None:
             return hit
-    bars = completed_session_5m(_fetch_5m(ik), session=session, now=t)
+    bars = completed_session_5m(
+        _fetch_5m(ik, max_wait=max_wait),
+        session=session,
+        now=t,
+    )
     run = continuous_last_candle_run(bars)
     _mem[cache_key] = run
     return run
@@ -143,14 +172,18 @@ def enrich_rows_with_candle_runs(
     *,
     session: date,
     now: Optional[datetime] = None,
+    budget_sec: float = _ENRICH_BUDGET_SEC,
+    max_fetches: int = _MAX_NETWORK_FETCHES,
 ) -> int:
     """
     Attach candle_run_* to each row that has an instrument_key.
-    Dedupes fetches by instrument_key. Returns number of network fetches attempted.
+
+    Best-effort: hard wall-clock budget and fetch cap so Upstox RL never blocks
+    the AF publish path. Dedupes by instrument_key. Returns network fetches attempted.
+    Never raises.
     """
     t = _now_ist(now)
     material = list(rows)
-    # Preserve order; unique keys
     keys: List[str] = []
     seen = set()
     for row in material:
@@ -161,18 +194,67 @@ def enrich_rows_with_candle_runs(
         keys.append(ik)
 
     fetched = 0
+    skipped = 0
+    timed_out = False
     by_key: Dict[str, Dict[str, Any]] = {}
-    for ik in keys:
-        cache_key = (ik, _bucket_key(t))
-        if cache_key in _mem:
-            by_key[ik] = _mem[cache_key]
-            continue
-        run = resolve_candle_run(ik, session=session, now=t)
-        by_key[ik] = run
-        fetched += 1
-        time.sleep(_SLEEP_SEC)
+    started = time.monotonic()
+    deadline = started + max(0.5, float(budget_sec))
+    fetch_cap = max(0, int(max_fetches))
 
-    for row in material:
-        ik = str(row.get("instrument_key") or "").strip()
-        apply_candle_run(row, by_key.get(ik) if ik else None)
+    try:
+        for ik in keys:
+            cache_key = (ik, _bucket_key(t))
+            if cache_key in _mem:
+                by_key[ik] = _mem[cache_key]
+                continue
+            if time.monotonic() >= deadline:
+                timed_out = True
+                skipped += 1
+                by_key[ik] = continuous_last_candle_run([])
+                continue
+            if fetched >= fetch_cap:
+                skipped += 1
+                by_key[ik] = continuous_last_candle_run([])
+                continue
+            try:
+                run = resolve_candle_run(ik, session=session, now=t)
+            except Exception:
+                logger.debug(
+                    "active_futures candle-run resolve failed %s",
+                    ik,
+                    exc_info=True,
+                )
+                run = continuous_last_candle_run([])
+            by_key[ik] = run
+            fetched += 1
+            if time.monotonic() >= deadline:
+                timed_out = True
+            elif _SLEEP_SEC > 0:
+                time.sleep(_SLEEP_SEC)
+
+        for row in material:
+            ik = str(row.get("instrument_key") or "").strip()
+            apply_candle_run(row, by_key.get(ik) if ik else None)
+    except Exception:
+        logger.warning("active_futures candle-run enrich failed", exc_info=True)
+        return fetched
+
+    elapsed = time.monotonic() - started
+    if timed_out or skipped:
+        logger.info(
+            "active_futures candle-run enrich partial keys=%s fetches=%s skipped=%s "
+            "timed_out=%s budget=%.1fs elapsed≈%.1fs",
+            len(keys),
+            fetched,
+            skipped,
+            timed_out,
+            budget_sec,
+            elapsed,
+        )
+    else:
+        logger.info(
+            "active_futures candle-run enrich ok keys=%s fetches=%s",
+            len(keys),
+            fetched,
+        )
     return fetched

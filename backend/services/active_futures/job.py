@@ -309,23 +309,14 @@ def refresh_snapshot(
             raise RuntimeError("all symbols skipped (missing or zero open)")
 
         packed = attach_gainers_losers(rows)
-        # 5m continuous runs only for visible movers (±1%) to avoid rate-limit storms.
-        try:
-            from backend.services.active_futures.streak import enrich_rows_with_candle_runs
-
-            movers = list(packed["gainers"]) + list(packed["losers"])
-            streak_fetches = enrich_rows_with_candle_runs(movers, session=as_of, now=t)
-        except Exception:
-            logger.exception("active_futures candle-run enrich failed")
-            streak_fetches = 0
-
+        # Publish quotes/% first — never wait on 5m candle enrich (Upstox RL).
         payload = {
             "ok": True,
             "reason": reason,
             "universe_count": len(universe),
             "quoted_count": len(rows),
             "skipped_count": skipped,
-            "streak_fetches": streak_fetches,
+            "streak_fetches": 0,
             "rows": packed["rows"],
             "gainers": packed["gainers"],
             "losers": packed["losers"],
@@ -369,6 +360,24 @@ def refresh_snapshot(
             payload["loser_count"],
             skipped,
         )
+
+        # Best-effort streak enrich AFTER publish. Hard timeout / skip-on-error
+        # inside enrich; never let failure or RL block the next 5m tick.
+        try:
+            from backend.services.active_futures.streak import enrich_rows_with_candle_runs
+
+            movers = list(packed["gainers"]) + list(packed["losers"])
+            streak_fetches = enrich_rows_with_candle_runs(movers, session=as_of, now=t)
+            payload["streak_fetches"] = streak_fetches
+            dbp.save_snapshot(payload, session_date=as_of, stale=False, last_error=None)
+            _mem_snapshot = payload
+        except Exception:
+            logger.warning(
+                "active_futures candle-run enrich skipped after publish reason=%s",
+                reason,
+                exc_info=True,
+            )
+
         return _public_payload(payload, now=t)
     except Exception as exc:
         logger.exception("active_futures refresh failed reason=%s", reason)

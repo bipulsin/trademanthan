@@ -32,7 +32,10 @@ from backend.services.active_futures.job import (
     session_date_for,
     shows_today_session,
 )
-from backend.services.active_futures.streak import completed_session_5m
+from backend.services.active_futures.streak import (
+    completed_session_5m,
+    enrich_rows_with_candle_runs,
+)
 from backend.services.lunchedge.calendar_util import previous_trading_day
 
 
@@ -483,3 +486,117 @@ def test_session_date_friday_0200_is_thursday():
     now = _af_ist(2026, 12, 18, 2, 0)
     assert shows_today_session(now) is False
     assert session_date_for(now) == date(2026, 12, 17)
+
+
+def test_enrich_respects_budget_and_never_raises(monkeypatch):
+    """Under slow candle fetches, enrich stops within budget and still applies rows."""
+    import backend.services.active_futures.streak as streak_mod
+
+    streak_mod._mem.clear()
+    calls = []
+
+    def slow_fetch(instrument_key, *, max_wait=2.5):
+        calls.append(instrument_key)
+        import time as _time
+
+        _time.sleep(0.12)
+        return []
+
+    monkeypatch.setattr(streak_mod, "_fetch_5m", slow_fetch)
+    monkeypatch.setattr(streak_mod, "_SLEEP_SEC", 0.0)
+
+    rows = [
+        {"symbol": f"S{i}", "instrument_key": f"NSE_FO|K{i}", "pct_change": 2.0}
+        for i in range(20)
+    ]
+    session = date(2026, 12, 18)
+    now = _af_ist(2026, 12, 18, 10, 0)
+    fetched = enrich_rows_with_candle_runs(
+        rows, session=session, now=now, budget_sec=0.35, max_fetches=50
+    )
+    assert fetched < 20
+    assert len(calls) == fetched
+    for r in rows:
+        assert "candle_run_count" in r
+        assert r.get("candle_run_label") is None or isinstance(r["candle_run_label"], str)
+
+
+def test_enrich_max_fetches_cap(monkeypatch):
+    import backend.services.active_futures.streak as streak_mod
+
+    streak_mod._mem.clear()
+
+    def instant_fetch(instrument_key, *, max_wait=2.5):
+        return []
+
+    monkeypatch.setattr(streak_mod, "_fetch_5m", instant_fetch)
+    monkeypatch.setattr(streak_mod, "_SLEEP_SEC", 0.0)
+
+    rows = [
+        {"symbol": f"S{i}", "instrument_key": f"NSE_FO|K{i}", "pct_change": -2.0}
+        for i in range(15)
+    ]
+    fetched = enrich_rows_with_candle_runs(
+        rows,
+        session=date(2026, 12, 18),
+        now=_af_ist(2026, 12, 18, 11, 0),
+        budget_sec=30.0,
+        max_fetches=5,
+    )
+    assert fetched == 5
+
+
+def test_refresh_saves_before_enrich(monkeypatch):
+    """Snapshot must be persisted even when candle enrich hangs / fails."""
+    import backend.services.active_futures.job as job_mod
+
+    saves = []
+    universe = [
+        {
+            "symbol": "AAA",
+            "sector": "IT",
+            "future_key": "NSE_FO|AAA",
+            "future_symbol": "AAA-FUT",
+        }
+    ]
+
+    monkeypatch.setattr(job_mod, "load_stock_futures_universe", lambda: universe)
+    monkeypatch.setattr(
+        job_mod,
+        "fetch_futures_quotes",
+        lambda keys: {"NSE_FO|AAA": {"ltp": 110.0, "open": 100.0}},
+    )
+    monkeypatch.setattr(
+        job_mod,
+        "ensure_trends",
+        lambda *a, **k: {"AAA": {"trend": "flat", "state": "FLAT"}},
+    )
+    monkeypatch.setattr(job_mod, "include_today_candle", lambda *a, **k: True)
+    monkeypatch.setattr(job_mod.dbp, "ensure_tables", lambda: None)
+    monkeypatch.setattr(job_mod.dbp, "load_snapshot", lambda: None)
+
+    def capture_save(payload, session_date=None, stale=False, last_error=None):
+        saves.append(dict(payload))
+
+    monkeypatch.setattr(job_mod.dbp, "save_snapshot", capture_save)
+
+    enrich_calls = []
+
+    def blocking_enrich(rows, *, session, now=None, **kwargs):
+        enrich_calls.append(len(saves))
+        raise RuntimeError("simulated Upstox RL hang / failure")
+
+    # refresh_snapshot imports from this module at call time
+    import backend.services.active_futures.streak as streak_mod
+
+    monkeypatch.setattr(streak_mod, "enrich_rows_with_candle_runs", blocking_enrich)
+
+    now = _af_ist(2026, 12, 18, 10, 5)
+    out = job_mod.refresh_snapshot(reason="test-save-first", now=now, force=True)
+    assert out.get("ok") is True
+    assert out.get("quoted_count") == 1
+    assert len(saves) >= 1
+    assert saves[0]["streak_fetches"] == 0
+    assert saves[0]["gainer_count"] == 1
+    # Enrich ran after first save
+    assert enrich_calls == [1]
