@@ -915,6 +915,80 @@ def constructed_option_key(
     return f"{segment_prefix(sym)}|{sym}{year}{month}{strike_i}{right}"
 
 
+# Journal expiry can sit one session off a holiday-shifted listed contract
+# (last Tuesday vs previous Monday). Nearby matching stays inside this window.
+_NEARBY_EXPIRY_DAYS = 3
+
+
+def instrument_key_is_numeric_token(raw: Any) -> bool:
+    suffix = str(raw or "").strip().replace(":", "|").split("|")[-1]
+    return bool(suffix) and suffix.isdigit()
+
+
+def master_key_for_quote(raw_key: Any) -> str:
+    """Map an encoded option key onto the unique monthly master token.
+
+    Upstox quotes accept numeric tokens such as NSE_FO|60322. Encoded keys
+    such as NSE_FO|NIFTY27JAN26000CE are ignored unless that same batch also
+    requested the numeric token. Weeklies share the year-month encoding, so
+    the monthly (non-weekly) row is used only when it is unique.
+    """
+    key = str(raw_key or "").strip()
+    if not key or instrument_key_is_numeric_token(key):
+        return key
+    from backend.services.stock_option_signals import expiry_date_from_instrument
+
+    want = key.replace(":", "|").replace(" ", "").upper()
+    monthly: List[str] = []
+    any_match: List[str] = []
+    for und, rows in (_option_index() or {}).items():
+        for row in rows:
+            exp = expiry_date_from_instrument(row)
+            strike = _as_float(row.get("strike_price") if row.get("strike_price") is not None else row.get("strike"))
+            right = str(row.get("instrument_type") or "").strip().upper()
+            ik = str(row.get("instrument_key") or "").strip()
+            if exp is None or strike is None or right not in OPTION_TYPES or not ik:
+                continue
+            built = constructed_option_key(und, exp, strike, right).replace(":", "|").upper()
+            if built != want:
+                continue
+            if ik not in any_match:
+                any_match.append(ik)
+            if not row.get("weekly") and ik not in monthly:
+                monthly.append(ik)
+    if len(monthly) == 1:
+        return monthly[0]
+    if len(any_match) == 1:
+        return any_match[0]
+    return key
+
+
+def quote_instrument_key(
+    instrument: Any,
+    strike: Any,
+    option_type: Any,
+    expiry: Any,
+    stored_key: Any = None,
+) -> Optional[str]:
+    """Numeric master token for live marks. Falls back to the stored key."""
+    stored = str(stored_key or "").strip() or None
+    if stored and instrument_key_is_numeric_token(stored):
+        return stored
+    exp = expiry if isinstance(expiry, date) and not isinstance(expiry, datetime) else _parse_date(expiry)
+    if instrument and strike is not None and option_type and exp is not None:
+        try:
+            resolved = resolve_option_contract(str(instrument), strike, str(option_type), exp)
+            key = str(resolved.get("instrument_key") or "").strip()
+            if key:
+                return key
+        except MultiLegValidationError:
+            pass
+    if stored:
+        mapped = master_key_for_quote(stored)
+        return mapped or stored
+    return stored
+
+
 def _option_index() -> Dict[str, List[Dict[str, Any]]]:
     """underlying → CE/PE rows from the Upstox complete master. Cached 10 minutes."""
     now = time.monotonic()
@@ -1063,25 +1137,60 @@ def resolve_option_contract(
         except ValueError as exc:
             raise MultiLegValidationError(str(exc)) from exc
     want_prefix = segment_prefix(sym)
-    matches: List[Dict[str, Any]] = []
     lot_fallback: Optional[int] = None
-    for row in _rows_for_instrument(sym):
-        kind = str(row.get("instrument_type") or "").strip().upper()
-        lot = _as_int(row.get("lot_size") or row.get("lotSize"))
-        if kind == right and lot and lot > 0 and lot_fallback is None:
-            lot_fallback = lot
-        st = _as_float(row.get("strike_price") if row.get("strike_price") is not None else row.get("strike"))
-        if kind != right or st is None or abs(st - strike_f) > 1e-4:
-            continue
-        row_exp = expiry_date_from_instrument(row)
-        if row_exp != exp:
-            continue
-        ik = str(row.get("instrument_key") or "").strip()
-        if not ik:
-            continue
-        seg = str(row.get("segment") or "").upper()
-        prefer = 0 if want_prefix.split("_")[0] in seg or want_prefix in seg else 1
-        matches.append({"instrument_key": ik, "lot_size": lot, "prefer": prefer})
+
+    def _collect(nearby: bool) -> List[Dict[str, Any]]:
+        found: List[Dict[str, Any]] = []
+        nonlocal lot_fallback
+        for row in _rows_for_instrument(sym):
+            kind = str(row.get("instrument_type") or "").strip().upper()
+            lot = _as_int(row.get("lot_size") or row.get("lotSize"))
+            if kind == right and lot and lot > 0 and lot_fallback is None:
+                lot_fallback = lot
+            st = _as_float(row.get("strike_price") if row.get("strike_price") is not None else row.get("strike"))
+            if kind != right or st is None or abs(st - strike_f) > 1e-4:
+                continue
+            row_exp = expiry_date_from_instrument(row)
+            if row_exp is None:
+                continue
+            dist = abs((row_exp - exp).days)
+            if nearby:
+                if dist == 0 or dist > _NEARBY_EXPIRY_DAYS:
+                    continue
+            elif row_exp != exp:
+                continue
+            ik = str(row.get("instrument_key") or "").strip()
+            if not ik:
+                continue
+            seg = str(row.get("segment") or "").upper()
+            prefer = 0 if want_prefix.split("_")[0] in seg or want_prefix in seg else 1
+            weekly_rank = 1 if row.get("weekly") else 0
+            found.append({
+                "instrument_key": ik,
+                "lot_size": lot,
+                "prefer": prefer,
+                "dist": dist,
+                "weekly_rank": weekly_rank,
+                "expiry": row_exp,
+            })
+        return found
+
+    matches = _collect(False)
+    resolved_from = "instrument_master"
+    if not matches:
+        nearby = _collect(True)
+        if nearby:
+            nearby.sort(key=lambda r: (r["dist"], r["weekly_rank"], r["prefer"], 0 if r["lot_size"] else 1))
+            best_near = nearby[0]
+            tied = [
+                item for item in nearby
+                if item["dist"] == best_near["dist"]
+                and item["weekly_rank"] == best_near["weekly_rank"]
+                and item["instrument_key"] != best_near["instrument_key"]
+            ]
+            if not tied:
+                matches = [best_near]
+                resolved_from = "instrument_master_nearby"
     if matches:
         matches.sort(key=lambda r: (r["prefer"], 0 if r["lot_size"] else 1))
         best = matches[0]
@@ -1090,14 +1199,15 @@ def resolve_option_contract(
             raise MultiLegValidationError(
                 f"lot size missing in instrument master for {sym} {strike_f:g} {right} {exp.isoformat()}"
             )
+        listed_exp = best.get("expiry") or exp
         return {
             "instrument": sym,
             "strike": strike_f,
             "option_type": right,
-            "expiry": exp,
+            "expiry": listed_exp,
             "instrument_key": best["instrument_key"],
             "lot_size": int(lot),
-            "resolved_from": "instrument_master",
+            "resolved_from": resolved_from,
         }
     key = constructed_option_key(sym, exp, strike_f, right)
     if not lot_fallback or lot_fallback <= 0:
@@ -1294,14 +1404,21 @@ def _fetch_ltps(keys: Sequence[str]) -> Dict[str, Optional[float]]:
         return out
     upstox_keys, delta_keys = split_upstox_and_delta_keys(clean)
     if upstox_keys:
+        canon = {ik: master_key_for_quote(ik) or ik for ik in upstox_keys}
+        request_keys = list(dict.fromkeys(canon.values()))
         try:
             ux = _upstox()
-            batch = ux.get_market_quotes_batch_by_keys(list(upstox_keys)) or {}
+            batch = ux.get_market_quotes_batch_by_keys(request_keys) or {}
         except Exception as exc:
             logger.info("multi_leg quote batch failed: %s", exc)
             batch = {}
         for ik in upstox_keys:
-            px = batch.get(ik)
+            mapped = canon.get(ik) or ik
+            px = batch.get(mapped)
+            if px is None:
+                px = batch.get(ik)
+            if px is None:
+                px = batch.get(mapped.replace("|", ":")) or batch.get(mapped.replace(":", "|"))
             if px is None:
                 px = batch.get(ik.replace("|", ":")) or batch.get(ik.replace(":", "|"))
             try:
@@ -1330,7 +1447,13 @@ def _fetch_deltas(keys: Sequence[str]) -> Dict[str, Optional[float]]:
         return out
     upstox_keys, delta_keys = split_upstox_and_delta_keys(clean)
     if upstox_keys:
-        out.update(_fetch_upstox_deltas(upstox_keys))
+        canon = {ik: master_key_for_quote(ik) or ik for ik in upstox_keys}
+        fetched = _fetch_upstox_deltas(list(dict.fromkeys(canon.values())))
+        for ik in upstox_keys:
+            val = fetched.get(canon[ik])
+            if val is None:
+                val = fetched.get(ik)
+            out[ik] = val
     if delta_keys:
         try:
             out.update(fetch_crypto_deltas(delta_keys))
@@ -1497,14 +1620,16 @@ def get_quote(
     key = (instrument_key or "").strip() or None
     lot = _as_int(lot_size)
     err = None
-    if not key or not lot:
+    if not key or not lot or (key and not instrument_key_is_numeric_token(key)):
         try:
             resolved = resolve_option_contract(instrument, strike, option_type, exp)
-            key = key or resolved["instrument_key"]
+            key = resolved["instrument_key"] or key
             lot = lot or resolved["lot_size"]
             resolved_from = resolved["resolved_from"]
         except MultiLegValidationError as exc:
             err = str(exc)
+            if key:
+                key = master_key_for_quote(key) or key
     ltp = None
     delta = None
     if key:
@@ -1817,6 +1942,9 @@ def _normalize_leg_input(
         resolved = resolve_option_contract(instrument, strike, right, leg_exp)
         lot = int(resolved["lot_size"])
         key = resolved["instrument_key"]
+        listed = resolved.get("expiry")
+        if isinstance(listed, date) and not isinstance(listed, datetime):
+            leg_exp = listed
     except MultiLegValidationError:
         lot = client_lot
         key = str(raw.get("instrument_key") or "").strip() or None
@@ -2513,7 +2641,18 @@ def refresh_active_quotes() -> Dict[str, Any]:
                 continue
             if leg.get("exited"):
                 continue
-            if not leg.get("instrument_key"):
+            quote_key = quote_instrument_key(
+                trade.get("instrument"),
+                leg.get("strike_price"),
+                leg.get("option_type"),
+                _parse_date(leg.get("leg_expiry_date")),
+                leg.get("instrument_key"),
+            )
+            if quote_key:
+                leg["instrument_key"] = quote_key
+            elif not leg.get("instrument_key"):
+                continue
+            if not leg.get("lot_size"):
                 try:
                     resolved = resolve_option_contract(
                         trade.get("instrument"),
@@ -2521,11 +2660,12 @@ def refresh_active_quotes() -> Dict[str, Any]:
                         leg.get("option_type"),
                         _parse_date(leg.get("leg_expiry_date")),
                     )
-                    leg["instrument_key"] = resolved["instrument_key"]
-                    if not leg.get("lot_size"):
-                        leg["lot_size"] = resolved["lot_size"]
+                    if not leg.get("instrument_key"):
+                        leg["instrument_key"] = resolved["instrument_key"]
+                    leg["lot_size"] = resolved["lot_size"]
                 except MultiLegValidationError:
-                    continue
+                    if not leg.get("instrument_key"):
+                        continue
             if leg.get("instrument_key"):
                 open_legs.append(leg)
     keys = []
@@ -2792,7 +2932,8 @@ def active_open_leg_keys() -> List[Dict[str, Any]]:
         rows = db.execute(
             text(
                 """
-                SELECT l.id AS leg_id, l.instrument_key, l.side, l.entry_price, l.lot_size
+                SELECT l.id AS leg_id, l.instrument_key, l.side, l.entry_price, l.lot_size,
+                       l.strike_price, l.option_type, l.leg_expiry_date, t.instrument
                 FROM multi_leg_trade_legs l
                 JOIN multi_leg_trades t ON t.id = l.trade_id
                 WHERE t.status = 'ACTIVE'
@@ -2806,6 +2947,19 @@ def active_open_leg_keys() -> List[Dict[str, Any]]:
                 """
             )
         ).mappings().all()
-        return [dict(r) for r in rows]
+        out: List[Dict[str, Any]] = []
+        for row in rows:
+            item = dict(row)
+            mapped = quote_instrument_key(
+                item.get("instrument"),
+                item.get("strike_price"),
+                item.get("option_type"),
+                item.get("leg_expiry_date"),
+                item.get("instrument_key"),
+            )
+            if mapped:
+                item["instrument_key"] = mapped
+            out.append(item)
+        return out
     finally:
         db.close()

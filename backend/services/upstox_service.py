@@ -248,6 +248,11 @@ NSE_KNOWN_HOLIDAYS = {
         "2026-04-03", "2026-04-14", "2026-05-01", "2026-05-28", "2026-06-26",
         "2026-09-14", "2026-10-02", "2026-10-20", "2026-11-10", "2026-11-24", "2026-12-25",
     ],
+    # Official 2027 circular was unpublished as of 2026-12-19. Republic Day is a
+    # fixed NSE holiday; 26 Jan 2027 is a Tuesday, so monthly F&O expiry is 25 Jan.
+    2027: [
+        "2027-01-26",
+    ],
 }
 
 

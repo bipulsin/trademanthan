@@ -18,8 +18,10 @@ from backend.services.multi_leg_options import (
     exit_adjustment_due,
     green_zone_adjustment,
     leg_pnl,
+    master_key_for_quote,
     next_monthly_option_expiry,
     next_trade_number,
+    resolve_option_contract,
     parse_clock_ampm,
     scope_alert_to_first_ist_day,
     scope_alert_to_first_trigger_window,
@@ -99,6 +101,71 @@ def test_next_month_expiry_when_entry_is_after_this_months_expiry():
     # MCX fallback is last Thursday (24 Sep 2026). 26 Sep has already passed it.
     assert next_monthly_option_expiry(date(2026, 9, 24), "CRUDEOIL") == date(2026, 9, 24)
     assert next_monthly_option_expiry(date(2026, 9, 26), "CRUDEOIL") == date(2026, 10, 29)
+    # 26 Jan 2027 is a Tuesday and Republic Day, so January expiry is 25 Jan.
+    assert next_monthly_option_expiry(date(2027, 1, 4), "NIFTY") == date(2027, 1, 25)
+
+
+def _jan2027_master_rows():
+    def ms(day):
+        return int(IST.localize(datetime(2027, 1, day)).timestamp() * 1000)
+
+    return [
+        {
+            "instrument_type": "CE",
+            "strike_price": 26000,
+            "expiry": ms(19),
+            "instrument_key": "NSE_FO|50663",
+            "lot_size": 65,
+            "segment": "NSE_FO",
+            "weekly": True,
+        },
+        {
+            "instrument_type": "PE",
+            "strike_price": 26000,
+            "expiry": ms(19),
+            "instrument_key": "NSE_FO|50664",
+            "lot_size": 65,
+            "segment": "NSE_FO",
+            "weekly": True,
+        },
+        {
+            "instrument_type": "CE",
+            "strike_price": 26000,
+            "expiry": ms(25),
+            "instrument_key": "NSE_FO|60322",
+            "lot_size": 65,
+            "segment": "NSE_FO",
+            "weekly": False,
+        },
+        {
+            "instrument_type": "PE",
+            "strike_price": 26000,
+            "expiry": ms(25),
+            "instrument_key": "NSE_FO|60323",
+            "lot_size": 65,
+            "segment": "NSE_FO",
+            "weekly": False,
+        },
+    ]
+
+
+def test_resolve_nearby_listed_expiry_when_journal_date_is_holiday(monkeypatch):
+    from backend.services import multi_leg_options as mlo
+
+    monkeypatch.setattr(mlo, "_rows_for_instrument", lambda _sym: _jan2027_master_rows())
+    resolved = resolve_option_contract("NIFTY", 26000, "CE", date(2027, 1, 26))
+    assert resolved["instrument_key"] == "NSE_FO|60322"
+    assert resolved["expiry"] == date(2027, 1, 25)
+    assert resolved["resolved_from"] == "instrument_master_nearby"
+
+
+def test_master_key_for_quote_maps_encoded_monthly_key(monkeypatch):
+    from backend.services import multi_leg_options as mlo
+
+    monkeypatch.setattr(mlo, "_option_index", lambda: {"NIFTY": _jan2027_master_rows()})
+    assert master_key_for_quote("NSE_FO|NIFTY27JAN26000CE") == "NSE_FO|60322"
+    assert master_key_for_quote("NSE_FO|NIFTY27JAN26000PE") == "NSE_FO|60323"
+    assert master_key_for_quote("NSE_FO|60322") == "NSE_FO|60322"
 
 
 def test_suggested_expiry_skips_two_months_under_40_dte():
