@@ -369,7 +369,22 @@ body.af-page .right-panel {
 }
 
 .af-heatmap-title { color: #cfe8db; gap: 10px; }
-.af-heatmap-title > span:first-child { white-space: nowrap; }
+
+.af-heatmap-h {
+    margin: 0;
+    font: inherit;
+    color: inherit;
+    white-space: nowrap;
+}
+
+.af-heatmap-aside {
+    display: flex;
+    align-items: center;
+    justify-content: flex-end;
+    flex-wrap: wrap;
+    gap: 8px;
+    min-width: 0;
+}
 
 .af-heatmap-meta {
     font-family: var(--font-mono);
@@ -377,6 +392,35 @@ body.af-page .right-panel {
     font-weight: 500;
     color: var(--muted);
     text-align: right;
+}
+
+/* "All sectors" chip: quiet when nothing is filtered, accent when it would clear a filter */
+.af-hm-all {
+    font-family: var(--font-body);
+    font-size: 12px;
+    font-weight: 600;
+    line-height: 1;
+    padding: 6px 11px;
+    border-radius: 999px;
+    border: 1px solid var(--accent);
+    background: rgba(61, 186, 122, 0.16);
+    color: #b8f5d0;
+    cursor: pointer;
+    white-space: nowrap;
+}
+
+.af-hm-all.is-active {
+    border-color: var(--line);
+    background: var(--bg2);
+    color: var(--muted);
+}
+
+.af-hm-all:hover { border-color: var(--accent); color: var(--text); }
+
+.af-hm-all:focus-visible,
+.af-filter-clear:focus-visible {
+    outline: 2px solid var(--glow);
+    outline-offset: 2px;
 }
 
 .af-heatmap-grid {
@@ -396,7 +440,70 @@ body.af-page .right-panel {
     border-radius: 8px;
     box-sizing: border-box;
     border: 1px solid rgba(0, 0, 0, 0.18);
+    /* <button> reset — inline background/colour come from the heatmap ramp */
+    margin: 0;
+    width: 100%;
+    font: inherit;
+    text-align: left;
+    cursor: pointer;
+    transition: transform 0.12s ease, box-shadow 0.12s ease;
 }
+
+.af-hm-cell:disabled { cursor: default; }
+
+.af-hm-cell:not(:disabled):hover { transform: translateY(-1px); }
+
+.af-hm-cell:focus-visible {
+    outline: 2px solid #ffffff;
+    outline-offset: 2px;
+}
+
+/* Selected card: dark gap + gold ring reads on deep blue, deep red and pale cells */
+.af-hm-cell.is-selected {
+    box-shadow: 0 0 0 2px var(--bg0), 0 0 0 4px var(--glow);
+}
+
+.af-hm-cell.is-selected .af-hm-name::before {
+    content: "✓ ";
+    font-weight: 700;
+}
+
+@media (prefers-reduced-motion: reduce) {
+    .af-hm-cell { transition: none; }
+    .af-hm-cell:not(:disabled):hover { transform: none; }
+}
+
+.af-filter-bar {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 6px;
+    margin: -6px 0 12px;
+    padding: 7px 12px;
+    border-radius: 8px;
+    font-size: 13px;
+    color: var(--text);
+    background: rgba(240, 200, 74, 0.1);
+    border: 1px solid rgba(240, 200, 74, 0.4);
+}
+
+.af-filter-bar[hidden] { display: none; }
+.af-filter-bar i { color: var(--glow); }
+.af-filter-bar strong { color: #f7dc8a; }
+
+.af-filter-clear {
+    background: none;
+    border: none;
+    padding: 0;
+    font: inherit;
+    font-weight: 600;
+    color: #86efac;
+    cursor: pointer;
+    text-decoration: underline;
+    text-underline-offset: 2px;
+}
+
+.af-filter-clear:hover { color: #b8f5d0; }
 
 .af-hm-name {
     font-size: 12.5px;
@@ -455,6 +562,10 @@ body.af-page .right-panel {
     .af-hm-name { font-size: 11.5px; }
     .af-hm-pct { font-size: 13px; }
     .af-heatmap-meta { font-size: 10px; }
+    .af-heatmap-title { flex-wrap: wrap; row-gap: 6px; }
+    .af-heatmap-aside { gap: 6px; }
+    .af-hm-all { font-size: 11px; padding: 5px 9px; }
+    .af-filter-bar { margin-top: -4px; font-size: 12.5px; padding: 6px 10px; }
 
     .af-col { padding: 10px 8px 6px; }
     .af-table-wrap { overflow-x: visible; }

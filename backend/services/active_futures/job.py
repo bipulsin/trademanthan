@@ -127,7 +127,19 @@ def _public_payload(payload: Dict[str, Any], *, now: Optional[datetime] = None) 
     else:
         time_bit = f" {updated} IST" if updated else ""
         out["last_updated_label"] = f"Last session {date_short}{time_bit}"
+    _attach_sector_keys(out)
     return out
+
+
+def _attach_sector_keys(out: Dict[str, Any]) -> None:
+    """Rows get ``sector_key`` = heatmap card key so the page can filter by sector."""
+    keys = sector_hm.load_symbol_sector_keys()
+    if not keys:
+        return
+    for name in ("rows", "gainers", "losers"):
+        rows = out.get(name)
+        if isinstance(rows, list):
+            out[name] = sector_hm.tag_rows_with_sector_keys(rows, keys)
 
 
 def _refresh_sector_heatmap(

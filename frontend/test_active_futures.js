@@ -216,3 +216,207 @@ test("mobile shows top 3 rows, desktop top 10, expanded shows all", () => {
   g.innerWidth = 1400;
   assert.equal(g.__afTest.visibleSlice(list, false).length, 10);
 });
+
+// ---- Sector filter --------------------------------------------------------
+
+const PSU = "NSE_INDEX|Nifty PSU Bank";
+const IT = "NSE_INDEX|Nifty IT";
+const METAL = "NSE_INDEX|Nifty Metal";
+
+function fakeEl() {
+  const classes = new Set();
+  const attrs = {};
+  return {
+    textContent: "",
+    innerHTML: "",
+    hidden: false,
+    title: "",
+    style: { setProperty() {} },
+    classList: {
+      toggle(c, on) {
+        if (on) classes.add(c);
+        else classes.delete(c);
+      },
+      contains: (c) => classes.has(c),
+    },
+    setAttribute(k, v) {
+      attrs[k] = String(v);
+    },
+    getAttribute: (k) => (k in attrs ? attrs[k] : null),
+    addEventListener() {},
+    contains: () => false,
+  };
+}
+
+/** activeFutures.js with a fake DOM + history so render() / filter state can run. */
+function loadAfDom(hash = "") {
+  const els = {};
+  const src = fs.readFileSync(path.join(__dirname, "public", "activeFutures.js"), "utf8");
+  const sandbox = {
+    document: {
+      addEventListener() {},
+      getElementById: (id) => (els[id] = els[id] || fakeEl()),
+      activeElement: null,
+    },
+    localStorage: { getItem: () => "" },
+    location: { hash, pathname: "/activeFutures.html", search: "" },
+    history: {
+      state: null,
+      replaceState(_s, _t, url) {
+        sandbox.location.hash = url.includes("#") ? url.slice(url.indexOf("#")) : "";
+      },
+    },
+    innerWidth: 1400,
+    console,
+  };
+  sandbox.window = sandbox;
+  vm.runInNewContext(src, sandbox, { filename: "activeFutures.js" });
+  return { g: sandbox, t: sandbox.__afTest, els };
+}
+
+function row(symbol, sector_key, pct_change) {
+  return { symbol, sector_key, pct_change, sector: "x", trend: "flat", rvol: 100 };
+}
+
+function snapshot(extraRows = [], hmKeys = [PSU, IT, METAL]) {
+  return {
+    rows: [
+      row("SBIN", PSU, 2.5),
+      row("PNB", PSU, 1.8),
+      row("BANKBARODA", PSU, -1.6),
+      row("INFY", IT, 3.1),
+      row("TCS", IT, 1.2),
+      row("WIPRO", IT, -2.2),
+      row("HINDALCO", METAL, -3.0),
+      row("NOKEY", null, 4.0),
+      row("FLAT", PSU, 0.4),
+      ...extraRows,
+    ],
+    sector_heatmap: {
+      items: hmKeys.map((key, i) => ({ key, name: key.split("Nifty ")[1], pct_change: 1 - i })),
+    },
+  };
+}
+
+test("filterBySector keeps only rows whose sector_key matches the card key", () => {
+  const { t } = loadAfDom();
+  const list = [row("A", PSU, 2), row("B", IT, 2), row("C", undefined, 2), row("D", PSU, 3)];
+  assert.deepEqual(t.filterBySector(list, PSU).map((r) => r.symbol), ["A", "D"]);
+  assert.equal(t.filterBySector(list, null).length, 4);
+  assert.equal(t.filterBySector(list, "NSE_INDEX|Nifty Realty").length, 0);
+});
+
+test("sector filter narrows both gainers and losers; filtered counts show N of total", () => {
+  const { t, els } = loadAfDom();
+  t.render(snapshot());
+  assert.equal(els.afGainCount.textContent, "5");
+  assert.equal(els.afLoseCount.textContent, "3");
+  t.setSectorFilter(PSU);
+  const s = t.state();
+  assert.equal(s.sectorFilter, PSU);
+  assert.deepEqual(s.gain, ["SBIN", "PNB"]); // weighted sort kept, FLAT (+0.4%) excluded
+  assert.deepEqual(s.lose, ["BANKBARODA"]);
+  assert.equal(els.afGainCount.textContent, "2 of 5");
+  assert.equal(els.afLoseCount.textContent, "1 of 3");
+  assert.equal(els.afFilterBar.hidden, false);
+  assert.equal(els.afFilterName.textContent, "PSU Bank");
+  assert.equal(els.afSectorAll.getAttribute("aria-pressed"), "false");
+  assert.match(els.afHeatmapGrid.innerHTML, /is-selected" data-sector-key="NSE_INDEX\|Nifty PSU Bank" aria-pressed="true"/);
+  assert.equal((els.afHeatmapGrid.innerHTML.match(/aria-pressed="true"/g) || []).length, 1);
+  assert.equal(els.afGainBody.innerHTML.includes("INFY"), false);
+});
+
+test("clear filter restores all sectors; clicking the active card again also clears", () => {
+  const { g, t, els } = loadAfDom();
+  t.render(snapshot());
+  t.setSectorFilter(IT);
+  assert.equal(g.location.hash, "#sector=Nifty%20IT");
+  t.setSectorFilter(null);
+  assert.equal(t.state().sectorFilter, null);
+  assert.equal(t.state().gain.length, 5);
+  assert.equal(els.afGainCount.textContent, "5");
+  assert.equal(els.afFilterBar.hidden, true);
+  assert.equal(els.afSectorAll.getAttribute("aria-pressed"), "true");
+  assert.equal(g.location.hash, "");
+
+  t.setSectorFilter(IT, { toggle: true });
+  assert.equal(t.state().sectorFilter, IT);
+  t.setSectorFilter(IT, { toggle: true });
+  assert.equal(t.state().sectorFilter, null);
+  assert.equal(t.state().lose.length, 3);
+});
+
+test("empty state names the sector when it has no gainers or no losers", () => {
+  const { t, els } = loadAfDom();
+  t.render(snapshot());
+  t.setSectorFilter(METAL);
+  assert.deepEqual(t.state().gain, []);
+  assert.equal(els.afGainEmpty.hidden, false);
+  assert.equal(els.afGainEmpty.textContent, "No Metal futures above +1%.");
+  assert.equal(els.afLoseEmpty.hidden, true);
+  assert.equal(els.afGainCount.textContent, "0 of 5");
+  assert.equal(t.emptyText("lose", "PSU Bank"), "No PSU Bank futures below −1%.");
+  t.setSectorFilter(null);
+  assert.equal(els.afGainEmpty.textContent, "No stock futures with % change above +1%.");
+});
+
+test("filter persists across a data refresh and collapse resets only on filter change", () => {
+  const { t, els } = loadAfDom();
+  t.render(snapshot());
+  t.setSectorFilter(PSU);
+  t.setExpanded("gain", true);
+  t.render(snapshot([row("CANBK", PSU, 2.9), row("HCLTECH", IT, 2.0)]));
+  const s = t.state();
+  assert.equal(s.sectorFilter, PSU);
+  assert.deepEqual(s.gain.slice().sort(), ["CANBK", "PNB", "SBIN"]);
+  assert.equal(els.afGainCount.textContent, "3 of 7");
+  t.setSectorFilter(IT);
+  assert.equal(JSON.stringify(t.state().expanded), JSON.stringify({ gain: false, lose: false }));
+});
+
+test("selected sector missing from refreshed heatmap falls back to All", () => {
+  const { g, t, els } = loadAfDom();
+  t.render(snapshot());
+  t.setSectorFilter(METAL);
+  t.render(snapshot([], [PSU, IT]));
+  assert.equal(t.state().sectorFilter, null);
+  assert.equal(t.state().gain.length, 5);
+  assert.equal(els.afFilterBar.hidden, true);
+  assert.equal(g.location.hash, "");
+  // Unknown keys never become a filter
+  t.setSectorFilter("NSE_INDEX|Nifty Realty");
+  assert.equal(t.state().sectorFilter, null);
+});
+
+test("URL hash round-trips the sector key and seeds the filter on reload", () => {
+  const { t } = loadAfDom();
+  assert.equal(t.sectorHash(PSU), "#sector=Nifty%20PSU%20Bank");
+  assert.equal(t.parseSectorHash("#sector=Nifty%20PSU%20Bank"), PSU);
+  assert.equal(t.parseSectorHash(t.sectorHash(PSU)), PSU);
+  assert.equal(t.parseSectorHash(""), null);
+  assert.equal(t.parseSectorHash("#other=1"), null);
+  assert.equal(t.countLabel(3, 38, true), "3 of 38");
+  assert.equal(t.countLabel(38, 38, false), "38");
+});
+
+test("top-N applies to the filtered list", () => {
+  const { g, t, els } = loadAfDom();
+  const many = Array.from({ length: 6 }, (_, i) => row("PSU" + i, PSU, 1.5 + i / 10));
+  g.innerWidth = 390;
+  t.render(snapshot(many));
+  t.setSectorFilter(PSU);
+  assert.equal(t.state().gain.length, 8);
+  assert.equal((els.afGainBody.innerHTML.match(/<tr/g) || []).length, 3);
+  assert.equal(els.afGainControls.hidden, false);
+});
+
+test("heatmap cards are buttons carrying the sector key", () => {
+  const t = loadAf().__afTest;
+  const html = t.sectorCellHtml({ key: PSU, name: "PSU Bank", pct_change: 1 }, t.sectorScale([{ pct_change: 1 }]), null);
+  assert.match(html, /^<button type="button" class="af-hm-cell/);
+  assert.match(html, /data-sector-key="NSE_INDEX\|Nifty PSU Bank"/);
+  assert.match(html, /aria-pressed="false"/);
+  const sel = t.sectorCellHtml({ key: PSU, name: "PSU Bank", pct_change: 1 }, t.sectorScale([]), PSU);
+  assert.match(sel, /is-selected/);
+  assert.match(sel, /aria-pressed="true"/);
+});

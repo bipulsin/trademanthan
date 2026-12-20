@@ -66,7 +66,10 @@ _KEY_ALIASES: Dict[str, str] = {
     "NSE_INDEX|Nifty Telecom": "NSE_INDEX|Nifty MS IT Telcm",
 }
 
+_SYMBOL_KEYS_EMPTY_TTL_SEC = 60
+
 _entries_cache: Dict[str, Any] = {"at": 0.0, "entries": []}
+_symbol_keys_cache: Dict[str, Any] = {"at": 0.0, "map": None}
 _fill_lock = threading.Lock()
 
 
@@ -161,6 +164,47 @@ def load_sector_index_entries(*, force: bool = False) -> List[Dict[str, str]]:
         _entries_cache["entries"] = entries
         _entries_cache["at"] = now
     return entries or list(cached)
+
+
+def symbol_sector_keys(pairs: Iterable[Tuple[Any, Any]]) -> Dict[str, str]:
+    """{SYMBOL: canonical sector index key} — the same ``key`` the heatmap card carries."""
+    out: Dict[str, str] = {}
+    for stock, raw_key in pairs:
+        sym = str(stock or "").strip().upper()
+        key = canonical_index_key(raw_key)
+        if sym and key.upper().startswith("NSE_INDEX|"):
+            out.setdefault(sym, key)
+    return out
+
+
+def load_symbol_sector_keys(*, force: bool = False) -> Dict[str, str]:
+    now = time.monotonic()
+    cached = _symbol_keys_cache.get("map")
+    ttl = _ENTRIES_TTL_SEC if cached else _SYMBOL_KEYS_EMPTY_TTL_SEC
+    if cached is not None and not force and now - float(_symbol_keys_cache.get("at") or 0) < ttl:
+        return cached
+    try:
+        mapping = symbol_sector_keys(_query_sector_pairs())
+    except Exception:
+        logger.warning("active_futures symbol sector keys load failed", exc_info=True)
+        mapping = {}
+    if mapping or cached is None:
+        _symbol_keys_cache["map"] = mapping
+    _symbol_keys_cache["at"] = now
+    return _symbol_keys_cache["map"] or {}
+
+
+def tag_rows_with_sector_keys(
+    rows: Sequence[Dict[str, Any]], keys: Dict[str, str]
+) -> List[Dict[str, Any]]:
+    """Copies of *rows* with ``sector_key`` set (None when the stock has no sector index)."""
+    out: List[Dict[str, Any]] = []
+    for r in rows or []:
+        if not isinstance(r, dict):
+            continue
+        sym = str(r.get("symbol") or "").strip().upper()
+        out.append(dict(r, sector_key=keys.get(sym) or r.get("sector_key") or None))
+    return out
 
 
 def _pct_or_none(v: Any) -> Optional[float]:

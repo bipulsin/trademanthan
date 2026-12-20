@@ -58,7 +58,13 @@
   var lastGood = null;
   var pollTimer = null;
   var expanded = { gain: false, lose: false };
+  /** Weighted-sorted movers for all sectors; cachedLists = the sector-filtered view. */
+  var allLists = { gain: [], lose: [] };
   var cachedLists = { gain: [], lose: [] };
+  /** Selected heatmap card key (row.sector_key), null = All sectors. Mirrored to #sector=… */
+  var sectorFilter = null;
+  var sectorNames = {};
+  var lastRendered = null;
   var _openAlgoModalPromise = null;
 
   function apiBase() {
@@ -245,8 +251,10 @@
     };
   }
 
-  function sectorCellHtml(it, scale) {
+  function sectorCellHtml(it, scale, selectedKey) {
     var name = (it && it.name) || "—";
+    var key = (it && it.key) || "";
+    var selected = !!key && key === selectedKey;
     var pct = finitePct(it && it.pct_change);
     var c = sectorColor(pct, scale);
     var tip = (it && it.index_name) || name;
@@ -260,11 +268,19 @@
     } else {
       tip += " · data unavailable";
     }
+    tip += selected ? " · click to show all sectors" : " · click to filter Gainers / Losers";
     var style = c.bg ? ' style="background:' + c.bg + ";color:" + c.text + '"' : "";
     return (
-      '<div class="af-hm-cell' +
+      '<button type="button" class="af-hm-cell' +
       (c.tone ? " af-hm-" + c.tone : " af-hm-missing") +
-      '" role="listitem" title="' +
+      (selected ? " is-selected" : "") +
+      '" data-sector-key="' +
+      escapeAttr(key) +
+      '" aria-pressed="' +
+      (selected ? "true" : "false") +
+      '"' +
+      (key ? "" : " disabled") +
+      ' title="' +
       escapeAttr(tip) +
       '"' +
       style +
@@ -274,8 +290,75 @@
       "</span>" +
       '<span class="af-hm-pct">' +
       (pct == null ? "—" : formatPct(pct)) +
-      "</span></div>"
+      "</span></button>"
     );
+  }
+
+  /* ---- Sector filter: heatmap card key === row.sector_key (canonical NSE_INDEX|… key) ---- */
+
+  var SECTOR_HASH_PREFIX = "sector=";
+  var SECTOR_KEY_PREFIX = "NSE_INDEX|";
+
+  function rowSectorKey(row) {
+    return (row && row.sector_key) || "";
+  }
+
+  function filterBySector(list, key) {
+    if (!key) return (list || []).slice();
+    return (list || []).filter(function (r) {
+      return rowSectorKey(r) === key;
+    });
+  }
+
+  /** Keep *key* only while a heatmap card still carries it; otherwise fall back to All (null). */
+  function resolveSectorFilter(key, items) {
+    if (!key) return null;
+    for (var i = 0; i < (items || []).length; i++) {
+      if (items[i] && items[i].key === key) return key;
+    }
+    return null;
+  }
+
+  /** "#sector=Nifty%20PSU%20Bank" ↔ "NSE_INDEX|Nifty PSU Bank" */
+  function sectorHash(key) {
+    if (!key) return "";
+    var short = key.indexOf(SECTOR_KEY_PREFIX) === 0 ? key.slice(SECTOR_KEY_PREFIX.length) : key;
+    return "#" + SECTOR_HASH_PREFIX + encodeURIComponent(short);
+  }
+
+  function parseSectorHash(hash) {
+    var h = String(hash || "").replace(/^#/, "");
+    var parts = h.split("&");
+    for (var i = 0; i < parts.length; i++) {
+      if (parts[i].indexOf(SECTOR_HASH_PREFIX) !== 0) continue;
+      var raw;
+      try {
+        raw = decodeURIComponent(parts[i].slice(SECTOR_HASH_PREFIX.length)).trim();
+      } catch (e) {
+        return null;
+      }
+      if (!raw) return null;
+      return raw.indexOf("|") >= 0 ? raw : SECTOR_KEY_PREFIX + raw;
+    }
+    return null;
+  }
+
+  function countLabel(shown, total, filtered) {
+    return filtered ? shown + " of " + total : String(total);
+  }
+
+  function emptyText(panel, sectorName) {
+    var gain = panel === "gain";
+    var bound = gain
+      ? "above +" + AF_CONFIG.GAINER_MIN + "%"
+      : "below −" + Math.abs(AF_CONFIG.LOSER_MAX) + "%";
+    if (sectorName) return "No " + sectorName + " futures " + bound + ".";
+    return "No stock futures with % change " + bound + ".";
+  }
+
+  function sectorNameFor(key) {
+    if (!key) return "";
+    return sectorNames[key] || key.replace(SECTOR_KEY_PREFIX, "");
   }
 
   function heatmapMetaText(hm, data) {
@@ -292,19 +375,56 @@
     return bits.join(" · ");
   }
 
+  function heatmapItems(data) {
+    var hm = data && data.sector_heatmap;
+    return sortSectorItems((hm && hm.items) || []);
+  }
+
+  /** Grid is rebuilt on every poll — keep keyboard focus on the same card. */
+  function focusedSectorKey(grid) {
+    var el = document.activeElement;
+    if (!el || !grid.contains || !grid.contains(el) || !el.getAttribute) return null;
+    return el.getAttribute("data-sector-key");
+  }
+
   function renderHeatmap(data) {
     var grid = $("afHeatmapGrid");
     if (!grid) return;
     var hm = data && data.sector_heatmap;
-    var items = sortSectorItems((hm && hm.items) || []);
+    var items = heatmapItems(data);
     var scale = sectorScale(items);
+    var refocus = focusedSectorKey(grid);
     grid.innerHTML = items
       .map(function (it) {
-        return sectorCellHtml(it, scale);
+        return sectorCellHtml(it, scale, sectorFilter);
       })
       .join("");
+    if (refocus && grid.querySelectorAll) {
+      var cells = grid.querySelectorAll(".af-hm-cell");
+      for (var i = 0; i < cells.length; i++) {
+        if (cells[i].getAttribute("data-sector-key") === refocus) {
+          cells[i].focus();
+          break;
+        }
+      }
+    }
     $("afHeatmapEmpty").hidden = items.length > 0;
     $("afHeatmapMeta").textContent = heatmapMetaText(hm, data);
+  }
+
+  function renderFilterState() {
+    var name = sectorNameFor(sectorFilter);
+    var allBtn = $("afSectorAll");
+    if (allBtn) {
+      allBtn.setAttribute("aria-pressed", sectorFilter ? "false" : "true");
+      allBtn.classList.toggle("is-active", !sectorFilter);
+    }
+    var section = $("afHeatmap");
+    if (section) section.classList.toggle("is-filtered", !!sectorFilter);
+    var bar = $("afFilterBar");
+    if (bar) bar.hidden = !sectorFilter;
+    var nameEl = $("afFilterName");
+    if (nameEl) nameEl.textContent = name;
   }
 
   function rvolIcon(pct) {
@@ -524,13 +644,18 @@
     var body = $(isGain ? "afGainBody" : "afLoseBody");
     var empty = $(isGain ? "afGainEmpty" : "afLoseEmpty");
     var countEl = $(isGain ? "afGainCount" : "afLoseCount");
-    countEl.textContent = String(list.length);
+    var total = (allLists[panel] || []).length;
+    countEl.textContent = countLabel(list.length, total, !!sectorFilter);
+    countEl.title = sectorFilter
+      ? list.length + " of " + total + " " + (isGain ? "gainers" : "losers") + " in " + sectorNameFor(sectorFilter)
+      : "";
     var slice = visibleSlice(list, expanded[panel]);
     body.innerHTML = slice
       .map(function (r) {
         return rowHtml(r, panel);
       })
       .join("");
+    empty.textContent = emptyText(panel, sectorFilter ? sectorNameFor(sectorFilter) : "");
     empty.hidden = list.length > 0;
     syncPanelControls(panel, list.length);
   }
@@ -541,6 +666,49 @@
     if (cachedLists.lose.length <= n) expanded.lose = false;
     renderPanel("gain");
     renderPanel("lose");
+  }
+
+  function applySectorFilter() {
+    cachedLists.gain = filterBySector(allLists.gain, sectorFilter);
+    cachedLists.lose = filterBySector(allLists.lose, sectorFilter);
+  }
+
+  function writeSectorHash() {
+    var loc = window.location;
+    var hist = window.history;
+    if (!loc || !hist || typeof hist.replaceState !== "function") return;
+    if (parseSectorHash(loc.hash) === sectorFilter) return;
+    try {
+      hist.replaceState(hist.state, "", loc.pathname + loc.search + sectorHash(sectorFilter));
+    } catch (e) {
+      /* file:// or sandboxed frames */
+    }
+  }
+
+  /** Select a sector (same key again → All). Collapse state resets on every change. */
+  function setSectorFilter(key, opts) {
+    var next = key || null;
+    if (next && opts && opts.toggle && next === sectorFilter) next = null;
+    if (lastRendered) next = resolveSectorFilter(next, heatmapItems(lastRendered));
+    if (next === sectorFilter) return;
+    sectorFilter = next;
+    expanded.gain = false;
+    expanded.lose = false;
+    writeSectorHash();
+    applySectorFilter();
+    if (lastRendered) renderHeatmap(lastRendered);
+    renderFilterState();
+    renderBothPanels();
+  }
+
+  function onHeatmapClick(ev) {
+    var t = ev.target;
+    if (!t || !t.closest) return;
+    var cell = t.closest(".af-hm-cell");
+    if (!cell || cell.disabled) return;
+    var key = cell.getAttribute("data-sector-key");
+    if (!key) return;
+    setSectorFilter(key, { toggle: true });
   }
 
   function render(data) {
@@ -572,9 +740,24 @@
         return compareWeighted(a, b, "lose");
       });
     }
-    cachedLists.gain = gainers;
-    cachedLists.lose = losers;
+    allLists.gain = gainers;
+    allLists.lose = losers;
+    lastRendered = data;
+    var items = heatmapItems(data);
+    sectorNames = {};
+    items.forEach(function (it) {
+      if (it && it.key) sectorNames[it.key] = it.name || it.key;
+    });
+    var kept = resolveSectorFilter(sectorFilter, items);
+    if (kept !== sectorFilter) {
+      sectorFilter = kept;
+      expanded.gain = false;
+      expanded.lose = false;
+      writeSectorHash();
+    }
+    applySectorFilter();
     renderHeatmap(data);
+    renderFilterState();
     renderBothPanels();
     $("afUpdated").textContent = (data && data.last_updated_label) || "Last updated —";
     var staleEl = $("afStale");
@@ -686,6 +869,29 @@
     sectorColor: sectorColor,
     sectorCellHtml: sectorCellHtml,
     relLuminance: relLuminance,
+    filterBySector: filterBySector,
+    resolveSectorFilter: resolveSectorFilter,
+    sectorHash: sectorHash,
+    parseSectorHash: parseSectorHash,
+    countLabel: countLabel,
+    emptyText: emptyText,
+    render: render,
+    setSectorFilter: setSectorFilter,
+    state: function () {
+      return {
+        sectorFilter: sectorFilter,
+        expanded: { gain: expanded.gain, lose: expanded.lose },
+        gain: cachedLists.gain.map(function (r) {
+          return r.symbol;
+        }),
+        lose: cachedLists.lose.map(function (r) {
+          return r.symbol;
+        }),
+      };
+    },
+    setExpanded: function (panel, v) {
+      expanded[panel] = !!v;
+    },
   };
 
   var lastTopN = null;
@@ -725,6 +931,17 @@
     });
     $("afGainBody").addEventListener("click", onTableClick);
     $("afLoseBody").addEventListener("click", onTableClick);
+    if (hmGrid) hmGrid.addEventListener("click", onHeatmapClick);
+    var clearFilter = function () {
+      setSectorFilter(null);
+    };
+    $("afSectorAll").addEventListener("click", clearFilter);
+    $("afFilterClear").addEventListener("click", clearFilter);
+    sectorFilter = parseSectorHash(window.location.hash);
+    renderFilterState();
+    window.addEventListener("hashchange", function () {
+      setSectorFilter(parseSectorHash(window.location.hash));
+    });
     lastTopN = topN();
     if (mobileMql) {
       if (mobileMql.addEventListener) mobileMql.addEventListener("change", onViewportChange);

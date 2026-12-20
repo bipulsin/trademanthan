@@ -1078,3 +1078,43 @@ def test_refresh_publishes_before_sector_heatmap_and_saves_it(monkeypatch):
     monkeypatch.setattr(job_mod, "_mem_snapshot", None)
     out = job_mod.refresh_snapshot(reason="test", now=_af_ist(2026, 12, 18, 10, 20), force=True)
     assert out["ok"] is True and len(saves) == 1
+
+
+def test_symbol_sector_keys_match_heatmap_card_keys():
+    """Every row's sector_key is exactly one heatmap card key (aliases canonicalised)."""
+    pairs = [
+        ("SBIN", "NSE_INDEX|Nifty PSU Bank"),
+        ("bajfinance", "NSE_INDEX|Nifty Financial Services"),
+        ("HDFCLIFE", "NSE_INDEX|Nifty Fin Service"),
+        ("ODD", "Banking"),
+        ("NOSECTOR", None),
+    ]
+    keys = sector_hm.symbol_sector_keys(pairs)
+    cards = {e["key"] for e in sector_hm.sector_index_entries(pairs)}
+    assert keys == {
+        "SBIN": "NSE_INDEX|Nifty PSU Bank",
+        "BAJFINANCE": "NSE_INDEX|Nifty Fin Service",
+        "HDFCLIFE": "NSE_INDEX|Nifty Fin Service",
+    }
+    assert set(keys.values()) <= cards
+
+    rows = [{"symbol": "SBIN", "pct_change": 2.0}, {"symbol": "ODD", "pct_change": -3.0}]
+    tagged = sector_hm.tag_rows_with_sector_keys(rows, keys)
+    assert [r["sector_key"] for r in tagged] == ["NSE_INDEX|Nifty PSU Bank", None]
+    assert "sector_key" not in rows[0]  # cached snapshot rows are not mutated
+
+
+def test_public_payload_tags_rows_gainers_losers_with_sector_key(monkeypatch):
+    import backend.services.active_futures.job as job_mod
+
+    monkeypatch.setattr(
+        job_mod.sector_hm, "load_symbol_sector_keys", lambda **k: {"SBIN": "NSE_INDEX|Nifty PSU Bank"}
+    )
+    row = {"symbol": "SBIN", "pct_change": 2.0}
+    out = job_mod._public_payload(
+        {"session_date": "2026-12-18", "rows": [row], "gainers": [row], "losers": []},
+        now=_af_ist(2026, 12, 18, 10, 5),
+    )
+    assert out["rows"][0]["sector_key"] == "NSE_INDEX|Nifty PSU Bank"
+    assert out["gainers"][0]["sector_key"] == "NSE_INDEX|Nifty PSU Bank"
+    assert out["losers"] == []
