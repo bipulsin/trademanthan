@@ -7,7 +7,10 @@
    */
   var AF_CONFIG = {
     POLL_MS: 30000,
-    TOP_N: 10,
+    TOP_N_DESKTOP: 10,
+    TOP_N_MOBILE: 3,
+    /** Same mobile breakpoint as settings.css / site mobile title bar */
+    MOBILE_MAX_WIDTH: 768,
     GAINER_MIN: 1,
     LOSER_MAX: -1,
     RVOL: {
@@ -31,7 +34,9 @@
   };
 
   var POLL_MS = AF_CONFIG.POLL_MS;
-  var TOP_N = AF_CONFIG.TOP_N;
+  var mobileMql = window.matchMedia
+    ? window.matchMedia("(max-width: " + AF_CONFIG.MOBILE_MAX_WIDTH + "px)")
+    : null;
   var OPENALGO_MODAL_SRC = "./openalgo-chart/openalgo-chart-modal.js?v=5";
   var lastGood = null;
   var pollTimer = null;
@@ -295,9 +300,19 @@
     return escapeHtml(s);
   }
 
+  function isMobileView() {
+    if (mobileMql) return mobileMql.matches;
+    return window.innerWidth <= AF_CONFIG.MOBILE_MAX_WIDTH;
+  }
+
+  function topN() {
+    return isMobileView() ? AF_CONFIG.TOP_N_MOBILE : AF_CONFIG.TOP_N_DESKTOP;
+  }
+
   function visibleSlice(list, isExpanded) {
-    if (isExpanded || list.length <= TOP_N) return list;
-    return list.slice(0, TOP_N);
+    var n = topN();
+    if (isExpanded || list.length <= n) return list;
+    return list.slice(0, n);
   }
 
   function syncPanelControls(panel, total) {
@@ -306,7 +321,9 @@
     var expandBtn = $(isGain ? "afGainExpand" : "afLoseExpand");
     var collapseBtn = $(isGain ? "afGainCollapse" : "afLoseCollapse");
     var isExp = !!expanded[panel];
-    var needsToggle = total > TOP_N;
+    var n = topN();
+    var needsToggle = total > n;
+    collapseBtn.title = "Show top " + n;
     controls.hidden = !needsToggle;
     if (!needsToggle) {
       expandBtn.hidden = true;
@@ -332,6 +349,14 @@
       .join("");
     empty.hidden = list.length > 0;
     syncPanelControls(panel, list.length);
+  }
+
+  function renderBothPanels() {
+    var n = topN();
+    if (cachedLists.gain.length <= n) expanded.gain = false;
+    if (cachedLists.lose.length <= n) expanded.lose = false;
+    renderPanel("gain");
+    renderPanel("lose");
   }
 
   function render(data) {
@@ -365,22 +390,8 @@
     }
     cachedLists.gain = gainers;
     cachedLists.lose = losers;
-    if (gainers.length <= TOP_N) expanded.gain = false;
-    if (losers.length <= TOP_N) expanded.lose = false;
-    renderPanel("gain");
-    renderPanel("lose");
+    renderBothPanels();
     $("afUpdated").textContent = (data && data.last_updated_label) || "Last updated —";
-    var sessionEl = $("afSessionLabel");
-    if (sessionEl) {
-      var sess =
-        (data && (data.display_session_label || data.display_session || data.as_of_date || data.session_date)) ||
-        "";
-      if (sess) {
-        sessionEl.textContent = data.showing_prior_session ? "showing " + sess : "session " + sess;
-      } else {
-        sessionEl.textContent = "session —";
-      }
-    }
     var staleEl = $("afStale");
     if (data && data.stale) {
       staleEl.hidden = false;
@@ -480,7 +491,18 @@
     rvolIcon: rvolIcon,
     rvolHtml: rvolHtml,
     formatVolume: formatVolume,
+    topN: topN,
   };
+
+  var lastTopN = null;
+  function onViewportChange() {
+    var n = topN();
+    if (n === lastTopN) return;
+    lastTopN = n;
+    expanded.gain = false;
+    expanded.lose = false;
+    renderBothPanels();
+  }
 
   document.addEventListener("DOMContentLoaded", function () {
     $("afRefresh").addEventListener("click", function () {
@@ -504,6 +526,13 @@
     });
     $("afGainBody").addEventListener("click", onTableClick);
     $("afLoseBody").addEventListener("click", onTableClick);
+    lastTopN = topN();
+    if (mobileMql) {
+      if (mobileMql.addEventListener) mobileMql.addEventListener("change", onViewportChange);
+      else if (mobileMql.addListener) mobileMql.addListener(onViewportChange);
+    }
+    window.addEventListener("resize", onViewportChange);
+    window.addEventListener("orientationchange", onViewportChange);
     load();
     startPoll();
   });

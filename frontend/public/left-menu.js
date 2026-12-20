@@ -36,7 +36,7 @@ class LeftMenu {
 
     isThemePage() {
         const path = window.location.pathname;
-        return /desktop|dashboard|cargpt|broker|strategy|reports|settings|carsetup|arbitrage|pivot-breakout|intraoption|stockOptions|stockoptions|multiLegOptions|multilegoptions|smartfuture|vajrafutures|dailyfutures|volumemismatchfutures|admintwc|kavachIgnitionDiag|rs-journey|future_screener|future-screener|momentx|mxback|tradelog|kavach-bt-checkpoint|commDiv|commdiv|havwap|divtest|analysis|iron-condor|dailyRSchecklist|tarang|mtf-swing|mtfswing|open-low-high|openlowhigh|camarilla-edge|camarillaedge|kairos|LunchEdge|lunchedge/.test(path);
+        return /desktop|dashboard|cargpt|broker|strategy|reports|settings|carsetup|arbitrage|pivot-breakout|intraoption|stockOptions|stockoptions|multiLegOptions|multilegoptions|smartfuture|vajrafutures|dailyfutures|volumemismatchfutures|admintwc|kavachIgnitionDiag|rs-journey|future_screener|future-screener|momentx|mxback|tradelog|kavach-bt-checkpoint|commDiv|commdiv|havwap|divtest|analysis|iron-condor|dailyRSchecklist|tarang|mtf-swing|mtfswing|open-low-high|openlowhigh|camarilla-edge|camarillaedge|kairos|activeFutures|LunchEdge|lunchedge/.test(path);
     }
 
     getCurrentPage() {
@@ -68,6 +68,7 @@ class LeftMenu {
         if (path.includes('mtf-swing') || path.includes('mtfswing')) return 'mtf-swing';
         if (path.includes('camarilla-edge') || path.includes('camarillaedge')) return 'camarilla-edge';
         if (path.includes('kairos')) return 'kairos';
+        if (path.toLowerCase().includes('activefutures')) return 'activefutures';
         if (path.toLowerCase().includes('lunchedge')) return 'lunchedge';
         if (path.includes('momentxlog')) return 'momentx';
         if (path.includes('mxback') || path.includes('mXback')) return 'momentx';
@@ -1130,6 +1131,7 @@ class LeftMenu {
             'mtf-swing': 'MTF Swing',
             'camarilla-edge': 'TWCTO Camarilla Edge',
             kairos: 'TWCTO KAIROS',
+            activefutures: 'TWCTO Dynamis',
             lunchedge: 'LunchEdge',
             commdiv: 'Commodities Div',
             dailyRSchecklist: 'TWCTO Kavach',
@@ -1256,6 +1258,7 @@ class LeftMenu {
             case 'bowarrow': return 'bowarrow.html';
             case 'camarilla-edge': return 'camarilla-edge.html';
             case 'kairos': return 'kairos.html';
+            case 'activefutures': return 'activeFutures.html';
             case 'lunchedge': return 'LunchEdge.html';
             case 'commdiv': return 'commDiv.html';
             case 'multilegoptions': return 'multiLegOptions.html';

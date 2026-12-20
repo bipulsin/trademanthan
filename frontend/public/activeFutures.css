@@ -54,6 +54,14 @@ body.af-page.theme-page {
     margin: 0 auto;
     padding: 20px 18px 40px;
     box-sizing: border-box;
+    /* settings.css sets body line-height 1.6; keep table rows compact */
+    line-height: normal;
+}
+
+body.af-page .main-content-area,
+body.af-page .right-panel {
+    flex: 1;
+    min-width: 0;
 }
 
 .af-header {
@@ -90,19 +98,6 @@ body.af-page.theme-page {
     font-weight: 600;
     letter-spacing: 0.22em;
     color: var(--accent-dim);
-}
-
-.af-sub {
-    margin: 4px 0 0;
-    color: var(--muted);
-    font-size: 13px;
-}
-
-#afSessionLabel {
-    font-family: var(--font-mono);
-    font-size: 12px;
-    letter-spacing: 0.02em;
-    color: var(--muted);
 }
 
 .af-header-aside {
@@ -354,6 +349,12 @@ body.af-page.theme-page {
 .af-collapse-btn:hover {
     color: var(--text);
     border-color: var(--accent);
+}
+
+.af-panel-controls[hidden],
+.af-expand-btn[hidden],
+.af-collapse-btn[hidden] {
+    display: none;
 }
 
 @media (max-width: 900px) {

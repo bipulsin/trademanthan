@@ -89,3 +89,17 @@ test("rvolHtml handles missing volume without throwing", () => {
   assert.equal(t.rvolIcon(120), "⚠️");
   assert.equal(t.rvolIcon(50), "❌");
 });
+
+test("topN is 10 on desktop and 3 at mobile breakpoint", () => {
+  const g = loadAf();
+  assert.equal(g.AF_CONFIG.TOP_N_DESKTOP, 10);
+  assert.equal(g.AF_CONFIG.TOP_N_MOBILE, 3);
+  g.innerWidth = 1280;
+  assert.equal(g.__afTest.topN(), 10);
+  g.innerWidth = 390;
+  assert.equal(g.__afTest.topN(), 3);
+  g.innerWidth = 768;
+  assert.equal(g.__afTest.topN(), 3);
+  g.innerWidth = 769;
+  assert.equal(g.__afTest.topN(), 10);
+});

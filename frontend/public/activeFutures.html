@@ -13,16 +13,28 @@
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
     <link href="https://fonts.googleapis.com/css2?family=Syne:wght@600;700;800&family=DM+Sans:ital,opsz,wght@0,9..40,400;0,9..40,500;0,9..40,600;0,9..40,700&family=IBM+Plex+Mono:wght@400;500;600&display=swap" rel="stylesheet" />
     <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.0.0/css/all.min.css" />
+    <link rel="stylesheet" href="settings.css?v=2" />
+    <link rel="stylesheet" href="left-menu.css?v=3.48" />
     <link rel="stylesheet" href="theme.css?v=1.4" />
-    <link rel="stylesheet" href="activeFutures.css?v=7" />
+    <link rel="stylesheet" href="stockOptions.css?v=28" />
+    <link rel="stylesheet" href="activeFutures.css?v=8" />
 </head>
-<body class="af-page theme-page" data-theme="dark">
-    <main class="af-wrap">
+<body class="af-page stock-options-page theme-page left-menu-web-hamburger stock-options-body" data-theme="dark">
+    <div class="mobile-title-bar">
+        <button class="mobile-menu-toggle" id="mobileMenuToggle" type="button" aria-label="Menu"><i class="fas fa-bars"></i></button>
+        <div class="mobile-title-content">
+            <img src="tradewithcto-logo.png" alt="TradeWithCTO" class="mobile-logo" />
+            <h1 class="mobile-title">TWCTO Dynamis</h1>
+        </div>
+    </div>
+    <div class="app-container app-with-left-menu">
+    <div id="left-menu-container"></div>
+    <main class="right-panel main-content-area">
+    <div class="af-wrap">
         <header class="af-header">
             <div>
                 <h1 class="af-title"><i class="fas fa-chart-line" aria-hidden="true"></i> Dynamis <span class="af-title-greek" lang="el">(δύναμις)</span></h1>
                 <p class="af-tagline">MARKET MOMENTUM INTELLIGENCE</p>
-                <p class="af-sub">Current-month stock futures · % change vs day’s open · 15m candles · <span id="afSessionLabel">session —</span></p>
             </div>
             <div class="af-header-aside">
                 <span class="af-updated" id="afUpdated">Last updated —</span>
@@ -59,7 +71,7 @@
                     <button type="button" class="af-expand-btn" id="afGainExpand" title="Show all" aria-label="Show all gainers" hidden>
                         <i class="fas fa-chevron-down" aria-hidden="true"></i>
                     </button>
-                    <button type="button" class="af-collapse-btn" id="afGainCollapse" title="Show top 10" aria-label="Collapse gainers" hidden>
+                    <button type="button" class="af-collapse-btn" id="afGainCollapse" title="Show top" aria-label="Collapse gainers" hidden>
                         <i class="fas fa-chevron-up" aria-hidden="true"></i>
                     </button>
                 </div>
@@ -90,14 +102,17 @@
                     <button type="button" class="af-expand-btn" id="afLoseExpand" title="Show all" aria-label="Show all losers" hidden>
                         <i class="fas fa-chevron-down" aria-hidden="true"></i>
                     </button>
-                    <button type="button" class="af-collapse-btn" id="afLoseCollapse" title="Show top 10" aria-label="Collapse losers" hidden>
+                    <button type="button" class="af-collapse-btn" id="afLoseCollapse" title="Show top" aria-label="Collapse losers" hidden>
                         <i class="fas fa-chevron-up" aria-hidden="true"></i>
                     </button>
                 </div>
                 <p class="af-empty" id="afLoseEmpty">No stock futures with % change below −1%.</p>
             </section>
         </div>
+    </div>
     </main>
-    <script src="activeFutures.js?v=7"></script>
+    </div>
+    <script src="left-menu.js?v=3.93"></script>
+    <script src="activeFutures.js?v=8"></script>
 </body>
 </html>
