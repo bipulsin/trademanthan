@@ -24,7 +24,8 @@ class FakeUpstox:
 
     def get_market_quote_snapshots_batch(self, keys, max_per_request=100, *, request_timeout=20, max_retries=2):
         assert max_retries == 1, "daily futures quote requests must be single-attempt"
-        if max_per_request == 1:
+        if request_timeout == dfs.DF_MANUAL_SINGLE_TIMEOUT_S:
+            assert len(keys) == 1
             k = keys[0]
             self.single_calls.append(k)
             self.last_http_status = self.single_status.get(k, 200)
@@ -42,6 +43,13 @@ class FakeUpstox:
 
 def _row(sid, ik, ltp=None, as_of=None):
     return {"screening_id": sid, "instrument_key": ik, "ltp": ltp, "ltp_as_of": as_of, "session_vwap": None}
+
+
+@pytest.fixture(autouse=True)
+def _clear_ltp_memo():
+    dfs._DF_LTP_MEMO.clear()
+    yield
+    dfs._DF_LTP_MEMO.clear()
 
 
 def test_auto_path_captures_partial_batch_and_marks_missing_stale():
@@ -80,6 +88,21 @@ def test_auto_path_recent_as_of_not_flagged_stale():
     up = FakeUpstox({})
     dfs._apply_live_ltps_to_picks_and_running(picks, [], [], persist_screening=False, upstox=up)
     assert picks[0]["ltp_stale"] is False
+
+
+def test_auto_path_keeps_previous_memo_value_for_unpersisted_rows():
+    first = [_row(None, "NSE_FO|D", None)]
+    dfs._apply_live_ltps_to_picks_and_running(
+        first, [], [], persist_screening=False, upstox=FakeUpstox({"NSE_FO|D": _snap(50.0)})
+    )
+    assert first[0]["ltp"] == 50.0
+
+    later = [_row(None, "NSE_FO|D", None)]
+    up = FakeUpstox({}, batch_status=429)
+    dfs._apply_live_ltps_to_picks_and_running(later, [], [], persist_screening=False, upstox=up)
+    assert up.single_calls == []
+    assert later[0]["ltp"] == 50.0
+    assert later[0]["ltp_as_of"] == first[0]["ltp_as_of"]
 
 
 def test_auto_path_persists_only_returned_rows(monkeypatch):
@@ -150,7 +173,7 @@ def _manual_env(monkeypatch):
     monkeypatch.setattr(
         dfs,
         "_workspace_quote_targets",
-        lambda uid, td: [(10, "NSE_FO|R"), (1, "NSE_FO|A"), (2, "NSE_FO|B")],
+        lambda uid, td: [(10, "NSE_FO|R"), (1, "NSE_FO|A"), (2, "NSE_FO|B"), (None, "NSE_FO|DIV")],
     )
     monkeypatch.setattr(dfs, "_persist_screening_ltps", lambda by_sid, as_of: saved.update(by_sid))
     monkeypatch.setattr(dfs, "_DF_MANUAL_RATE_LIMITED_UNTIL", 0.0)
@@ -158,13 +181,17 @@ def _manual_env(monkeypatch):
 
 
 def test_manual_refresh_workspace_quotes_counts_and_persists(_manual_env):
-    up = FakeUpstox({"NSE_FO|R": _snap(5.0), "NSE_FO|A": _snap(6.0)}, singles={"NSE_FO|B": _snap(7.0)})
+    up = FakeUpstox(
+        {"NSE_FO|R": _snap(5.0), "NSE_FO|A": _snap(6.0)},
+        singles={"NSE_FO|B": _snap(7.0), "NSE_FO|DIV": _snap(8.0)},
+    )
     out = dfs.manual_refresh_workspace_quotes(42, upstox=up)
-    assert out["requested"] == 3 and out["updated"] == 3
-    assert out["batch_updated"] == 2 and out["single_updated"] == 1
-    assert out["message"] == "Updated 3/3"
-    assert up.single_calls == ["NSE_FO|B"]
+    assert out["requested"] == 4 and out["updated"] == 4
+    assert out["batch_updated"] == 2 and out["single_updated"] == 2
+    assert out["message"] == "Updated 4/4"
+    assert up.single_calls == ["NSE_FO|B", "NSE_FO|DIV"]
     assert _manual_env == {10: 5.0, 1: 6.0, 2: 7.0}
+    assert dfs._DF_LTP_MEMO["NSE_FO|DIV"][0] == 8.0
 
 
 def test_manual_refresh_rate_limit_sets_cooldown(_manual_env):

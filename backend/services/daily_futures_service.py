@@ -3627,16 +3627,45 @@ def _batch_quote_snapshots(
     return out, statuses
 
 
-def _ltp_is_stale(as_of: Any, now: datetime) -> bool:
+def _parse_as_of(as_of: Any) -> Optional[datetime]:
     if not as_of:
-        return True
+        return None
     try:
         ts = as_of if isinstance(as_of, datetime) else datetime.fromisoformat(str(as_of))
     except (TypeError, ValueError):
+        return None
+    return IST.localize(ts) if ts.tzinfo is None else ts
+
+
+def _ltp_is_stale(as_of: Any, now: datetime) -> bool:
+    ts = _parse_as_of(as_of)
+    if ts is None:
         return True
-    if ts.tzinfo is None:
-        ts = IST.localize(ts)
     return (now - ts).total_seconds() > DF_LTP_STALE_AFTER_S
+
+
+# Last captured LTP per instrument (single uvicorn process). Covers rows whose LTP is not
+# persisted (divergence picks) so a missed batch still shows the previous value.
+_DF_LTP_MEMO: Dict[str, Tuple[float, str]] = {}
+
+
+def _memo_snapshot_ltps(snaps: Dict[str, Dict[str, Any]], as_of_iso: str) -> None:
+    for k, sn in snaps.items():
+        lp = _ltp_from_snapshot_row(sn)
+        if lp is not None:
+            _DF_LTP_MEMO[k] = (round(lp, 4), as_of_iso)
+
+
+def _fill_ltp_from_memo(r: Dict[str, Any], now: datetime) -> None:
+    """Use the memoised LTP when it is newer than the row's; then set ltp_stale."""
+    ik = (r.get("instrument_key") or "").strip()
+    memo = _DF_LTP_MEMO.get(ik) if ik else None
+    if memo is not None:
+        row_ts = _parse_as_of(r.get("ltp_as_of"))
+        memo_ts = _parse_as_of(memo[1])
+        if r.get("ltp") is None or row_ts is None or (memo_ts is not None and memo_ts > row_ts):
+            r["ltp"], r["ltp_as_of"] = memo
+    r["ltp_stale"] = _ltp_is_stale(r.get("ltp_as_of"), now)
 
 
 def _persist_screening_ltps(by_screening: Dict[int, float], as_of: datetime) -> None:
@@ -3695,6 +3724,7 @@ def _apply_live_ltps_to_picks_and_running(
     snaps, _statuses = _batch_quote_snapshots(upstox, uniq_keys)
     now = datetime.now(IST)
     now_iso = now.isoformat()
+    _memo_snapshot_ltps(snaps, now_iso)
 
     by_screening: Dict[int, float] = {}
     for r in combined:
@@ -3710,7 +3740,7 @@ def _apply_live_ltps_to_picks_and_running(
             if sid is not None:
                 by_screening[int(sid)] = lp_r
         else:
-            r["ltp_stale"] = _ltp_is_stale(r.get("ltp_as_of"), now)
+            _fill_ltp_from_memo(r, now)
         if r.get("session_vwap") is None and sn:
             sv = _safe_float(sn.get("average_price"))
             if sv is not None and sv > 0:
@@ -3799,8 +3829,11 @@ def refresh_quotes_batch_then_single(
     }
 
 
-def _workspace_quote_targets(user_id: int, trade_date: date) -> List[Tuple[int, str]]:
-    """(screening_id, instrument_key) for the user's running trades first, then today's screenings."""
+def _workspace_quote_targets(user_id: int, trade_date: date) -> List[Tuple[Optional[int], str]]:
+    """
+    (screening_id, instrument_key): the user's running trades first, then today's screenings,
+    then divergence picks (screening_id None — their LTP is memoised, not persisted).
+    """
     with engine.connect() as conn:
         running = conn.execute(
             text(
@@ -3824,8 +3857,8 @@ def _workspace_quote_targets(user_id: int, trade_date: date) -> List[Tuple[int, 
             ),
             {"d": str(trade_date)},
         ).fetchall()
-    out: List[Tuple[int, str]] = []
-    seen: Set[Tuple[int, str]] = set()
+    out: List[Tuple[Optional[int], str]] = []
+    seen: Set[Tuple[Optional[int], str]] = set()
     for sid, ik in list(running) + list(screenings):
         ik_s = str(ik or "").strip()
         if sid is None or not ik_s:
@@ -3834,6 +3867,17 @@ def _workspace_quote_targets(user_id: int, trade_date: date) -> List[Tuple[int, 
         if pair not in seen:
             seen.add(pair)
             out.append(pair)
+    try:
+        from backend.services.premium_futures_divergence import DbDivergenceStore, divergence_workspace_picks
+
+        div_bull, div_bear = divergence_workspace_picks(DbDivergenceStore(), trade_date)
+        for p in list(div_bull) + list(div_bear):
+            ik_s = str(p.get("instrument_key") or "").strip()
+            if ik_s and (None, ik_s) not in seen:
+                seen.add((None, ik_s))
+                out.append((None, ik_s))
+    except Exception as e:
+        logger.warning("daily_futures: divergence quote targets skipped: %s", e)
     return out
 
 
@@ -3901,10 +3945,11 @@ def manual_refresh_workspace_quotes(user_id: int, *, upstox: Any = None) -> Dict
 
         now = datetime.now(IST)
         snaps = res["snaps"]
+        _memo_snapshot_ltps(snaps, now.isoformat())
         by_screening: Dict[int, float] = {}
         for sid, ik in pairs:
             lp = _ltp_from_snapshot_row(snaps.get(ik))
-            if lp is not None:
+            if lp is not None and sid is not None:
                 by_screening[int(sid)] = round(lp, 4)
         _persist_screening_ltps(by_screening, now)
 
@@ -4749,7 +4794,7 @@ def get_workspace(
     _now_stale = datetime.now(IST)
     for _r in list(_picks_for_quotes) + list(running) + list(closed):
         if "ltp_stale" not in _r:
-            _r["ltp_stale"] = _ltp_is_stale(_r.get("ltp_as_of"), _now_stale)
+            _fill_ltp_from_memo(_r, _now_stale)
 
     # For What-If continuing: after session close, treat current LTP as 15:15 close.
     if closed and now_ist.time() >= dt_time(15, 15):
@@ -5110,6 +5155,10 @@ def get_workspace(
             _apply_live_ltps_to_picks_and_running(
                 list(div_bull) + list(div_bear), [], [], persist_screening=False
             )
+        else:
+            _now_div = datetime.now(IST)
+            for _r in list(div_bull) + list(div_bear):
+                _fill_ltp_from_memo(_r, _now_div)
     except Exception as e:
         logger.warning("daily_futures: divergence picks merge skipped: %s", e)
 
