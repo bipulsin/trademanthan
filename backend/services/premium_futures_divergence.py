@@ -511,10 +511,23 @@ class MemoryDivergenceStore:
         self.picks: Dict[Tuple[date, str, str], Dict[str, Any]] = {}
         self.could: List[Dict[str, Any]] = []
         self._seq = 0
+        self.contract_resolver: Optional[Callable[[str], Optional[Dict[str, Any]]]] = None
 
     def get_pick(self, trade_date: date, underlying: str, side: str) -> Optional[Dict[str, Any]]:
         row = self.picks.get((trade_date, underlying, side))
         return dict(row) if row else None
+
+    def current_contract(self, underlying: str) -> Optional[Dict[str, Any]]:
+        fn = self.contract_resolver
+        return fn(underlying) if callable(fn) else None
+
+    def update_pick_contract(
+        self, trade_date: date, underlying: str, side: str, fut_symbol: str, instrument_key: str
+    ) -> None:
+        row = self.picks.get((trade_date, underlying, side))
+        if row and row.get("active"):
+            row["fut_symbol"] = fut_symbol
+            row["instrument_key"] = instrument_key
 
     def save_pick(self, row: Dict[str, Any]) -> Dict[str, Any]:
         key = (row["trade_date"], row["underlying"], row["side"])
@@ -809,6 +822,38 @@ class DbDivergenceStore:
                     """
                 ),
                 {"d": trade_date.isoformat(), "u": underlying, "ts": _naive(datetime.now(IST))},
+            )
+            db.commit()
+        except Exception:
+            db.rollback()
+            raise
+        finally:
+            db.close()
+
+    def current_contract(self, underlying: str) -> Optional[Dict[str, Any]]:
+        from backend.services.futures_contract_resolver import resolve_current_future
+
+        return resolve_current_future(underlying)
+
+    def update_pick_contract(
+        self, trade_date: date, underlying: str, side: str, fut_symbol: str, instrument_key: str
+    ) -> None:
+        """Re-point an open pick at another contract; updated_at (last hit) is left alone."""
+        self.ensure()
+        from backend.database import SessionLocal
+
+        db = SessionLocal()
+        try:
+            db.execute(
+                text(
+                    """
+                    UPDATE premium_futures_divergence_pick
+                    SET fut_symbol = :fs, instrument_key = :ik
+                    WHERE trade_date = CAST(:d AS DATE) AND underlying = :u AND side = :s
+                      AND active = TRUE
+                    """
+                ),
+                {"fs": fut_symbol, "ik": instrument_key, "d": trade_date.isoformat(), "u": underlying, "s": side},
             )
             db.commit()
         except Exception:
@@ -1421,10 +1466,45 @@ def _carry_waiting_go_picks(store: Any, trade_date: date) -> None:
         logger.warning("premium_futures waiting-for-GO carry failed", exc_info=True)
 
 
+def _roll_pick_contracts(store: Any, trade_date: date) -> int:
+    """Point the session's open picks at the current-month future.
+
+    Waiting-for-GO picks are carried across sessions and would otherwise keep the
+    contract from their DIV day, which expires and stops quoting.
+    """
+    resolve = getattr(store, "current_contract", None)
+    update = getattr(store, "update_pick_contract", None)
+    if not callable(resolve) or not callable(update):
+        return 0
+    moved = 0
+    try:
+        for pick in store.active_picks(trade_date):
+            und = pick.get("underlying")
+            cur = resolve(und)
+            ik = str((cur or {}).get("instrument_key") or "").strip()
+            if not ik or ik == str(pick.get("instrument_key") or "").strip():
+                continue
+            fs = str(cur.get("fut_symbol") or "").strip() or str(pick.get("fut_symbol") or und)
+            update(trade_date, und, pick.get("side"), fs, ik)
+            logger.info(
+                "premium_futures divergence pick contract rolled und=%s side=%s %s -> %s (%s)",
+                und,
+                pick.get("side"),
+                pick.get("instrument_key"),
+                ik,
+                fs,
+            )
+            moved += 1
+    except Exception:
+        logger.warning("premium_futures divergence pick contract roll failed", exc_info=True)
+    return moved
+
+
 def divergence_workspace_picks(
     store: Any, trade_date: date
 ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
     _carry_waiting_go_picks(store, trade_date)
+    _roll_pick_contracts(store, trade_date)
     bull: List[Dict[str, Any]] = []
     bear: List[Dict[str, Any]] = []
     for pick in store.active_picks(trade_date):

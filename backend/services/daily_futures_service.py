@@ -3690,6 +3690,19 @@ def _persist_screening_ltps(by_screening: Dict[int, float], as_of: datetime) -> 
         logger.warning("daily_futures: persist LTP to screening failed: %s", e)
 
 
+def _remap_expired_pick_contracts(rows: List[Dict[str, Any]]) -> int:
+    try:
+        from backend.services.futures_contract_resolver import remap_expired_contracts
+
+        n = remap_expired_contracts(rows)
+    except Exception as e:
+        logger.warning("daily_futures: expired contract remap skipped: %s", e)
+        return 0
+    if n:
+        logger.info("daily_futures: quoting %d pick row(s) on the current contract (stored key expired)", n)
+    return n
+
+
 def _apply_live_ltps_to_picks_and_running(
     picks: List[Dict[str, Any]],
     running: List[Dict[str, Any]],
@@ -3706,7 +3719,10 @@ def _apply_live_ltps_to_picks_and_running(
     the manual Refresh moments ago). Rows the batch returned get ``ltp_as_of`` = now.
     Also fills session_vwap from the batch snapshot (Target Entry column on dailyfutures UI).
     Per-symbol fills happen only via the manual Refresh (manual_refresh_workspace_quotes).
+    Pick rows on an expired future are quoted on the current contract; running/closed trades
+    keep the contract they were traded in.
     """
+    _remap_expired_pick_contracts(picks)
     combined: List[Dict[str, Any]] = list(running) + list(picks) + list(closed or [])
     uniq_keys: List[str] = []
     seen: Set[str] = set()
@@ -3737,7 +3753,7 @@ def _apply_live_ltps_to_picks_and_running(
             r["ltp_as_of"] = now_iso
             r["ltp_stale"] = False
             sid = r.get("screening_id")
-            if sid is not None:
+            if sid is not None and not r.get("original_instrument_key"):
                 by_screening[int(sid)] = lp_r
         else:
             _fill_ltp_from_memo(r, now)
@@ -3849,7 +3865,7 @@ def _workspace_quote_targets(user_id: int, trade_date: date) -> List[Tuple[Optio
         screenings = conn.execute(
             text(
                 """
-                SELECT id, instrument_key
+                SELECT id, instrument_key, underlying, future_symbol
                 FROM daily_futures_screening
                 WHERE trade_date = CAST(:d AS DATE)
                 ORDER BY conviction_score DESC NULLS LAST, underlying
@@ -3857,13 +3873,22 @@ def _workspace_quote_targets(user_id: int, trade_date: date) -> List[Tuple[Optio
             ),
             {"d": str(trade_date)},
         ).fetchall()
+    screening_rows = [
+        {"screening_id": r[0], "instrument_key": r[1], "underlying": r[2], "future_symbol": r[3]}
+        for r in screenings
+    ]
+    _remap_expired_pick_contracts(screening_rows)
     out: List[Tuple[Optional[int], str]] = []
     seen: Set[Tuple[Optional[int], str]] = set()
-    for sid, ik in list(running) + list(screenings):
+    pairs: List[Tuple[Any, Any]] = [(r[0], r[1]) for r in running if r[0] is not None] + [
+        (None if r.get("original_instrument_key") else r["screening_id"], r["instrument_key"])
+        for r in screening_rows
+    ]
+    for sid, ik in pairs:
         ik_s = str(ik or "").strip()
-        if sid is None or not ik_s:
+        if not ik_s:
             continue
-        pair = (int(sid), ik_s)
+        pair = (None if sid is None else int(sid), ik_s)
         if pair not in seen:
             seen.add(pair)
             out.append(pair)
@@ -4791,6 +4816,8 @@ def get_workspace(
                 _apply_live_ltps_to_picks_and_running(_picks_for_quotes, running, closed, persist_screening=True)
         except Exception as e:
             logger.warning("daily_futures: live LTP refresh failed: %s", e, exc_info=True)
+    else:
+        _remap_expired_pick_contracts(_picks_for_quotes)
     _now_stale = datetime.now(IST)
     for _r in list(_picks_for_quotes) + list(running) + list(closed):
         if "ltp_stale" not in _r:
@@ -5156,6 +5183,7 @@ def get_workspace(
                 list(div_bull) + list(div_bear), [], [], persist_screening=False
             )
         else:
+            _remap_expired_pick_contracts(list(div_bull) + list(div_bear))
             _now_div = datetime.now(IST)
             for _r in list(div_bull) + list(div_bear):
                 _fill_ltp_from_memo(_r, _now_div)
