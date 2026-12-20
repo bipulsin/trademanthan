@@ -181,6 +181,51 @@ body.daily-futures-page .mobile-title-content i {
     flex-wrap: wrap;
 }
 
+.df-header-aside {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    margin-left: auto;
+}
+
+.df-refresh-status {
+    color: var(--muted);
+    font-size: 0.82rem;
+    text-align: right;
+}
+
+.df-refresh-status.is-ok { color: var(--accent); }
+.df-refresh-status.is-warn { color: var(--warn); }
+.df-refresh-status.is-err { color: var(--danger); }
+
+.df-refresh {
+    border: 1px solid var(--line);
+    background: var(--bg2);
+    color: var(--text);
+    border-radius: 8px;
+    width: 34px;
+    height: 34px;
+    flex: 0 0 auto;
+    cursor: pointer;
+}
+
+.df-refresh:hover:not(:disabled) { border-color: var(--accent); color: var(--accent); }
+.df-refresh:disabled { opacity: 0.6; cursor: progress; }
+
+.df-ltp-stale {
+    color: var(--muted);
+    border-bottom: 1px dotted var(--warn);
+    cursor: help;
+}
+
+.df-ltp-asof {
+    display: block;
+    font-size: 0.68rem;
+    line-height: 1.1;
+    color: var(--warn);
+    opacity: 0.85;
+}
+
 @media (max-width: 768px) {
     body.daily-futures-page .df-page {
         padding: 16px 14px 40px;
@@ -192,6 +237,9 @@ body.daily-futures-page .mobile-title-content i {
     .df-header-row {
         flex-direction: column;
         align-items: flex-start;
+    }
+    .df-header-aside {
+        margin-left: 0;
     }
 }
 

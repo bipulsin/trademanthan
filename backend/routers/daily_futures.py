@@ -18,6 +18,7 @@ from backend.models.user import User
 from backend.routers.auth import get_user_from_token, oauth2_scheme
 from backend.services.chartink_scan_bridge import chartink_payload_for_scan, run_scan_chartink_ingest
 from backend.services.daily_futures_service import (
+    DailyFuturesQuoteRefreshBusy,
     confirm_buy,
     confirm_sell,
     df_chartink_accum_finalize_payload,
@@ -29,6 +30,7 @@ from backend.services.daily_futures_service import (
     get_workspace_running_enriched,
     get_workspace_trade_if_could,
     get_workspace,
+    manual_refresh_workspace_quotes,
     manual_update_conviction_vwap,
     normalize_symbols_from_payload,
     parse_daily_futures_chartink_webhook_body,
@@ -82,11 +84,15 @@ class ManualConvictionVwapBody(BaseModel):
 @router.get("/workspace")
 def daily_futures_workspace(
     lite: bool = False,
+    quotes: bool = True,
     user: User = Depends(_auth_user),
     db: Session = Depends(get_db),
 ) -> Dict[str, Any]:
-    """Today's picks, running orders, closed trades + PnL summary for the logged-in user."""
-    return get_workspace(db, user.id, lite_mode=bool(lite))
+    """
+    Today's picks, running orders, closed trades + PnL summary for the logged-in user.
+    quotes=0 serves stored LTPs without an Upstox quote request (used after a rate-limited Refresh).
+    """
+    return get_workspace(db, user.id, lite_mode=bool(lite), live_quotes=bool(quotes))
 
 
 @router.get("/workspace/running-enriched")
@@ -105,6 +111,18 @@ def daily_futures_workspace_trade_if_could(
 ) -> Dict[str, Any]:
     """Trade-if-could rows fetched independently to avoid full workspace timeouts."""
     return get_workspace_trade_if_could(db, user.id)
+
+
+@router.post("/quotes/refresh")
+async def daily_futures_quotes_refresh(user: User = Depends(_auth_user)) -> Dict[str, Any]:
+    """
+    Refresh button: one batch quote request, then paced single-symbol requests only for
+    symbols the batch missed (stops on 429). Blocking Upstox I/O runs in the threadpool.
+    """
+    try:
+        return await run_in_threadpool(manual_refresh_workspace_quotes, user.id)
+    except DailyFuturesQuoteRefreshBusy:
+        raise HTTPException(status_code=409, detail="A quote refresh is already running — try again shortly")
 
 
 @router.post("/order/buy")

@@ -499,6 +499,7 @@ class UpstoxService:
             API response data or None
         """
         last_error = None
+        self.last_http_status = None
 
         # Pace candle requests through the shared process-wide budget so all jobs
         # don't collectively blow Upstox's per-user historical-candle rate limit.
@@ -589,6 +590,7 @@ class UpstoxService:
                     raise ValueError(f"Unsupported HTTP method: {method}")
 
                 status = int(response.status_code)
+                self.last_http_status = status
                 body_snip = (response.text or "")[:300]
                 rl_snip = self._rate_limit_header_snip(response)
                 

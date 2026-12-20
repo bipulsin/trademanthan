@@ -522,6 +522,52 @@ def ensure_daily_futures_tables() -> None:
                 )
 
 
+_DF_LTP_AS_OF_READY: Optional[bool] = None
+_DF_LTP_AS_OF_LOCK = threading.Lock()
+
+
+def _ensure_ltp_as_of_column() -> bool:
+    """
+    ``daily_futures_screening.ltp_as_of`` stamps when ``ltp`` was last captured from Upstox.
+    Migrated separately from ensure_daily_futures_tables so a lock timeout there cannot leave
+    workspace SELECTs referencing a missing column; callers fall back to NULL when False.
+    """
+    global _DF_LTP_AS_OF_READY
+    if _DF_LTP_AS_OF_READY is not None:
+        return _DF_LTP_AS_OF_READY
+    with _DF_LTP_AS_OF_LOCK:
+        if _DF_LTP_AS_OF_READY is not None:
+            return _DF_LTP_AS_OF_READY
+        check_sql = text(
+            "SELECT 1 FROM information_schema.columns "
+            "WHERE table_name = 'daily_futures_screening' AND column_name = 'ltp_as_of'"
+        )
+        try:
+            with engine.connect() as conn:
+                ok = conn.execute(check_sql).first() is not None
+        except Exception as e:
+            logger.warning("daily_futures: ltp_as_of column check failed: %s", e)
+            return False
+        if not ok:
+            try:
+                with engine.begin() as conn:
+                    conn.execute(text("SET LOCAL lock_timeout = '3s'"))
+                    conn.execute(
+                        text("ALTER TABLE daily_futures_screening ADD COLUMN IF NOT EXISTS ltp_as_of TIMESTAMPTZ")
+                    )
+                ok = True
+            except Exception as e:
+                logger.warning("daily_futures: ltp_as_of column migration skipped: %s", e)
+        _DF_LTP_AS_OF_READY = ok
+        return ok
+
+
+def _ltp_as_of_select_sql(alias: str = "") -> str:
+    if _ensure_ltp_as_of_column():
+        return f"{alias}.ltp_as_of" if alias else "ltp_as_of"
+    return "CAST(NULL AS TIMESTAMPTZ)"
+
+
 def _safe_float(v: Any) -> Optional[float]:
     try:
         if v is None or v == "":
@@ -3441,7 +3487,9 @@ def _fetch_screening_dicts(conn: Any, trade_date: date) -> List[Dict[str, Any]]:
                    second_scan_stock_change_pct, second_scan_nifty_change_pct,
                    stock_change_pct, nifty_change_pct, effective_conviction, last_5m_momentum_pass, last_5m_evaluated_at,
                    candle_is_green, candle_higher_high, candle_higher_low, conviction_breakdown_json,
-                   session_vwap, pullback_target_price
+                   session_vwap, pullback_target_price, """
+            + _ltp_as_of_select_sql()
+            + """ AS ltp_as_of
             FROM daily_futures_screening
             WHERE trade_date = CAST(:d AS DATE)
             ORDER BY conviction_score DESC NULLS LAST, underlying
@@ -3483,9 +3531,134 @@ def _fetch_screening_dicts(conn: Any, trade_date: date) -> List[Dict[str, Any]]:
                 "conviction_breakdown_json": row[27] if row[27] is not None else None,
                 "session_vwap": float(row[28]) if row[28] is not None else None,
                 "pullback_target_price": float(row[29]) if row[29] is not None else None,
+                "ltp_as_of": _iso_or_none(row[30]),
             }
         )
     return out
+
+
+def _iso_or_none(v: Any) -> Optional[str]:
+    if v is None:
+        return None
+    return v.isoformat() if hasattr(v, "isoformat") else str(v)
+
+
+DF_LTP_STALE_AFTER_S = 300
+DF_MANUAL_SINGLE_CAP = 40
+DF_MANUAL_SINGLE_DELAY_S = 0.35
+DF_MANUAL_SINGLE_TIMEOUT_S = 8
+DF_MANUAL_DEADLINE_S = 45.0
+DF_MANUAL_RATE_LIMIT_COOLDOWN_S = 60.0
+_DF_QUOTE_BATCH_CHUNK = 100
+_DF_MANUAL_REFRESH_LOCK = threading.Lock()
+_DF_MANUAL_RATE_LIMITED_UNTIL = 0.0
+
+
+class DailyFuturesQuoteRefreshBusy(RuntimeError):
+    pass
+
+
+def _norm_quote_key(k: str) -> str:
+    return str(k or "").replace(":", "|").replace(" ", "").upper()
+
+
+def _ltp_from_snapshot_row(sn: Optional[Dict[str, Any]]) -> Optional[float]:
+    """Prefer last_price; else OHLC close (snapshot sometimes has 0 last_price early session)."""
+    if not sn or not isinstance(sn, dict):
+        return None
+    lp = sn.get("last_price")
+    try:
+        if lp is not None and float(lp) > 0:
+            return float(lp)
+    except (TypeError, ValueError):
+        pass
+    ohlc = sn.get("ohlc") if isinstance(sn.get("ohlc"), dict) else {}
+    for k in ("close", "last_price"):
+        v = ohlc.get(k)
+        try:
+            if v is not None and float(v) > 0:
+                return float(v)
+        except (TypeError, ValueError):
+            continue
+    return None
+
+
+def _snapshot_for_key(snaps: Dict[str, Any], ik: str) -> Optional[Dict[str, Any]]:
+    if not ik or not snaps:
+        return None
+    sn = snaps.get(ik)
+    if isinstance(sn, dict):
+        return sn
+    nk = _norm_quote_key(ik)
+    for bk, s in snaps.items():
+        if isinstance(s, dict) and _norm_quote_key(str(bk)) == nk:
+            return s
+    return None
+
+
+def _batch_quote_snapshots(
+    upstox: Any, keys: List[str]
+) -> Tuple[Dict[str, Dict[str, Any]], Set[int]]:
+    """
+    One Upstox market-quote request per 100 keys, single attempt (no retry loop).
+    Returns (requested_key -> snapshot with a usable LTP, HTTP statuses seen).
+    Stops after a 429 so a rate-limited chunk does not trigger more requests.
+    """
+    out: Dict[str, Dict[str, Any]] = {}
+    statuses: Set[int] = set()
+    for i in range(0, len(keys), _DF_QUOTE_BATCH_CHUNK):
+        chunk = keys[i : i + _DF_QUOTE_BATCH_CHUNK]
+        try:
+            snaps = upstox.get_market_quote_snapshots_batch(
+                chunk, max_per_request=len(chunk), max_retries=1
+            ) or {}
+        except Exception as e:
+            logger.warning("daily_futures: batch quote request failed: %s", e)
+            snaps = {}
+        st = getattr(upstox, "last_http_status", None)
+        if isinstance(st, int):
+            statuses.add(st)
+        for k in chunk:
+            sn = _snapshot_for_key(snaps, k)
+            if sn is not None and _ltp_from_snapshot_row(sn) is not None:
+                out[k] = sn
+        if 429 in statuses:
+            break
+    return out, statuses
+
+
+def _ltp_is_stale(as_of: Any, now: datetime) -> bool:
+    if not as_of:
+        return True
+    try:
+        ts = as_of if isinstance(as_of, datetime) else datetime.fromisoformat(str(as_of))
+    except (TypeError, ValueError):
+        return True
+    if ts.tzinfo is None:
+        ts = IST.localize(ts)
+    return (now - ts).total_seconds() > DF_LTP_STALE_AFTER_S
+
+
+def _persist_screening_ltps(by_screening: Dict[int, float], as_of: datetime) -> None:
+    if not by_screening:
+        return
+    with_as_of = _ensure_ltp_as_of_column()
+    sql = (
+        "UPDATE daily_futures_screening SET ltp = :ltp, "
+        + ("ltp_as_of = :asof, " if with_as_of else "")
+        + "updated_at = CURRENT_TIMESTAMP WHERE id = :id"
+    )
+    params = []
+    for sid, ltp in by_screening.items():
+        p: Dict[str, Any] = {"ltp": ltp, "id": int(sid)}
+        if with_as_of:
+            p["asof"] = as_of
+        params.append(p)
+    try:
+        with engine.begin() as conn:
+            conn.execute(text(sql), params)
+    except Exception as e:
+        logger.warning("daily_futures: persist LTP to screening failed: %s", e)
 
 
 def _apply_live_ltps_to_picks_and_running(
@@ -3494,14 +3667,17 @@ def _apply_live_ltps_to_picks_and_running(
     closed: Optional[List[Dict[str, Any]]] = None,
     *,
     persist_screening: bool = True,
-) -> None:
+    upstox: Any = None,
+) -> Dict[str, Any]:
     """
-    Refresh LTP from Upstox for every row (batch + per-key fallback), update dicts in place.
-    Also fills session_vwap from batch quote snapshots when available (Target Entry column on dailyfutures UI).
-    Optionally persist ltp on daily_futures_screening (skipped for lite workspace to save many UPDATEs).
+    Refresh LTP for every row from one Upstox batch quote request (automatic/background path).
+
+    Never fans out into per-symbol quote requests: rows the batch did not return keep their
+    previous ltp and are flagged ``ltp_stale`` (unless ``ltp_as_of`` is recent, e.g. stored by
+    the manual Refresh moments ago). Rows the batch returned get ``ltp_as_of`` = now.
+    Also fills session_vwap from the batch snapshot (Target Entry column on dailyfutures UI).
+    Per-symbol fills happen only via the manual Refresh (manual_refresh_workspace_quotes).
     """
-    # Prioritize running rows first so LTP for open positions is refreshed even
-    # when fallback budget is exhausted.
     combined: List[Dict[str, Any]] = list(running) + list(picks) + list(closed or [])
     uniq_keys: List[str] = []
     seen: Set[str] = set()
@@ -3510,166 +3686,260 @@ def _apply_live_ltps_to_picks_and_running(
         if ik and ik not in seen:
             seen.add(ik)
             uniq_keys.append(ik)
+    summary: Dict[str, Any] = {"requested": len(uniq_keys), "updated": 0, "missing": []}
     if not uniq_keys:
-        return
+        return summary
 
-    upstox = UpstoxService(settings.UPSTOX_API_KEY, settings.UPSTOX_API_SECRET)
-
-    def _norm(k: str) -> str:
-        return k.replace(":", "|").replace(" ", "").upper()
-
-    def _float_map_lookup(ik: str, m: Dict[str, float]) -> Optional[float]:
-        if not ik:
-            return None
-        if ik in m:
-            v = m[ik]
-            if v and float(v) > 0:
-                return float(v)
-        nk = _norm(ik)
-        for bk, v in m.items():
-            if _norm(str(bk)) == nk and v and float(v) > 0:
-                return float(v)
-        return None
-
-    def _ltp_from_snapshot_row(sn: Optional[Dict[str, Any]]) -> Optional[float]:
-        """Prefer last_price; else OHLC close (snapshot sometimes has 0 last_price early session)."""
-        if not sn or not isinstance(sn, dict):
-            return None
-        lp = sn.get("last_price")
-        try:
-            if lp is not None and float(lp) > 0:
-                return float(lp)
-        except (TypeError, ValueError):
-            pass
-        ohlc = sn.get("ohlc") if isinstance(sn.get("ohlc"), dict) else {}
-        for k in ("close", "last_price"):
-            v = ohlc.get(k)
-            try:
-                if v is not None and float(v) > 0:
-                    return float(v)
-            except (TypeError, ValueError):
-                continue
-        return None
-
-    ltp_map: Dict[str, float] = {}
-    vwap_map: Dict[str, float] = {}
-    try:
-        snaps = upstox.get_market_quote_snapshots_batch(uniq_keys)
-        for req_key in uniq_keys:
-            sn = snaps.get(req_key)
-            if not sn:
-                nk = _norm(req_key)
-                for bk, s in snaps.items():
-                    if _norm(str(bk)) == nk:
-                        sn = s
-                        break
-            if not sn:
-                continue
-            px = _ltp_from_snapshot_row(sn)
-            if px is not None:
-                ltp_map[req_key] = float(px)
-            ap = sn.get("average_price")
-            try:
-                if ap is not None and float(ap) > 0:
-                    vwap_map[req_key] = float(ap)
-            except (TypeError, ValueError):
-                pass
-    except Exception as e:
-        logger.warning("daily_futures: batch quote snapshots failed: %s", e)
-    if not ltp_map:
-        try:
-            ltp_map = upstox.get_market_quotes_batch_by_keys(uniq_keys)
-        except Exception as e:
-            logger.warning("daily_futures: batch LTP failed: %s", e)
-
-    # Keep workspace responsive when broker quote API is degraded.
-    # Scale fallback budget with symbol count so bearish-only rows are not starved when running=[].
-    single_fallback_budget = max(16, min(80, len(uniq_keys) + 16))
-    single_fallback_used = 0
-
-    def _resolve_ltp(ik: str) -> Tuple[Optional[float], Optional[Dict[str, Any]]]:
-        """Returns (ltp, raw_quote_or_none) for optional VWAP extraction on fallback."""
-        nonlocal single_fallback_used
-        lp0 = _float_map_lookup(ik, ltp_map)
-        if lp0 is not None:
-            return lp0, None
-        if single_fallback_used >= single_fallback_budget:
-            return None, None
-        try:
-            single_fallback_used += 1
-            q = upstox.get_market_quote_by_key(ik)
-            if q and q.get("last_price"):
-                v = float(q["last_price"])
-                if v > 0:
-                    return v, q
-        except Exception as ex:
-            logger.debug("daily_futures: single-quote LTP failed for %s: %s", ik, ex)
-        return None, None
+    if upstox is None:
+        upstox = UpstoxService(settings.UPSTOX_API_KEY, settings.UPSTOX_API_SECRET)
+    snaps, _statuses = _batch_quote_snapshots(upstox, uniq_keys)
+    now = datetime.now(IST)
+    now_iso = now.isoformat()
 
     by_screening: Dict[int, float] = {}
     for r in combined:
         ik = (r.get("instrument_key") or "").strip()
-        lp, q_fb = _resolve_ltp(ik)
+        sn = snaps.get(ik) if ik else None
+        lp = _ltp_from_snapshot_row(sn)
         if lp is not None:
             lp_r = round(lp, 4)
             r["ltp"] = lp_r
+            r["ltp_as_of"] = now_iso
+            r["ltp_stale"] = False
             sid = r.get("screening_id")
             if sid is not None:
                 by_screening[int(sid)] = lp_r
-        # Fill session VWAP even when LTP fails (bearish rows often need Target Entry from ATP).
-        if r.get("session_vwap") is None and ik:
-            sv = _float_map_lookup(ik, vwap_map)
-            if sv is not None:
+        else:
+            r["ltp_stale"] = _ltp_is_stale(r.get("ltp_as_of"), now)
+        if r.get("session_vwap") is None and sn:
+            sv = _safe_float(sn.get("average_price"))
+            if sv is not None and sv > 0:
                 r["session_vwap"] = round(sv, 4)
-            elif q_fb is not None:
-                sv2 = _session_vwap_for_conviction(q_fb)
-                if sv2 is not None and float(sv2) > 0:
-                    r["session_vwap"] = round(float(sv2), 4)
 
-    # Second pass: Today's pick rows (bull + bear + low-conv extras) still missing LTP after batch + shared fallback.
-    pick_supplement_budget = max(0, min(32, len(picks) + 12))
-    pick_supplement_used = 0
-    for r in picks:
-        if pick_supplement_used >= pick_supplement_budget:
-            break
-        ik = (r.get("instrument_key") or "").strip()
-        if not ik:
-            continue
-        cur = _safe_float(r.get("ltp"))
-        if cur is not None and float(cur) > 0:
-            continue
-        pick_supplement_used += 1
-        try:
-            q = upstox.get_market_quote_by_key(ik)
-            if q and q.get("last_price"):
-                v = float(q["last_price"])
-                if v > 0:
-                    lp_r = round(v, 4)
-                    r["ltp"] = lp_r
-                    sid = r.get("screening_id")
-                    if sid is not None:
-                        by_screening[int(sid)] = lp_r
-        except Exception as ex:
-            logger.debug("daily_futures: pick LTP supplement failed for %s: %s", ik, ex)
+    summary["updated"] = len(snaps)
+    summary["missing"] = [k for k in uniq_keys if k not in snaps]
+    if summary["missing"]:
+        logger.info(
+            "daily_futures: batch quote returned %d/%d keys; keeping previous LTP for %d (no single fallback)",
+            len(snaps),
+            len(uniq_keys),
+            len(summary["missing"]),
+        )
+    if by_screening and persist_screening:
+        _persist_screening_ltps(by_screening, now)
+    return summary
 
-    if not by_screening or not persist_screening:
-        return
+
+def refresh_quotes_batch_then_single(
+    upstox: Any,
+    keys: List[str],
+    *,
+    single_cap: int = DF_MANUAL_SINGLE_CAP,
+    single_delay_s: float = DF_MANUAL_SINGLE_DELAY_S,
+    deadline_s: float = DF_MANUAL_DEADLINE_S,
+    sleep: Any = time.sleep,
+) -> Dict[str, Any]:
+    """
+    Manual Refresh: one batch request, then sequential single-key requests only for keys the
+    batch did not return. Singles are paced, capped, single-attempt, and stop at the first
+    429 (rate limit) or 401 (session) response, or when the deadline passes.
+    """
+    keys = list(dict.fromkeys(str(k).strip() for k in keys if k and str(k).strip()))
+    snaps, statuses = _batch_quote_snapshots(upstox, keys)
+    batch_updated = [k for k in keys if k in snaps]
+    missing = [k for k in keys if k not in snaps]
+    rate_limited = 429 in statuses
+    auth_failed = 401 in statuses
+
+    single_updated: List[str] = []
+    single_failed: List[str] = []
+    started = time.monotonic()
+    if not rate_limited and not auth_failed:
+        for k in missing[: max(0, int(single_cap))]:
+            if single_updated or single_failed:
+                if time.monotonic() - started > deadline_s:
+                    break
+                sleep(single_delay_s)
+            try:
+                one = upstox.get_market_quote_snapshots_batch(
+                    [k],
+                    max_per_request=1,
+                    request_timeout=DF_MANUAL_SINGLE_TIMEOUT_S,
+                    max_retries=1,
+                ) or {}
+            except Exception as e:
+                logger.debug("daily_futures: manual single quote failed for %s: %s", k, e)
+                one = {}
+            st = getattr(upstox, "last_http_status", None)
+            sn = _snapshot_for_key(one, k)
+            if sn is not None and _ltp_from_snapshot_row(sn) is not None:
+                snaps[k] = sn
+                single_updated.append(k)
+                continue
+            single_failed.append(k)
+            if st == 429:
+                rate_limited = True
+                break
+            if st == 401:
+                auth_failed = True
+                break
+
+    attempted = set(single_updated) | set(single_failed)
+    skipped = [k for k in missing if k not in attempted]
+    return {
+        "snaps": snaps,
+        "requested": len(keys),
+        "batch_updated": batch_updated,
+        "single_updated": single_updated,
+        "single_failed": single_failed,
+        "skipped": skipped,
+        "rate_limited": rate_limited,
+        "auth_failed": auth_failed,
+        "batch_statuses": sorted(statuses),
+    }
+
+
+def _workspace_quote_targets(user_id: int, trade_date: date) -> List[Tuple[int, str]]:
+    """(screening_id, instrument_key) for the user's running trades first, then today's screenings."""
+    with engine.connect() as conn:
+        running = conn.execute(
+            text(
+                """
+                SELECT t.screening_id, t.instrument_key
+                FROM daily_futures_user_trade t
+                WHERE t.user_id = :u AND t.order_status = 'bought'
+                ORDER BY t.updated_at DESC
+                """
+            ),
+            {"u": user_id},
+        ).fetchall()
+        screenings = conn.execute(
+            text(
+                """
+                SELECT id, instrument_key
+                FROM daily_futures_screening
+                WHERE trade_date = CAST(:d AS DATE)
+                ORDER BY conviction_score DESC NULLS LAST, underlying
+                """
+            ),
+            {"d": str(trade_date)},
+        ).fetchall()
+    out: List[Tuple[int, str]] = []
+    seen: Set[Tuple[int, str]] = set()
+    for sid, ik in list(running) + list(screenings):
+        ik_s = str(ik or "").strip()
+        if sid is None or not ik_s:
+            continue
+        pair = (int(sid), ik_s)
+        if pair not in seen:
+            seen.add(pair)
+            out.append(pair)
+    return out
+
+
+def _manual_refresh_message(
+    requested: int, updated: int, failed: int, skipped: int, rate_limited: bool, auth_failed: bool
+) -> str:
+    if rate_limited:
+        return f"Rate limited by Upstox — updated {updated}/{requested}, try again shortly"
+    if auth_failed:
+        return f"Upstox session unavailable — updated {updated}/{requested}"
+    msg = f"Updated {updated}/{requested}"
+    if failed:
+        msg += f" · {failed} failed"
+    if skipped:
+        msg += f" · {skipped} skipped"
+    return msg
+
+
+def manual_refresh_workspace_quotes(user_id: int, *, upstox: Any = None) -> Dict[str, Any]:
+    """
+    Refresh button on dailyfutures.html. Blocking (Upstox HTTP + sleeps) — run off the event loop.
+    One refresh at a time per process; after a 429, further manual refreshes are refused for
+    DF_MANUAL_RATE_LIMIT_COOLDOWN_S without calling Upstox.
+    """
+    global _DF_MANUAL_RATE_LIMITED_UNTIL
+    if not _DF_MANUAL_REFRESH_LOCK.acquire(blocking=False):
+        raise DailyFuturesQuoteRefreshBusy("A quote refresh is already running")
     try:
-        with engine.begin() as conn:
-            for sid, ltp in by_screening.items():
-                conn.execute(
-                    text(
-                        """
-                        UPDATE daily_futures_screening SET
-                          ltp = :ltp,
-                          updated_at = CURRENT_TIMESTAMP
-                        WHERE id = :id
-                        """
-                    ),
-                    {"ltp": ltp, "id": sid},
-                )
-    except Exception as e:
-        logger.warning("daily_futures: persist LTP to screening failed: %s", e)
+        ensure_daily_futures_tables()
+        td = _workspace_trade_date_ist()
+        pairs = _workspace_quote_targets(user_id, td)
+        keys = list(dict.fromkeys(ik for _sid, ik in pairs))
+        out: Dict[str, Any] = {
+            "ok": True,
+            "trade_date": str(td),
+            "requested": len(keys),
+            "updated": 0,
+            "batch_updated": 0,
+            "single_updated": 0,
+            "failed": 0,
+            "skipped": 0,
+            "rate_limited": False,
+            "auth_failed": False,
+            "as_of": datetime.now(IST).isoformat(),
+        }
+        if not keys:
+            out["message"] = "No symbols to refresh"
+            return out
+        wait_s = _DF_MANUAL_RATE_LIMITED_UNTIL - time.monotonic()
+        if wait_s > 0:
+            retry = int(wait_s) + 1
+            out.update(
+                rate_limited=True,
+                skipped=len(keys),
+                retry_after_s=retry,
+                message=f"Rate limited — try again in {retry}s",
+            )
+            return out
+
+        if upstox is None:
+            upstox = UpstoxService(settings.UPSTOX_API_KEY, settings.UPSTOX_API_SECRET)
+        res = refresh_quotes_batch_then_single(upstox, keys)
+        if res["rate_limited"]:
+            _DF_MANUAL_RATE_LIMITED_UNTIL = time.monotonic() + DF_MANUAL_RATE_LIMIT_COOLDOWN_S
+
+        now = datetime.now(IST)
+        snaps = res["snaps"]
+        by_screening: Dict[int, float] = {}
+        for sid, ik in pairs:
+            lp = _ltp_from_snapshot_row(snaps.get(ik))
+            if lp is not None:
+                by_screening[int(sid)] = round(lp, 4)
+        _persist_screening_ltps(by_screening, now)
+
+        n_batch = len(res["batch_updated"])
+        n_single = len(res["single_updated"])
+        n_failed = len(res["single_failed"])
+        n_skipped = len(res["skipped"])
+        out.update(
+            updated=n_batch + n_single,
+            batch_updated=n_batch,
+            single_updated=n_single,
+            failed=n_failed,
+            skipped=n_skipped,
+            rate_limited=bool(res["rate_limited"]),
+            auth_failed=bool(res["auth_failed"]),
+            as_of=now.isoformat(),
+            message=_manual_refresh_message(
+                len(keys), n_batch + n_single, n_failed, n_skipped, res["rate_limited"], res["auth_failed"]
+            ),
+        )
+        logger.info(
+            "daily_futures: manual quote refresh user=%s requested=%d batch=%d single=%d failed=%d "
+            "skipped=%d rate_limited=%s auth_failed=%s",
+            user_id,
+            len(keys),
+            n_batch,
+            n_single,
+            n_failed,
+            n_skipped,
+            res["rate_limited"],
+            res["auth_failed"],
+        )
+        return out
+    finally:
+        _DF_MANUAL_REFRESH_LOCK.release()
 
 
 def _apply_live_rel_strength_to_picks_and_running(
@@ -3704,26 +3974,23 @@ def _apply_live_rel_strength_to_picks_and_running(
     prev15_cache: Dict[str, Optional[float]] = {}
 
     all_keys: List[str] = list(dict.fromkeys(list(symbol_to_key.values()) + [NIFTY50_INDEX_KEY]))
-    ltp_by_key: Dict[str, float] = {}
+    # One batch request, no per-symbol fallback: missing snapshots keep the stored rel. str. values.
     snap_by_key: Dict[str, Dict[str, Any]] = {}
+    try:
+        snap_by_key, _st = _batch_quote_snapshots(upstox, all_keys)
+    except Exception as e:
+        logger.warning("daily_futures: rel-strength batch snapshots failed: %s", e)
+    ltp_by_key: Dict[str, float] = {}
     try:
         from backend.services.market_data.reads import ltp_map_with_fallback
 
-        ltp_by_key = ltp_map_with_fallback(all_keys, allow_broker_fallback=True, allow_stale=True)
+        ltp_by_key = ltp_map_with_fallback(all_keys, allow_broker_fallback=False, allow_stale=True) or {}
     except Exception as e:
         logger.warning("daily_futures: rel-strength market_data LTP failed: %s", e)
-    if len(ltp_by_key) < max(1, len(all_keys) // 3):
-        try:
-            ltp_by_key = upstox.get_market_quotes_batch_by_keys(all_keys) or {}
-        except Exception as e:
-            logger.warning("daily_futures: rel-strength batch LTP failed: %s", e)
-    try:
-        snap_by_key = upstox.get_market_quote_snapshots_batch(all_keys) or {}
-    except Exception as e:
-        logger.warning("daily_futures: rel-strength batch snapshots failed: %s", e)
-
-    def _norm_key(k: str) -> str:
-        return str(k or "").replace(":", "|").replace(" ", "").upper()
+    for k, sn in snap_by_key.items():
+        lp_sn = _ltp_from_snapshot_row(sn)
+        if lp_sn is not None:
+            ltp_by_key[k] = lp_sn
 
     def _ltp_for_instrument(ik: str) -> Optional[float]:
         if not ik or not ltp_by_key:
@@ -3732,55 +3999,18 @@ def _apply_live_rel_strength_to_picks_and_running(
             v = ltp_by_key[ik]
             if v and float(v) > 0:
                 return float(v)
-        nk = _norm_key(ik)
+        nk = _norm_quote_key(ik)
         for bk, lp in ltp_by_key.items():
             if not bk or not lp:
                 continue
-            if _norm_key(bk) == nk and float(lp) > 0:
+            if _norm_quote_key(bk) == nk and float(lp) > 0:
                 return float(lp)
         return None
 
-    # Keep workspace responsive if batch snapshot misses many keys.
-    # Single-quote fallback is cached and budgeted.
-    snapshot_fallback_cache: Dict[str, Dict[str, Any]] = {}
-    snapshot_fallback_budget = max(6, min(14, len(combined) // 2))
-    snapshot_fallback_used = 0
-
     def _snapshot_for_instrument(ik: str) -> Dict[str, Any]:
-        nonlocal snapshot_fallback_used
-        if not ik:
-            return {}
-        if ik in snap_by_key and isinstance(snap_by_key.get(ik), dict):
-            return snap_by_key.get(ik) or {}
-        nk = _norm_key(ik)
-        for bk, sv in snap_by_key.items():
-            if isinstance(sv, dict) and _norm_key(bk) == nk:
-                return sv
-        if ik in snapshot_fallback_cache:
-            return snapshot_fallback_cache.get(ik) or {}
-        if snapshot_fallback_used >= snapshot_fallback_budget:
-            return {}
-        # Batch snapshot can miss NSE_FO|id keys; single quote by key reliably returns OHLC/open/net_change.
-        try:
-            snapshot_fallback_used += 1
-            sq = upstox.get_market_quote_by_key(ik) or {}
-            out = sq if isinstance(sq, dict) else {}
-            snapshot_fallback_cache[ik] = out
-            return out
-        except Exception:
-            snapshot_fallback_cache[ik] = {}
-            return {}
+        return _snapshot_for_key(snap_by_key, ik) or {}
 
     nifty_ltp = _ltp_for_instrument(NIFTY50_INDEX_KEY)
-    if nifty_ltp is None:
-        try:
-            q = upstox.get_market_quote_by_key(NIFTY50_INDEX_KEY) or {}
-            lp = _safe_float(q.get("last_price"))
-            if lp and lp > 0:
-                nifty_ltp = lp
-        except Exception as e:
-            logger.debug("daily_futures: rel-strength Nifty single quote failed: %s", e)
-
     nifty_snap = _snapshot_for_instrument(NIFTY50_INDEX_KEY)
     # Lite workspace (snapshot_baselines_only): avoid one historical-candles HTTP call per
     # underlying — this was dominating load time (>30s) with many Today's pick symbols.
@@ -4128,7 +4358,9 @@ def _sort_todays_pick_workspace_rows(rows: List[Dict[str, Any]]) -> List[Dict[st
     return _sort_by_last_scan_desc(rows)
 
 
-def get_workspace(db: Session, user_id: int, lite_mode: bool = False) -> Dict[str, Any]:
+def get_workspace(
+    db: Session, user_id: int, lite_mode: bool = False, live_quotes: bool = True
+) -> Dict[str, Any]:
     ensure_daily_futures_tables()
     td = _workspace_trade_date_ist()
     now_ist = datetime.now(IST)
@@ -4222,7 +4454,9 @@ def get_workspace(db: Session, user_id: int, lite_mode: bool = False) -> Dict[st
                    s.conviction_oi_leg, s.conviction_vwap_leg, s.session_vwap, s.conviction_breakdown_json,
                    s.effective_conviction,
                    s.trade_date,
-                   t.trade_mode
+                   t.trade_mode, """
+            + _ltp_as_of_select_sql("s")
+            + """ AS ltp_as_of
             FROM daily_futures_user_trade t
             JOIN daily_futures_screening s ON s.id = t.screening_id
             WHERE t.user_id = :u
@@ -4277,6 +4511,7 @@ def get_workspace(db: Session, user_id: int, lite_mode: bool = False) -> Dict[st
                 "effective_conviction": float(row[34]) if len(row) > 34 and row[34] is not None else None,
                 "trade_date": str(row[35]) if len(row) > 35 and row[35] is not None else str(td),
                 "trade_mode": normalize_trade_mode(row[36] if len(row) > 36 else None),
+                "ltp_as_of": _iso_or_none(row[37]) if len(row) > 37 else None,
                 "warn_two_misses": miss >= 2,
             }
         )
@@ -4290,7 +4525,9 @@ def get_workspace(db: Session, user_id: int, lite_mode: bool = False) -> Dict[st
                    s.second_scan_time, s.entry_window_start, s.entry_window_end,
                    s.first_hit_at,
                    s.ltp,
-                   t.trade_mode
+                   t.trade_mode, """
+            + _ltp_as_of_select_sql("s")
+            + """ AS ltp_as_of
             FROM daily_futures_user_trade t
             JOIN daily_futures_screening s ON s.id = t.screening_id
             WHERE t.user_id = :u
@@ -4378,6 +4615,7 @@ def get_workspace(db: Session, user_id: int, lite_mode: bool = False) -> Dict[st
                 "pnl_rupees": pnl_rs,
                 "first_scan_time": row[20].isoformat() if row[20] is not None and hasattr(row[20], "isoformat") else None,
                 "ltp": float(row[21]) if row[21] is not None else None,
+                "ltp_as_of": _iso_or_none(row[23]) if len(row) > 23 else None,
                 "trade_mode": mode,
                 "win_loss": wl,
             }
@@ -4498,13 +4736,20 @@ def get_workspace(db: Session, user_id: int, lite_mode: bool = False) -> Dict[st
     _picks_for_quotes: List[Dict[str, Any]] = list(picks_mixed) + _low_conv_extras
     # Main page always loads with lite=1 for speed. Still refresh live LTP (and rel. str. below) for
     # Today's pick rows; otherwise the UI shows em dashes. Full mode also updates running/closed.
-    try:
-        if lite_mode:
-            _apply_live_ltps_to_picks_and_running(_picks_for_quotes, [], [], persist_screening=False)
-        else:
-            _apply_live_ltps_to_picks_and_running(_picks_for_quotes, running, closed, persist_screening=True)
-    except Exception as e:
-        logger.warning("daily_futures: live LTP refresh failed: %s", e, exc_info=True)
+    # Batch-only: symbols the batch misses keep their stored LTP (flagged ltp_stale).
+    # live_quotes=False (section endpoints) reuses stored LTPs without calling Upstox for quotes.
+    if live_quotes:
+        try:
+            if lite_mode:
+                _apply_live_ltps_to_picks_and_running(_picks_for_quotes, [], [], persist_screening=True)
+            else:
+                _apply_live_ltps_to_picks_and_running(_picks_for_quotes, running, closed, persist_screening=True)
+        except Exception as e:
+            logger.warning("daily_futures: live LTP refresh failed: %s", e, exc_info=True)
+    _now_stale = datetime.now(IST)
+    for _r in list(_picks_for_quotes) + list(running) + list(closed):
+        if "ltp_stale" not in _r:
+            _r["ltp_stale"] = _ltp_is_stale(_r.get("ltp_as_of"), _now_stale)
 
     # For What-If continuing: after session close, treat current LTP as 15:15 close.
     if closed and now_ist.time() >= dt_time(15, 15):
@@ -4526,26 +4771,28 @@ def get_workspace(db: Session, user_id: int, lite_mode: bool = False) -> Dict[st
                 ltp_1515 = _ltp_asof_ist(cset, close_1515)
                 if ltp_1515 is not None:
                     r["ltp"] = ltp_1515
+                    r["ltp_stale"] = False
 
-    try:
-        if lite_mode:
-            _apply_live_rel_strength_to_picks_and_running(
-                _picks_for_quotes,
-                [],
-                td,
-                persist_screening=False,
-                snapshot_baselines_only=True,
-            )
-        else:
-            _apply_live_rel_strength_to_picks_and_running(
-                _picks_for_quotes,
-                running,
-                td,
-                persist_screening=True,
-                snapshot_baselines_only=False,
-            )
-    except Exception as e:
-        logger.warning("daily_futures: rel-strength refresh failed: %s", e, exc_info=True)
+    if live_quotes:
+        try:
+            if lite_mode:
+                _apply_live_rel_strength_to_picks_and_running(
+                    _picks_for_quotes,
+                    [],
+                    td,
+                    persist_screening=False,
+                    snapshot_baselines_only=True,
+                )
+            else:
+                _apply_live_rel_strength_to_picks_and_running(
+                    _picks_for_quotes,
+                    running,
+                    td,
+                    persist_screening=True,
+                    snapshot_baselines_only=False,
+                )
+        except Exception as e:
+            logger.warning("daily_futures: rel-strength refresh failed: %s", e, exc_info=True)
 
     _apply_running_sl_ladder(running)
 
@@ -4859,7 +5106,7 @@ def get_workspace(db: Session, user_id: int, lite_mode: bool = False) -> Dict[st
                     p["order_block_reason"] = div_block
         picks_bull = _sort_todays_pick_workspace_rows(list(picks_bull) + list(div_bull))
         picks_bearish = _sort_todays_pick_workspace_rows(list(picks_bearish) + list(div_bear))
-        if div_bull or div_bear:
+        if live_quotes and (div_bull or div_bear):
             _apply_live_ltps_to_picks_and_running(
                 list(div_bull) + list(div_bear), [], [], persist_screening=False
             )
@@ -4949,7 +5196,7 @@ def get_workspace(db: Session, user_id: int, lite_mode: bool = False) -> Dict[st
 
 def get_workspace_running_enriched(db: Session, user_id: int) -> Dict[str, Any]:
     """Running section only: fetch lite base, then apply running enrichments."""
-    base = get_workspace(db, user_id, lite_mode=True)
+    base = get_workspace(db, user_id, lite_mode=True, live_quotes=False)
     if base.get("session_before_open"):
         return {
             "trade_date": base.get("trade_date"),
@@ -4986,7 +5233,7 @@ def get_workspace_running_enriched(db: Session, user_id: int) -> Dict[str, Any]:
 
 def get_workspace_trade_if_could(db: Session, user_id: int) -> Dict[str, Any]:
     """Heavy Trade-if-could section as an isolated call."""
-    base = get_workspace(db, user_id, lite_mode=True)
+    base = get_workspace(db, user_id, lite_mode=True, live_quotes=False)
     if base.get("session_before_open"):
         return {
             "trade_date": base.get("trade_date"),

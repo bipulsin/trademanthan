@@ -16,7 +16,7 @@
     <link rel="stylesheet" href="settings.css?v=2" />
     <link rel="stylesheet" href="left-menu.css?v=3.48" />
     <link rel="stylesheet" href="theme.css?v=1.4" />
-    <link rel="stylesheet" href="dailyfutures.css?v=4" />
+    <link rel="stylesheet" href="dailyfutures.css?v=5" />
 </head>
 <body class="daily-futures-page theme-page left-menu-web-hamburger" data-theme="dark">
     <div class="mobile-title-bar">
@@ -35,6 +35,12 @@
                         <div class="settings-title-section">
                             <h1 class="settings-title df-page-title"><i class="fas fa-calendar-day" aria-hidden="true"></i> Premium Futures</h1>
                             <p class="settings-subtitle">FNO stocks Bullish Trend scanner (Moving average + ADX + MACD ) with conviction score &amp; scan score</p>
+                        </div>
+                        <div class="df-header-aside">
+                            <span class="df-refresh-status" id="dfRefreshStatus" role="status" aria-live="polite">Last updated —</span>
+                            <button type="button" class="df-refresh" id="dfRefreshBtn" title="Refresh quotes" aria-label="Refresh quotes">
+                                <i class="fas fa-sync-alt" aria-hidden="true"></i>
+                            </button>
                         </div>
                     </div>
                 </div>
@@ -88,7 +94,7 @@
                                 </details>
                             </div>
                         </div>
-                        <p class="df-strip-meta">Updates with the workspace poll (120s). Same Nifty and stock 15m data the server used for the strip line.</p>
+                        <p class="df-strip-meta">Updates with the workspace poll (every 30 min, or Refresh). Same Nifty and stock 15m data the server used for the strip line.</p>
                         <div id="dfAlertStrip15m" class="df-strip-body"></div>
                     </div>
 
@@ -222,6 +228,6 @@
 
     <script src="left-menu.js?v=3.92"></script>
     <script src="notify-trade-channel.js?v=1"></script>
-    <script src="dailyfutures.js?v=75"></script>
+    <script src="dailyfutures.js?v=76"></script>
 </body>
 </html>

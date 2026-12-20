@@ -2,6 +2,8 @@
  * Premium Futures — workspace polling + buy/sell modals (ChartInk-driven picks).
  */
 (function () {
+  /** Background poll: batch quotes only (no per-symbol fallback); Refresh button for on-demand fills. */
+  const AUTO_REFRESH_MS = 30 * 60 * 1000;
   const API_BASE =
     window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1'
       ? 'http://localhost:8000'
@@ -242,6 +244,21 @@
     return n.toFixed(d != null ? d : 2);
   }
 
+  /** LTP cell; rows the last batch quote did not return keep their old price, marked with its as-of time. */
+  function fmtLtp(r) {
+    const txt = fmtNum(r && r.ltp, 2);
+    if (!r || !r.ltp_stale || txt === '—') return txt;
+    const asOf = r.ltp_as_of ? fmtIsoTimeIst(r.ltp_as_of) : '';
+    const title = asOf
+      ? 'Not updated by the last refresh — price as of ' + asOf + ' IST'
+      : 'Not updated by the last refresh — price may be old';
+    return (
+      '<span class="df-ltp-stale" title="' + esc(title) + '">' + txt +
+      (asOf ? '<span class="df-ltp-asof">as of ' + esc(asOf) + '</span>' : '') +
+      '</span>'
+    );
+  }
+
   /** Workspace sends target_entry_price (pullback > VWAP > LTP); keep fallbacks for older payloads. */
   function targetEntryPx(r) {
     if (!r) return null;
@@ -376,7 +393,7 @@
     /** @type {Record<string, boolean>} dedupe key: trade|candle|decision */
     prevIndicatorAlertKeys: {},
     refreshSeq: 0,
-    /** Last "Trade if could have done" rows (unsorted). Re-applied after the 120s poll. */
+    /** Last "Trade if could have done" rows (unsorted). Re-applied after each workspace poll. */
     couldHaveRows: [],
     /** null = server order; 'desc' = newest entry first; 'asc' = oldest first. */
     couldEntrySort: null,
@@ -385,6 +402,7 @@
     stripAlarmTimeoutId: null,
     /** Alert beeps on by default; localStorage key df_alert_sound = "1"|"0". */
     alertSoundEnabled: true,
+    manualRefreshRunning: false,
   };
 
   var DF_ALERT_SOUND_LS = 'df_alert_sound';
@@ -806,7 +824,10 @@
     opts = opts || {};
     const timeoutMs = Number(opts.timeoutMs) > 0 ? Number(opts.timeoutMs) : 20000;
     const lite = opts.lite === true;
-    const qs = lite ? '?lite=1' : '';
+    const params = [];
+    if (lite) params.push('lite=1');
+    if (opts.quotes === false) params.push('quotes=0');
+    const qs = params.length ? '?' + params.join('&') : '';
     const paths = ['/api/daily-futures/workspace', '/daily-futures/workspace'];
     let lastErr = null;
     for (let i = 0; i < paths.length; i++) {
@@ -945,7 +966,7 @@
           '</td><td class="df-rs-cell">' +
           fmtRelStrength(r) +
           '</td><td class="num">' +
-          fmtNum(r.ltp, 2) +
+          fmtLtp(r) +
           '</td></tr>'
         );
       })
@@ -1100,7 +1121,7 @@
           '</td><td class="df-rs-cell">' +
           fmtRelStrength(r) +
           '</td><td class="num">' +
-          fmtNum(r.ltp, 2) +
+          fmtLtp(r) +
           '</td><td class="num df-target-entry">' +
           targetEntryTxt +
           '</td><td>' + enterCell + '</td></tr>'
@@ -1197,7 +1218,7 @@
           '</td><td class="df-rs-cell">' +
           fmtRelStrength(r) +
           '</td><td class="num">' +
-          fmtNum(r.ltp, 2) +
+          fmtLtp(r) +
           '</td><td class="num df-target-entry">' +
           targetEntryTxt +
           '</td><td>' + enterCell + '</td></tr>'
@@ -1268,7 +1289,7 @@
           '</td><td class="' + slClass + '"' + slTitle + '>' +
           slTxt +
           '</td><td class="num">' +
-          fmtNum(r.ltp, 2) +
+          fmtLtp(r) +
           '</td>' +
           unrealizedPnlCell(r) +
           '<td class="df-alerts-cell">' +
@@ -1456,7 +1477,7 @@
           '</td><td class="num">' +
           fmtNum(r.entry_price, 2) +
           '</td><td class="num">' +
-          fmtNum(r.ltp, 2) +
+          fmtLtp(r) +
           '</td><td class="num ' +
           pnlCls +
           '">' +
@@ -2021,13 +2042,25 @@
     restoreSellBtn();
   }
 
-  async function refresh() {
+  function setRefreshStatus(text, kind) {
+    const el = document.getElementById('dfRefreshStatus');
+    if (!el) return;
+    el.textContent = text;
+    el.classList.remove('is-ok', 'is-warn', 'is-err');
+    if (kind) el.classList.add('is-' + kind);
+  }
+
+  /** opts.quotes === false: use stored LTPs (no Upstox quote request), e.g. after a rate-limited Refresh. */
+  async function refresh(opts) {
+    opts = opts || {};
+    const liveQuotes = opts.quotes !== false;
     const b = document.getElementById('dfBanner');
     state.refreshSeq += 1;
     const seq = state.refreshSeq;
     try {
-      const liteData = await fetchWorkspace({ lite: true, timeoutMs: 90000 });
+      const liteData = await fetchWorkspace({ lite: true, timeoutMs: 90000, quotes: liveQuotes });
       if (seq !== state.refreshSeq) return;
+      if (!opts.keepStatus) setRefreshStatus('Last updated ' + istHmNow() + ' IST', '');
       if (b) {
         if (liteData.session_before_open) {
           b.textContent =
@@ -2035,7 +2068,7 @@
               'Premium Futures shows the current IST session from 09:00 onward.') +
             ' Session date: ' +
             (liteData.trade_date || '—') +
-            ' · Auto-refresh every 120 s';
+            ' · Auto-refresh every 30 min';
         } else {
           b.textContent =
             'Session date (IST): ' +
@@ -2053,9 +2086,12 @@
       }
       renderAll(liteData);
       if (!liteData.session_before_open) {
-        fetchWorkspaceSection(
-          ['/api/daily-futures/workspace/running-enriched', '/daily-futures/workspace/running-enriched'],
-          12000,
+        (liveQuotes
+          ? fetchWorkspaceSection(
+              ['/api/daily-futures/workspace/running-enriched', '/daily-futures/workspace/running-enriched'],
+              12000,
+            )
+          : Promise.resolve(null)
         )
           .then(function (runData) {
             if (seq !== state.refreshSeq || !runData) return;
@@ -2080,7 +2116,7 @@
               b.textContent =
                 'Session date (IST): ' +
                 (liteData.trade_date || '—') +
-                ' · Data for this IST session only · Auto-refresh every 120 s';
+                ' · Data for this IST session only · Auto-refresh every 30 min';
               if (liteData.entries_closed || isAfter1410Ist()) {
                 b.textContent =
                   '⚠ ' +
@@ -2102,6 +2138,90 @@
       }
     } catch (e) {
       if (b) b.textContent = 'Could not load workspace: ' + (e && e.message ? e.message : e);
+    }
+  }
+
+  async function postQuotesRefresh() {
+    const paths = ['/api/daily-futures/quotes/refresh', '/daily-futures/quotes/refresh'];
+    let lastErr = null;
+    for (let i = 0; i < paths.length; i++) {
+      const ac = typeof AbortController !== 'undefined' ? new AbortController() : null;
+      const timer = ac ? window.setTimeout(function () { ac.abort(); }, 90000) : null;
+      try {
+        const res = await fetch(API_BASE + paths[i], {
+          method: 'POST',
+          headers: authHeaders(),
+          cache: 'no-store',
+          signal: ac ? ac.signal : undefined,
+        });
+        if (res.status === 401) {
+          window.location.replace('index.html');
+          return null;
+        }
+        const raw = await res.text();
+        let data = null;
+        try { data = JSON.parse(raw); } catch (pe) { data = null; }
+        if (res.status === 409) return { busy: true, data: data };
+        if (!res.ok || !data) {
+          lastErr = new Error((data && data.detail) || raw.slice(0, 160) || String(res.status));
+          continue;
+        }
+        return { data: data };
+      } catch (e) {
+        lastErr = e && e.name === 'AbortError' ? new Error('Refresh timed out') : e;
+      } finally {
+        if (timer) window.clearTimeout(timer);
+      }
+    }
+    throw lastErr || new Error('Refresh failed');
+  }
+
+  /** Refresh button: server batch + paced single fetches for symbols the batch missed, then reload. */
+  async function manualRefreshQuotes() {
+    if (state.manualRefreshRunning) return;
+    state.manualRefreshRunning = true;
+    const btn = document.getElementById('dfRefreshBtn');
+    const icon = btn ? btn.querySelector('i') : null;
+    if (btn) {
+      btn.disabled = true;
+      btn.setAttribute('aria-busy', 'true');
+    }
+    if (icon) icon.classList.add('fa-spin');
+    setRefreshStatus('Refreshing quotes…', '');
+    let msg = '';
+    let kind = '';
+    let reloadQuotes = true;
+    try {
+      const out = (await postQuotesRefresh()) || { data: { message: 'Signed out' } };
+      if (out.busy) {
+        msg = 'A refresh is already running — try again shortly';
+        kind = 'warn';
+        reloadQuotes = false;
+      } else {
+        const j = out.data || {};
+        msg = j.message || 'Updated ' + (j.updated || 0) + '/' + (j.requested || 0);
+        if (j.rate_limited || j.auth_failed) {
+          kind = 'warn';
+          reloadQuotes = false;
+        } else {
+          kind = j.failed || j.skipped ? 'warn' : 'ok';
+        }
+      }
+    } catch (e) {
+      msg = 'Refresh failed: ' + (e && e.message ? e.message : e);
+      kind = 'err';
+      reloadQuotes = false;
+    }
+    try {
+      await refresh({ quotes: reloadQuotes, keepStatus: true });
+    } finally {
+      setRefreshStatus(msg + ' · ' + istHmNow() + ' IST', kind);
+      if (icon) icon.classList.remove('fa-spin');
+      if (btn) {
+        btn.disabled = false;
+        btn.removeAttribute('aria-busy');
+      }
+      state.manualRefreshRunning = false;
     }
   }
 
@@ -2138,7 +2258,9 @@
     bindAlertSoundToggle();
     bindSecurityChartClicks(document.body);
     bindModals();
+    const rb = document.getElementById('dfRefreshBtn');
+    if (rb) rb.addEventListener('click', manualRefreshQuotes);
     refresh();
-    setInterval(refresh, 120 * 1000);
+    setInterval(function () { refresh(); }, AUTO_REFRESH_MS);
   });
 })();
