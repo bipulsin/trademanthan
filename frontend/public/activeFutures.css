@@ -1,4 +1,4 @@
-/* Active Futures — charcoal / green-black (aligned with stockOptions / multiLegOptions).
+/* Dynamis (Active Futures) — charcoal / green-black (aligned with stockOptions / multiLegOptions).
  * Must override theme.css navy slate (!important background) for body.theme-page. */
 body.af-page,
 body.af-page[data-theme="dark"],
@@ -73,6 +73,24 @@ body.af-page.theme-page {
 }
 
 .af-title i { color: var(--accent); }
+
+/* Syne / DM Sans ship no Greek subset — use system fonts for δύναμις. */
+.af-title-greek {
+    font-family: "Noto Sans", "Segoe UI", system-ui, -apple-system, "Helvetica Neue", Arial, sans-serif;
+    font-weight: 600;
+    font-size: 0.82em;
+    color: var(--text);
+    opacity: 0.82;
+}
+
+.af-tagline {
+    margin: 3px 0 0;
+    font-family: var(--font-mono);
+    font-size: 11px;
+    font-weight: 600;
+    letter-spacing: 0.22em;
+    color: var(--accent-dim);
+}
 
 .af-sub {
     margin: 4px 0 0;

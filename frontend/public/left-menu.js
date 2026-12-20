@@ -13,7 +13,7 @@ let isAuthenticating = false;
 let hasRedirected = false;
 let isAuthenticated = false;
 
-const MENU_HTML_PATH = 'left-menu.html?v=3.59';
+const MENU_HTML_PATH = 'left-menu.html?v=3.60';
 const DISCLAIMER_SCRIPT_PATH = 'disclaimer.js?v=1.1';
 const NOTIFY_TRADE_CHANNEL_SCRIPT = 'notify-trade-channel.js?v=3';
 const LEFT_MENU_VISIBILITY_STORAGE_KEY = 'tradentical_left_menu_visibility';
@@ -562,6 +562,10 @@ class LeftMenu {
                 <li class="nav-item" data-page="kairos.html">
                     <a class="nav-item-link" href="kairos.html"><i class="fas fa-hourglass-half" style="color:#3dba7a;"></i>
                     <span>TWCTO Kairos</span></a>
+                </li>
+                <li class="nav-item" data-page="activeFutures.html">
+                    <a class="nav-item-link" href="activeFutures.html"><i class="fas fa-arrow-trend-up" style="color:#3dba7a;"></i>
+                    <span>TWCTO Dynamis</span></a>
                 </li>
                 <li class="nav-item" data-page="LunchEdge.html">
                     <a class="nav-item-link" href="LunchEdge.html"><i class="fas fa-utensils" style="color:#f59e0b;"></i>

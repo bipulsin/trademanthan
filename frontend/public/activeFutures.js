@@ -2,7 +2,7 @@
   "use strict";
 
   /**
-   * Tunable Active Futures display / ranking thresholds.
+   * Tunable Dynamis display / ranking thresholds.
    * Backend RVOL math uses the same glow floor conceptually (120%).
    */
   var AF_CONFIG = {
@@ -424,7 +424,7 @@
         render(stale);
         showError("");
       } else {
-        showError("Could not load Active Futures. " + (err && err.message ? err.message : ""));
+        showError("Could not load Dynamis. " + (err && err.message ? err.message : ""));
       }
     }
   }
@@ -457,7 +457,7 @@
       })
       .catch(function (err) {
         if (window.console && window.console.warn) {
-          window.console.warn("Active Futures OpenAlgo chart:", err);
+          window.console.warn("Dynamis OpenAlgo chart:", err);
         }
       });
   }

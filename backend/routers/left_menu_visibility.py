@@ -62,6 +62,7 @@ MENU_ITEMS: List[Dict[str, str]] = [
     {"key": "bowarrow.html", "label": "BowArrow"},
     {"key": "camarilla-edge.html", "label": "TWCTO Camarilla Edge"},
     {"key": "kairos.html", "label": "TWCTO Kairos"},
+    {"key": "activeFutures.html", "label": "TWCTO Dynamis"},
     {"key": "havwap.html", "label": "HA-VWAP Backtest"},
     {"key": "analysis.html", "label": "Analysis"},
     {"key": "settings.html", "label": "Settings"},
@@ -101,7 +102,7 @@ def _merge_items(raw_items: Any) -> Dict[str, bool]:
 
 
 def _merge_order(raw_order: Any) -> List[str]:
-    """Keep known keys, prefer saved sequence, append any new MENU_ITEMS at end."""
+    """Keep known keys, prefer saved sequence; slot new MENU_ITEMS after their default predecessor."""
     default = _default_order()
     known = set(default)
     out: List[str] = []
@@ -109,8 +110,13 @@ def _merge_order(raw_order: Any) -> List[str]:
         for key in raw_order:
             if isinstance(key, str) and key in known and key not in out:
                 out.append(key)
-    for key in default:
-        if key not in out:
+    for idx, key in enumerate(default):
+        if key in out:
+            continue
+        prev = default[idx - 1] if idx > 0 else None
+        if prev is not None and prev in out:
+            out.insert(out.index(prev) + 1, key)
+        else:
             out.append(key)
     return out
 
