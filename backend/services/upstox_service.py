@@ -4661,6 +4661,16 @@ class UpstoxService:
                     'message': 'Token expired - refresh needed',
                     'timestamp': timestamp
                 }
+
+            elif response.status_code == 429:
+                logger.warning("⚠️ API health check: HTTP 429 rate limited")
+                return {
+                    'api_accessible': False,
+                    'token_valid': True,
+                    'response_time_ms': response_time,
+                    'message': 'Rate limited (429) - too many Upstox requests from this account',
+                    'timestamp': timestamp
+                }
             
             else:
                 logger.warning(f"⚠️ API health check: HTTP {response.status_code}")

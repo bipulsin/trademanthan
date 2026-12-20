@@ -4286,6 +4286,31 @@ async def run_car_nifty200_full_refresh(background: bool = True):
         return {"success": False, "error": str(e)}
 
 
+_UPSTOX_HEALTH_PROBE_TTL_S = 60.0
+_upstox_health_probe_cache: Dict[str, Any] = {"at": 0.0, "health": None, "error": None}
+_upstox_health_probe_lock = asyncio.Lock()
+
+
+async def _cached_upstox_health_probe() -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+    """Live Upstox quote probe shared across /scan/health hits for ``_UPSTOX_HEALTH_PROBE_TTL_S``.
+
+    External monitors poll /scan/health several times a minute; each uncached probe is one
+    more request against the Upstox per-user rate limit and a blocking call on the event loop.
+    """
+    async with _upstox_health_probe_lock:
+        cached = _upstox_health_probe_cache
+        if cached["at"] and (time.monotonic() - cached["at"]) < _UPSTOX_HEALTH_PROBE_TTL_S:
+            return cached["health"], cached["error"]
+        health = None
+        error = None
+        try:
+            health = await asyncio.to_thread(vwap_service.check_api_health)
+        except Exception as probe_exc:
+            error = str(probe_exc)
+        cached.update({"at": time.monotonic(), "health": health, "error": error})
+        return health, error
+
+
 @router.get("/health")
 async def health_check():
     """
@@ -4325,15 +4350,13 @@ async def health_check():
         try:
             ist_hour = now.hour
             ist_minute = now.minute
-            # Probe roughly through the session + short buffer (09:00–16:00 IST).
+            # Probe roughly through the session + short buffer (09:00–16:00 IST) on NSE trading days.
             in_probe_window = (9 <= ist_hour < 16) or (ist_hour == 16 and ist_minute == 0)
-            if in_probe_window:
-                health = None
-                try:
-                    health = vwap_service.check_api_health()
-                except Exception as probe_exc:
-                    token_error = str(probe_exc)
-                    health = None
+            if in_probe_window and should_skip_scheduled_market_jobs_ist(now):
+                token_valid = True
+                token_error = "Non-trading day - token check skipped"
+            elif in_probe_window:
+                health, token_error = await _cached_upstox_health_probe()
                 if health and health.get("api_accessible") and health.get("token_valid"):
                     token_valid = True
                     token_error = None
@@ -6087,6 +6110,8 @@ async def get_index_prices():
         # Check if market is open (9:15 AM - 3:30 PM)
         market_open = (current_hour > 9 or (current_hour == 9 and current_minute >= 15)) and \
                      (current_hour < 15 or (current_hour == 15 and current_minute <= 30))
+        if market_open and should_skip_scheduled_market_jobs_ist(current_time):
+            market_open = False
         
         # If market is closed, fetch from database
         if not market_open:
