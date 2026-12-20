@@ -4392,8 +4392,6 @@ async def health_check():
         is_weekday = now.weekday() < 5
         webhook_watch_window = is_weekday and dtime(11, 0) <= now.time() <= dtime(15, 30)
         try:
-            from backend.services.market_holiday import should_skip_scheduled_market_jobs_ist
-
             if should_skip_scheduled_market_jobs_ist(now):
                 webhook_watch_window = False
         except Exception:
