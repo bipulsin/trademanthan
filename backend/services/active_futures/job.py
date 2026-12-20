@@ -18,6 +18,7 @@ import pytz
 
 from backend.services.active_futures.compute import attach_gainers_losers, build_row
 from backend.services.active_futures import persistence as dbp
+from backend.services.active_futures import sectors as sector_hm
 from backend.services.active_futures.quotes import fetch_futures_quotes, fetch_session_day_quotes
 from backend.services.active_futures.trend import ensure_trends, include_today_candle
 from backend.services.active_futures.universe import load_stock_futures_universe
@@ -129,7 +130,64 @@ def _public_payload(payload: Dict[str, Any], *, now: Optional[datetime] = None) 
     return out
 
 
+def _refresh_sector_heatmap(
+    payload: Dict[str, Any],
+    *,
+    session: date,
+    now: datetime,
+    prior_only: bool,
+    force: bool = False,
+) -> bool:
+    """Best-effort sector heatmap update; never raises."""
+    try:
+        return sector_hm.refresh_sector_heatmap(
+            payload, session=session, now=now, prior_only=prior_only, force=force
+        )
+    except Exception:
+        logger.warning("active_futures sector heatmap skipped", exc_info=True)
+        return False
+
+
+def _persist_sector_fill(payload: Dict[str, Any]) -> None:
+    """Save a background heatmap top-up only if *payload* is still the live snapshot."""
+    if not _job_lock.acquire(timeout=60):
+        return
+    try:
+        if _mem_snapshot is not payload:
+            return
+        session = date.fromisoformat(str(payload.get("session_date"))[:10])
+        dbp.save_snapshot(
+            payload,
+            session_date=session,
+            stale=bool(payload.get("stale")),
+            last_error=payload.get("last_error"),
+        )
+    finally:
+        _job_lock.release()
+
+
+def _kick_sector_fill(now: Optional[datetime] = None) -> None:
+    """Top up the cached snapshot's heatmap when no scheduled refresh will (weekends, pre-09:00)."""
+    try:
+        t = _now_ist(now)
+        sector_hm.fill_sector_heatmap_async(
+            lambda: _mem_snapshot,
+            _persist_sector_fill,
+            session=session_date_for(t),
+            now=t,
+            prior_only=not shows_today_session(t),
+        )
+    except Exception:
+        logger.debug("active_futures sector fill kick skipped", exc_info=True)
+
+
 def get_snapshot(*, refresh_if_empty: bool = True, now: Optional[datetime] = None) -> Dict[str, Any]:
+    out = _get_snapshot(refresh_if_empty=refresh_if_empty, now=now)
+    _kick_sector_fill(now)
+    return out
+
+
+def _get_snapshot(*, refresh_if_empty: bool = True, now: Optional[datetime] = None) -> Dict[str, Any]:
     global _mem_snapshot
     t = _now_ist(now)
     wanted = session_date_for(t)
@@ -329,6 +387,9 @@ def refresh_snapshot(
             "stale": False,
             "last_error": None,
         }
+        prev_hm = (existing or {}).get("sector_heatmap")
+        if isinstance(prev_hm, dict) and str(prev_hm.get("session_date") or "") == as_of.isoformat():
+            payload["sector_heatmap"] = prev_hm
         # Never replace a richer prior-session cache with a sparse rebuild.
         if (
             prior_only
@@ -361,6 +422,16 @@ def refresh_snapshot(
             skipped,
         )
 
+        # Sector heatmap AFTER publish: one index batch per 15m bucket; persisted
+        # with the enrich save below (or on its own if enrich fails).
+        sector_changed = _refresh_sector_heatmap(
+            payload,
+            session=as_of,
+            now=t,
+            prior_only=prior_only,
+            force=reason == "after-close",
+        )
+
         # Best-effort 15m streak + RVOL enrich AFTER publish. Hard timeout /
         # skip-on-error inside enrich; never let failure or RL block the next LTP tick.
         # Metrics cache by 15m bucket so mid-bucket quote refreshes stay cheap.
@@ -388,6 +459,11 @@ def refresh_snapshot(
                 reason,
                 exc_info=True,
             )
+            if sector_changed:
+                try:
+                    dbp.save_snapshot(payload, session_date=as_of, stale=False, last_error=None)
+                except Exception:
+                    logger.warning("active_futures sector heatmap save failed", exc_info=True)
 
         return _public_payload(payload, now=t)
     except Exception as exc:

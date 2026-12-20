@@ -865,6 +865,7 @@ def test_refresh_saves_before_enrich(monkeypatch):
         saves.append(dict(payload))
 
     monkeypatch.setattr(job_mod.dbp, "save_snapshot", capture_save)
+    monkeypatch.setattr(job_mod, "_refresh_sector_heatmap", lambda *a, **k: False)
 
     enrich_calls = []
 
@@ -886,3 +887,194 @@ def test_refresh_saves_before_enrich(monkeypatch):
     assert saves[0]["gainer_count"] == 1
     # Enrich ran after first save
     assert enrich_calls == [1]
+
+
+# --- Sector heatmap ---------------------------------------------------------
+
+from backend.services.active_futures import sectors as sector_hm  # noqa: E402
+
+
+def test_sector_entries_dedupe_alias_and_exclude_index_futures():
+    pairs = [
+        ("SBIN", "NSE_INDEX|Nifty PSU Bank"),
+        ("PNB", "NSE_INDEX|Nifty PSU Bank"),
+        ("BAJFINANCE", "NSE_INDEX|Nifty Financial Services"),
+        ("HDFCLIFE", "NSE_INDEX|Nifty Fin Service"),
+        ("NIFTY", "NSE_INDEX|Nifty 50"),
+        ("BANKNIFTY", "NSE_INDEX|Nifty Bank"),
+        ("ODD", "Banking"),
+        ("NOSECTOR", None),
+    ]
+    entries = sector_hm.sector_index_entries(pairs)
+    keys = [e["key"] for e in entries]
+    assert keys.count("NSE_INDEX|Nifty PSU Bank") == 1
+    assert "NSE_INDEX|Nifty Fin Service" in keys
+    assert "NSE_INDEX|Nifty Financial Services" not in keys
+    assert "NSE_INDEX|Nifty 50" not in keys
+    assert "NSE_INDEX|Nifty Bank" not in keys
+    assert len(entries) == 2
+    names = {e["key"]: e["name"] for e in entries}
+    assert names["NSE_INDEX|Nifty PSU Bank"] == "PSU Bank"
+    assert names["NSE_INDEX|Nifty Fin Service"] == "Financial Services"
+    assert sector_hm.clean_sector_name("NSE_INDEX|Nifty Something New") == "Something New"
+
+
+def _hm_entries(*names):
+    return [{"key": f"NSE_INDEX|Nifty {n}", "name": n, "index_name": f"Nifty {n}"} for n in names]
+
+
+def test_sector_items_pct_vs_open_sorted_desc_missing_last():
+    entries = _hm_entries("A", "B", "C", "D")
+    quotes = {
+        "NSE_INDEX|Nifty A": {"open": 100.0, "ltp": 99.0},  # -1%
+        "NSE_INDEX|Nifty B": {"open": 200.0, "ltp": 204.0},  # +2%
+        "NSE_INDEX|Nifty C": {"open": 0.0, "ltp": 50.0},  # bad open → missing
+    }
+    items = sector_hm.build_sector_items(entries, quotes)
+    assert [i["name"] for i in items] == ["B", "A", "C", "D"]
+    assert abs(items[0]["pct_change"] - 2.0) < 1e-9
+    assert abs(items[1]["pct_change"] + 1.0) < 1e-9
+    assert items[2]["pct_change"] is None and items[3]["pct_change"] is None
+
+
+def test_sector_items_carry_previous_same_session_value():
+    entries = _hm_entries("A", "B")
+    prev = [{"key": "NSE_INDEX|Nifty A", "pct_change": 0.5, "open": 1, "ltp": 1.005}]
+    items = sector_hm.build_sector_items(
+        entries, {"NSE_INDEX|Nifty B": {"open": 10.0, "ltp": 10.1}}, previous=prev
+    )
+    by = {i["name"]: i for i in items}
+    assert by["A"]["pct_change"] == 0.5 and by["A"]["source"] == "carried"
+    assert [i["name"] for i in items] == ["B", "A"]
+
+
+def test_sector_heatmap_bucket_aligns_to_nse_15m():
+    assert sector_hm.heatmap_bucket(_af_ist(2026, 12, 18, 9, 5), prior_only=False) == "pre-open"
+    assert sector_hm.heatmap_bucket(_af_ist(2026, 12, 18, 9, 15), prior_only=False) == "09:15"
+    assert sector_hm.heatmap_bucket(_af_ist(2026, 12, 18, 9, 29), prior_only=False) == "09:15"
+    assert sector_hm.heatmap_bucket(_af_ist(2026, 12, 18, 9, 30), prior_only=False) == "09:30"
+    assert sector_hm.heatmap_bucket(_af_ist(2026, 12, 18, 15, 35), prior_only=False) == "15:30"
+    assert sector_hm.heatmap_bucket(_af_ist(2026, 12, 20, 14, 0), prior_only=True) == "session"
+
+
+def test_sector_heatmap_due_rules():
+    now = _af_ist(2026, 12, 18, 10, 20)
+    full = {
+        "session_date": "2026-12-18",
+        "bucket": "10:15",
+        "attempted_epoch": now.timestamp() - 60,
+        "items": [{"pct_change": 1.0}],
+    }
+    due = sector_hm.sector_heatmap_due
+    assert due(None, session_iso="2026-12-18", bucket="10:15", now=now)
+    assert not due(full, session_iso="2026-12-18", bucket="10:15", now=now)
+    assert due(full, session_iso="2026-12-18", bucket="10:30", now=now)
+    assert due(full, session_iso="2026-12-19", bucket="10:15", now=now)
+    assert due(full, session_iso="2026-12-18", bucket="10:15", now=now, force=True)
+    partial = dict(full, items=[{"pct_change": 1.0}, {"pct_change": None}])
+    assert not due(partial, session_iso="2026-12-18", bucket="10:15", now=now)
+    stale_try = dict(partial, attempted_epoch=now.timestamp() - sector_hm.RETRY_SEC - 1)
+    assert due(stale_try, session_iso="2026-12-18", bucket="10:15", now=now)
+
+
+def test_refresh_sector_heatmap_prior_session_and_cache():
+    calls = []
+
+    def fake_fetch(keys, *, session, prior_only):
+        calls.append((tuple(keys), session, prior_only))
+        return {"NSE_INDEX|Nifty A": {"open": 100.0, "ltp": 101.0, "source": "daily_candle"}}
+
+    payload = {"session_date": "2026-12-18"}
+    now = _af_ist(2026, 12, 20, 14, 0)  # Sunday → Fri 18 Dec values
+    changed = sector_hm.refresh_sector_heatmap(
+        payload,
+        session=date(2026, 12, 18),
+        now=now,
+        prior_only=True,
+        entries=_hm_entries("A", "B"),
+        fetch=fake_fetch,
+    )
+    assert changed
+    hm = payload["sector_heatmap"]
+    assert hm["session_date"] == "2026-12-18" and hm["prior_session"] is True
+    assert hm["available_count"] == 1 and hm["complete"] is False
+    assert hm["items"][0]["name"] == "A" and hm["items"][1]["pct_change"] is None
+    assert calls[0][2] is True
+    # Within retry window → no second fetch
+    again = sector_hm.refresh_sector_heatmap(
+        payload,
+        session=date(2026, 12, 18),
+        now=now,
+        prior_only=True,
+        entries=_hm_entries("A", "B"),
+        fetch=fake_fetch,
+    )
+    assert again is False and len(calls) == 1
+
+
+def test_refresh_sector_heatmap_fetch_failure_shows_missing_not_raise():
+    def boom(keys, *, session, prior_only):
+        raise RuntimeError("401 token expired")
+
+    payload = {}
+    assert sector_hm.refresh_sector_heatmap(
+        payload,
+        session=date(2026, 12, 18),
+        now=_af_ist(2026, 12, 18, 11, 0),
+        prior_only=False,
+        entries=_hm_entries("A"),
+        fetch=boom,
+    )
+    assert payload["sector_heatmap"]["items"][0]["pct_change"] is None
+
+
+def test_refresh_publishes_before_sector_heatmap_and_saves_it(monkeypatch):
+    """Sector heatmap runs after the gainers/losers publish and is persisted even if enrich fails."""
+    import backend.services.active_futures.job as job_mod
+    import backend.services.active_futures.streak as streak_mod
+
+    saves = []
+    universe = [{"symbol": "AAA", "sector": "IT", "future_key": "NSE_FO|AAA", "future_symbol": "AAA-FUT"}]
+    monkeypatch.setattr(job_mod, "load_stock_futures_universe", lambda: universe)
+    monkeypatch.setattr(
+        job_mod, "fetch_futures_quotes", lambda keys: {"NSE_FO|AAA": {"ltp": 110.0, "open": 100.0}}
+    )
+    monkeypatch.setattr(job_mod, "ensure_trends", lambda *a, **k: {"AAA": {"trend": "flat"}})
+    monkeypatch.setattr(job_mod, "include_today_candle", lambda *a, **k: True)
+    monkeypatch.setattr(job_mod.dbp, "ensure_tables", lambda: None)
+    monkeypatch.setattr(job_mod.dbp, "load_snapshot", lambda: None)
+    monkeypatch.setattr(job_mod, "_mem_snapshot", None)
+    monkeypatch.setattr(
+        job_mod.dbp,
+        "save_snapshot",
+        lambda payload, session_date=None, stale=False, last_error=None: saves.append(dict(payload)),
+    )
+    sector_calls = []
+
+    def fake_sector(payload, *, session, now, prior_only, force=False):
+        sector_calls.append(len(saves))
+        payload["sector_heatmap"] = {"session_date": session.isoformat(), "items": []}
+        return True
+
+    monkeypatch.setattr(job_mod.sector_hm, "refresh_sector_heatmap", fake_sector)
+
+    def failing_enrich(rows, *, session, now=None, **kwargs):
+        raise RuntimeError("enrich failed")
+
+    monkeypatch.setattr(streak_mod, "enrich_rows_with_candle_runs", failing_enrich)
+    out = job_mod.refresh_snapshot(reason="test", now=_af_ist(2026, 12, 18, 10, 5), force=True)
+    assert out["ok"] is True
+    assert sector_calls == [1]  # after the first publish
+    assert "sector_heatmap" not in saves[0]
+    assert "sector_heatmap" in saves[-1]
+
+    # Sector failure must not block the publish either.
+    saves.clear()
+
+    def raising_sector(*a, **k):
+        raise RuntimeError("sector down")
+
+    monkeypatch.setattr(job_mod.sector_hm, "refresh_sector_heatmap", raising_sector)
+    monkeypatch.setattr(job_mod, "_mem_snapshot", None)
+    out = job_mod.refresh_snapshot(reason="test", now=_af_ist(2026, 12, 18, 10, 20), force=True)
+    assert out["ok"] is True and len(saves) == 1

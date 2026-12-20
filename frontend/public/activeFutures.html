@@ -17,7 +17,7 @@
     <link rel="stylesheet" href="left-menu.css?v=3.48" />
     <link rel="stylesheet" href="theme.css?v=1.4" />
     <link rel="stylesheet" href="stockOptions.css?v=28" />
-    <link rel="stylesheet" href="activeFutures.css?v=8" />
+    <link rel="stylesheet" href="activeFutures.css?v=9" />
 </head>
 <body class="af-page stock-options-page theme-page left-menu-web-hamburger stock-options-body" data-theme="dark">
     <div class="mobile-title-bar">
@@ -45,6 +45,14 @@
         </header>
         <p class="af-stale" id="afStale" hidden>Showing last good data — latest fetch failed.</p>
         <p class="af-error" id="afError" hidden></p>
+        <section class="af-heatmap" aria-labelledby="afHeatmapTitle">
+            <h2 class="af-col-title af-heatmap-title" id="afHeatmapTitle">
+                <span><i class="fas fa-table-cells" aria-hidden="true"></i> Sector Heatmap</span>
+                <span class="af-heatmap-meta" id="afHeatmapMeta">% vs day open</span>
+            </h2>
+            <div class="af-heatmap-grid" id="afHeatmapGrid" role="list"></div>
+            <p class="af-empty" id="afHeatmapEmpty" hidden>Sector index data not available yet.</p>
+        </section>
         <div class="af-grid">
             <section class="af-col af-col-gain" aria-labelledby="afGainTitle" data-panel="gain">
                 <h2 class="af-col-title" id="afGainTitle">
@@ -60,7 +68,7 @@
                                 <th class="num">LTP</th>
                                 <th class="num">% Change</th>
                                 <th class="ctr">Daily Trend</th>
-                                <th class="ctr" title="Continuous same-color 15m candles">Last 15m</th>
+                                <th class="ctr" title="Streak: continuous same-color 15m candles">Streak</th>
                                 <th class="ctr" title="Relative volume vs same 15m slot (prior 10 sessions)">RVOL</th>
                             </tr>
                         </thead>
@@ -91,7 +99,7 @@
                                 <th class="num">LTP</th>
                                 <th class="num">% Change</th>
                                 <th class="ctr">Daily Trend</th>
-                                <th class="ctr" title="Continuous same-color 15m candles">Last 15m</th>
+                                <th class="ctr" title="Streak: continuous same-color 15m candles">Streak</th>
                                 <th class="ctr" title="Relative volume vs same 15m slot (prior 10 sessions)">RVOL</th>
                             </tr>
                         </thead>
@@ -113,6 +121,6 @@
     </main>
     </div>
     <script src="left-menu.js?v=3.93"></script>
-    <script src="activeFutures.js?v=8"></script>
+    <script src="activeFutures.js?v=9"></script>
 </body>
 </html>
