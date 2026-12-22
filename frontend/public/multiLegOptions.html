@@ -17,7 +17,7 @@
     <link rel="stylesheet" href="left-menu.css?v=3.48" />
     <link rel="stylesheet" href="theme.css?v=1.4" />
     <link rel="stylesheet" href="stockOptions.css?v=28" />
-    <link rel="stylesheet" href="multiLegOptions.css?v=21" />
+    <link rel="stylesheet" href="multiLegOptions.css?v=22" />
 </head>
 <body class="stock-options-page theme-page left-menu-web-hamburger stock-options-body mlo-page" data-theme="dark">
     <div class="mobile-title-bar">
@@ -36,7 +36,7 @@
                         <h1 class="settings-title so-page-title">
                             <i class="fas fa-sitemap" aria-hidden="true"></i> Multi-Leg Options
                         </h1>
-                        <p class="settings-subtitle so-subtitle-oneline">Manual journal for Straddle, Short Strangle, Iron Fly, Iron Condor, and Ladder. Live P&amp;L only.</p>
+                        <p class="settings-subtitle so-subtitle-oneline">Manual journal for Straddle, Short Strangle, Iron Fly, Iron Condor, Calendar, and Ladder. Live P&amp;L only.</p>
                     </div>
                     <div class="so-header-aside">
                         <div class="mlo-header-actions">
@@ -72,6 +72,7 @@
                                 <option value="SHORT_STRANGLE">Short Strangle</option>
                                 <option value="IRON_FLY">Iron Fly</option>
                                 <option value="IRON_CONDOR">Iron Condor</option>
+                                <option value="CALENDAR">Calendar</option>
                                 <option value="UNCLASSIFIED">Unclassified</option>
                             </select>
                         </label>
@@ -124,6 +125,7 @@
                             <option value="SHORT_STRANGLE">Short Strangle</option>
                             <option value="IRON_FLY">Iron Fly</option>
                             <option value="IRON_CONDOR">Iron Condor</option>
+                            <option value="CALENDAR">Calendar</option>
                             <option value="LADDER">Ladder</option>
                         </select>
                     </label>
@@ -139,7 +141,7 @@
                     <label>Entry date
                         <input id="mloEntryDate" type="date" required />
                     </label>
-                    <label>Expiry
+                    <label><span id="mloExpiryLbl">Expiry</span>
                         <input id="mloExpiry" type="date" required />
                     </label>
                     <label id="mloMaxProfitField">Max Profit
@@ -201,8 +203,8 @@
         </div>
     </div>
     <script src="left-menu.js?v=3.92"></script>
-    <script src="multiLegPayoff.js?v=5"></script>
+    <script src="multiLegPayoff.js?v=6"></script>
     <script src="ladderReportGroups.js?v=1"></script>
-    <script src="multiLegOptions.js?v=29"></script>
+    <script src="multiLegOptions.js?v=30"></script>
 </body>
 </html>

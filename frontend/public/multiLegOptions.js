@@ -2,7 +2,7 @@
 (function () {
   "use strict";
 
-  var MIN_LEGS = { STRADDLE: 2, SHORT_STRANGLE: 2, IRON_FLY: 4, IRON_CONDOR: 4, LADDER: 1 };
+  var MIN_LEGS = { STRADDLE: 2, SHORT_STRANGLE: 2, IRON_FLY: 4, IRON_CONDOR: 4, LADDER: 1, CALENDAR: 2 };
   var LADDER_EXIT_MIN = 4;
   var LADDER_EXIT_MAX = 6;
   var instruments = { indices: [], crypto: [], equities: [], commodities: [] };
@@ -264,8 +264,39 @@
       IRON_FLY: "Iron Fly",
       IRON_CONDOR: "Iron Condor",
       LADDER: "Ladder",
+      CALENDAR: "Calendar",
       UNCLASSIFIED: "Unclassified",
     }[t] || t;
+  }
+
+  function isCalendarType(kind) {
+    var raw = kind && kind.trade_type != null ? kind.trade_type : kind;
+    return String(raw || "").toUpperCase().replace(/[\s-]/g, "_") === "CALENDAR";
+  }
+
+  /** "27 Jan", plus "'27" when it is not the current IST year. */
+  function shortExpiry(iso) {
+    var day = String(iso || "").slice(0, 10);
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(day)) return "—";
+    var label = Number(day.slice(8, 10)) + " " + MONTHS_SHORT[Number(day.slice(5, 7)) - 1];
+    return day.slice(0, 4) === todayISO().slice(0, 4) ? label : label + " '" + day.slice(2, 4);
+  }
+
+  /** Calendar header expiry: every leg expiry, e.g. "27 Jan / 24 Feb". Other types keep expiry_date. */
+  function tradeExpiryText(t) {
+    if (isCalendarType(t) && t.expiries && t.expiries.length) {
+      var text = t.expiries.map(shortExpiry).join(" / ");
+      if (Number(t.expired_open_legs) > 0) text += " · " + t.expired_open_legs + " expired";
+      return text;
+    }
+    return (t && t.expiry_date) || "—";
+  }
+
+  function legExpiryText(leg) {
+    if (!leg || !leg.leg_expiry_date) return "—";
+    if (leg.expired) return shortExpiry(leg.leg_expiry_date) + " · Expired";
+    if (leg.exited || leg.dte == null) return shortExpiry(leg.leg_expiry_date);
+    return shortExpiry(leg.leg_expiry_date) + " · " + leg.dte + "d";
   }
 
   function isCryptoInstrument(name) {
@@ -397,6 +428,22 @@
     return exp;
   }
 
+  /** Monthly expiry `offset` months after `fromIso` (client preview; the server snaps to the listed date). */
+  function monthlyExpiryAfter(fromIso, instrument, offset) {
+    var p = String(fromIso || "").split("-");
+    if (p.length < 3 || !(offset > 0)) return fromIso || "";
+    var mcx = (instruments.commodities || []).indexOf(String(instrument || "").toUpperCase()) >= 0;
+    var weekday = mcx ? 4 : 2;
+    var y = +p[0];
+    var m = +p[1] - 1;
+    for (var i = 0; i < offset; i++) {
+      var nm = nextMonth(y, m);
+      y = nm[0];
+      m = nm[1];
+    }
+    return lastWeekday(y, m + 1, weekday);
+  }
+
   function setBanner(msg) {
     var el = $("mloBanner");
     if (!msg) { el.hidden = true; el.textContent = ""; el.classList.remove("mlo-banner-adj"); return; }
@@ -489,11 +536,24 @@
         { qualifier: "MAIN", option_type: "PE" },
       ];
     }
+    if (kind === "CALENDAR") {
+      // Sell the near Main on the default expiry, buy the far Main one month later. Every field stays editable.
+      return [
+        { qualifier: "MAIN", option_type: "CE", side: "SELL", expiry_offset: 0 },
+        { qualifier: "MAIN", option_type: "CE", side: "BUY", expiry_offset: 1 },
+      ];
+    }
     return [];
+  }
+
+  function refreshTypeChrome() {
+    var lbl = $("mloExpiryLbl");
+    if (lbl) lbl.textContent = isCalendarType($("mloType").value) ? "Default leg expiry" : "Expiry";
   }
 
   function applyTypeTemplate() {
     if (mode !== "new") return;
+    refreshTypeChrome();
     if (isLadderType($("mloType").value)) {
       var existing = $("mloLegs").querySelectorAll(".mlo-leg");
       var untouched = true;
@@ -517,9 +577,19 @@
       if (!row) return;
       var role = row.querySelector('[data-f="qualifier"]');
       var right = row.querySelector('[data-f="option_type"]');
+      var side = row.querySelector('[data-f="side"]');
       if (role) role.value = slot.qualifier;
       if (right) right.value = slot.option_type;
+      if (side && slot.side) side.value = slot.side;
     });
+    rows.forEach(function (row, i) {
+      var exp = row.querySelector('[data-f="leg_expiry_date"]');
+      if (!exp || exp.dataset.touched) return;
+      var offset = slots[i] && slots[i].expiry_offset;
+      if (offset > 0) exp.dataset.monthOffset = String(offset);
+      else delete exp.dataset.monthOffset;
+    });
+    syncLegExpiries();
     refreshSaveGate();
   }
 
@@ -544,13 +614,34 @@
       closeBtn.disabled = isLadderType($("mloType").value) ? !ladderHasExitedExitLeg() : !allLegsExited();
     }
     refreshLadderRowPnls();
+    refreshDte();
     scheduleModalPayoff();
   }
 
+  /** Distinct expiries typed on open (not exited) leg rows, sorted. */
+  function formLegExpiries(openOnly) {
+    var seen = {};
+    $("mloLegs").querySelectorAll(".mlo-leg").forEach(function (row) {
+      if (rowIsBlankExitSlot(row)) return;
+      if (openOnly && row.closest(".mlo-leg-wrap.is-exited")) return;
+      var el = row.querySelector('[data-f="leg_expiry_date"]');
+      var exp = el && /^\d{4}-\d{2}-\d{2}$/.test(el.value) ? el.value : "";
+      if (exp) seen[exp] = true;
+    });
+    return Object.keys(seen).sort();
+  }
+
   function refreshDte() {
+    var today = todayISO();
+    if (isCalendarType($("mloType").value)) {
+      var days = formLegExpiries(true).map(function (exp) { return dayDiff(today, exp); })
+        .filter(function (d) { return d != null && d >= 0; });
+      $("mloDte").textContent = days.length ? "DTE " + days.join(" / ") : "DTE —";
+      return;
+    }
     var exp = $("mloExpiry").value;
-    var days = dayDiff(todayISO(), exp);
-    $("mloDte").textContent = days == null ? "DTE —" : "DTE " + days;
+    var single = dayDiff(today, exp);
+    $("mloDte").textContent = single == null ? "DTE —" : "DTE " + single;
   }
 
   function clockParts(iso) {
@@ -835,6 +926,8 @@
     var ladderExit = ladder && leg && String(leg.qualifier || "").toUpperCase() === "EXIT";
     var exited = !exitMode && !ladder && legIsExited(leg);
     if (exited) shell.classList.add("is-exited");
+    // A Calendar near leg past its expiry stays open until its settlement exit is recorded.
+    var expiredOpen = !exitMode && !exited && isCalendarType($("mloType").value) && !!(leg && leg.expired);
     var entryClock = clockParts(leg && leg.entry_time);
     var entryText = entryClock ? formatClock(entryClock.hour, entryClock.minute) : DEFAULT_CLOCK;
     var exit = "";
@@ -885,6 +978,9 @@
       ladderExitClock +
       exit +
       ladderPnl +
+      (expiredOpen
+        ? '<span class="mlo-leg-expired-tag" title="Expiry has passed. Record the settlement exit for this leg.">Expired</span>'
+        : "") +
       exitBtn +
       '<button type="button" class="mlo-icon-btn mlo-remove" aria-label="Remove leg"><i class="fas fa-trash" aria-hidden="true"></i></button>';
     if (leg && leg.exit_slot) wrap.dataset.exitSlot = "1";
@@ -967,10 +1063,13 @@
       var panel = document.createElement("div");
       panel.className = "mlo-leg-exit-panel";
       panel.hidden = true;
+      var panelPx = expiredOpen && leg.ltp != null ? leg.ltp : "";
+      var panelDay = expiredOpen && leg.leg_expiry_date ? leg.leg_expiry_date : todayISO();
+      var panelClock = expiredOpen ? "03:30 PM" : DEFAULT_CLOCK;
       panel.innerHTML =
-        '<input data-panel="exit_price" type="number" min="0" step="0.01" placeholder="Exit price" aria-label="Exit price">' +
-        '<input data-panel="exit_date" type="date" aria-label="Exit date" value="' + esc(todayISO()) + '">' +
-        '<input data-panel="exit_clock" type="text" placeholder="Time" aria-label="Exit time" value="' + esc(DEFAULT_CLOCK) + '">' +
+        '<input data-panel="exit_price" type="number" min="0" step="0.01" placeholder="Exit price" aria-label="Exit price" value="' + esc(panelPx) + '">' +
+        '<input data-panel="exit_date" type="date" aria-label="Exit date" value="' + esc(panelDay) + '">' +
+        '<input data-panel="exit_clock" type="text" placeholder="Time" aria-label="Exit time" value="' + esc(panelClock) + '">' +
         '<button type="button" class="mlo-btn so-modal-btn primary mlo-leg-exit-submit">Submit</button>';
       panel.querySelector('[data-panel="exit_clock"]').addEventListener("blur", function () {
         var shown = normalizeClock(this.value);
@@ -1283,10 +1382,12 @@
 
   function syncLegExpiries() {
     var exp = $("mloExpiry").value;
+    var inst = $("mloInstrument").value.trim();
     $("mloLegs").querySelectorAll('[data-f="leg_expiry_date"]').forEach(function (inp) {
       if (!inp.dataset.touched) {
-        inp.value = exp;
-        inp.type = exp ? "date" : "text";
+        var offset = Number(inp.dataset.monthOffset) || 0;
+        inp.value = exp && offset > 0 ? monthlyExpiryAfter(exp, inst, offset) : exp;
+        inp.type = inp.value ? "date" : "text";
       }
     });
   }
@@ -1322,6 +1423,7 @@
       $("mloTradeNoVal").textContent = trade && trade.trade_no != null ? String(trade.trade_no) : "—";
     }
     $("mloType").value = editingTradeType || "STRADDLE";
+    refreshTypeChrome();
     $("mloInstrument").value = (trade && trade.instrument) || "";
     // Edit/Exit always open in Lots. Qty is opt-in via the Size-as selector.
     var unitEl = $("mloQtyUnit");
@@ -1377,9 +1479,14 @@
     return !!(el && el.closest && el.closest(".mlo-orphan-assign"));
   }
 
+  function tradeChoiceExpiry(t) {
+    return t.expiries && t.expiries.length ? t.expiries.join(" / ") : t.expiry_date;
+  }
+
   function tradeChoiceLabel(t) {
     var num = t.trade_no != null ? String(t.trade_no) : "—";
-    return num + " · " + t.instrument + " · " + t.expiry_date;
+    var label = num + " · " + t.instrument + " · " + tradeChoiceExpiry(t);
+    return isCalendarType(t) ? label + " · Calendar" : label;
   }
 
   function rowField(label, value, extraClass, fieldClass) {
@@ -1481,6 +1588,7 @@
     var size = sizeLabel(leg, instrument, trade);
     return esc(legTypeLabel(leg.qualifier)) + " · " + esc(leg.side) + " " +
       esc(leg.option_type) + " " + esc(leg.strike_price) +
+      (isCalendarType(trade) ? " · " + esc(legExpiryText(leg)) : "") +
       (size ? " · " + esc(size) : "");
   }
 
@@ -1544,6 +1652,7 @@
   function tradeCard(t) {
       var open = !!expandedTrades[t.id];
       var inst = t.instrument;
+      var calendar = isCalendarType(t);
       var legs = (t.legs || []).map(function (leg) {
         if (isLadderType(t.trade_type)) return ladderReportLeg(leg, inst, t);
         if (isRatioTrade(t) && legIsExited(leg)) {
@@ -1561,11 +1670,15 @@
         }
         var mark = leg.exited ? leg.exit_price : leg.ltp;
         var markLabel = leg.exited ? "Exit" : "LTP";
-        return '<div class="mlo-leg-ro">' +
+        var calendarCell = calendar
+          ? '<span data-label="Expiry"' + (leg.expired ? ' class="mlo-leg-expired"' : "") + ">" + esc(legExpiryText(leg)) + "</span>"
+          : "";
+        return '<div class="mlo-leg-ro' + (calendar ? " mlo-leg-cal" : "") + (calendar && leg.exited ? " mlo-leg-exited" : "") + '">' +
           '<span data-label="Leg type">' + esc(legTypeLabel(leg.qualifier)) + "</span>" +
           '<span data-label="Side">' + esc(leg.side) + "</span>" +
           '<span data-label="Type">' + esc(leg.option_type) + "</span>" +
           '<span data-label="Strike">' + esc(leg.strike_price) + "</span>" +
+          calendarCell +
           '<span data-label="Entry">' + esc(priceText(leg.entry_price, inst)) + "</span>" +
           '<span data-label="' + markLabel + '">' + esc(priceText(mark, inst)) + "</span>" +
           '<span data-label="Delta">' + (leg.delta == null ? "—" : esc(Number(leg.delta).toFixed(4))) + "</span>" +
@@ -1575,7 +1688,9 @@
       }).join("");
       var head = isLadderType(t.trade_type)
         ? '<div class="mlo-leg-ro mlo-leg-head"><span>Leg type</span><span>Side</span><span>CE/PE</span><span>Strike</span><span>Entry</span><span>Exit / LTP</span><span>Time</span><span>Leg P&L</span></div>'
-        : '<div class="mlo-leg-ro mlo-leg-head"><span>Leg type</span><span>Side</span><span>CE/PE</span><span>Strike</span><span>Entry</span><span>LTP</span><span>Delta</span><span>Leg P&L</span></div>';
+        : calendar
+          ? '<div class="mlo-leg-ro mlo-leg-cal mlo-leg-head"><span>Leg type</span><span>Side</span><span>CE/PE</span><span>Strike</span><span>Expiry · DTE</span><span>Entry</span><span>LTP / Exit</span><span>Delta</span><span>Leg P&L</span></div>'
+          : '<div class="mlo-leg-ro mlo-leg-head"><span>Leg type</span><span>Side</span><span>CE/PE</span><span>Strike</span><span>Entry</span><span>LTP</span><span>Delta</span><span>Leg P&L</span></div>';
       var ratioField = "";
       if (isRatioTrade(t)) {
         var hot = t.ltp_ratio != null && Number(t.ltp_ratio) >= 3;
@@ -1593,7 +1708,7 @@
           "</span>" +
           rowField("Instrument and Type", t.instrument + " · " + typeLabel(t.trade_type), "", "mlo-row-identity") +
           '<span class="mlo-row-meta">' +
-            rowField("Expiry date", t.expiry_date || "—", "", "mlo-row-expiry") +
+            rowField(calendar ? "Expiries" : "Expiry date", tradeExpiryText(t), "", "mlo-row-expiry") +
             rowField("DTE", t.dte == null ? "—" : t.dte, "", "mlo-row-dte") +
             ratioField +
           "</span>" +
@@ -1658,9 +1773,11 @@
     }
     body.innerHTML = rows.map(function (t, idx) {
       var inst = t.instrument;
+      var calendar = isCalendarType(t);
       var legs = (t.legs || []).map(function (leg) {
         var mark = leg.exited ? leg.exit_price : leg.ltp;
-        return "<tr><td>" + esc(leg.side) + "</td><td>" + esc(leg.option_type) + "</td><td>" + esc(leg.strike_price) +
+        var strikeText = calendar ? leg.strike_price + " · " + shortExpiry(leg.leg_expiry_date) : leg.strike_price;
+        return "<tr><td>" + esc(leg.side) + "</td><td>" + esc(leg.option_type) + "</td><td>" + esc(strikeText) +
           "</td><td>" + esc(priceText(leg.entry_price, inst)) + "</td><td>" + esc(priceText(mark, inst)) +
           '</td><td class="' + pnlClass(leg.leg_pnl) + '">' + esc(money(leg.leg_pnl, inst)) + "</td></tr>";
       }).join("");
@@ -1676,8 +1793,8 @@
         '<i class="fas fa-chevron-down mlo-report-chevron" aria-hidden="true"></i>' +
         esc(t.instrument) + "</button> " +
         '<span class="mlo-meta">' + esc(typeLabel(t.trade_type)) + "</span></span>" +
-        '<span class="mlo-report-sub">' + esc(t.expiry_date || "—") + whenHtml + "</span></td>" +
-        '<td data-label="Contract expiry">' + esc(t.expiry_date) + "</td>" +
+        '<span class="mlo-report-sub">' + esc(tradeExpiryText(t)) + whenHtml + "</span></td>" +
+        '<td data-label="Contract expiry">' + esc(calendar ? tradeExpiryText(t) : t.expiry_date) + "</td>" +
         '<td data-label="Entry date">' + esc(entryLabel) + "</td>" +
         '<td data-label="Exit date">' + esc(exitLabel) + "</td>" +
         '<td class="mlo-row-pnl ' + pnlClass(t.total_pnl) + '">' + esc(money(t.total_pnl, inst)) + "</td></tr>" +
@@ -1904,10 +2021,12 @@
       return;
     }
     var slots = typeTemplate($("mloType").value);
-    if (legCount() >= slots.length) addLeg({ qualifier: "ADJ" });
+    // A new Calendar can carry any number of Main legs; other types add Adj past the template.
+    if (legCount() >= slots.length) addLeg({ qualifier: isCalendarType($("mloType").value) ? "MAIN" : "ADJ" });
     else addLeg(slots[legCount()]);
   });
   $("mloType").addEventListener("change", function () {
+    refreshTypeChrome();
     if (mode === "new") applyTypeTemplate();
     else ensureLadderExitSlots(tradeById(editingId));
     $("mloLegs").querySelectorAll(".mlo-leg-wrap").forEach(function (shell) {
@@ -1982,6 +2101,18 @@
       showFormError(entryErr);
       return;
     }
+    if (isCalendarType($("mloType").value) && mode !== "exit") {
+      var calendarExpiries = formLegExpiries(false);
+      if (calendarExpiries.length < 1) {
+        showFormError("Each Calendar leg needs an expiry");
+        return;
+      }
+      if (calendarExpiries.length < 2 &&
+          !window.confirm("Every leg of this Calendar is on " + calendarExpiries[0] +
+            ". A Calendar normally spans two or more expiries. Save anyway?")) {
+        return;
+      }
+    }
     var body = payload();
     try {
       if (mode === "exit" && isLadderType(body.trade_type)) {
@@ -2034,7 +2165,7 @@
     var q = input.value.trim().toUpperCase();
     var hits = assignableTrades.filter(function (t) {
       if (!q) return true;
-      var hay = ((t.trade_no == null ? "" : t.trade_no) + " " + t.instrument + " " + t.expiry_date + " " + t.trade_type).toUpperCase();
+      var hay = ((t.trade_no == null ? "" : t.trade_no) + " " + t.instrument + " " + tradeChoiceExpiry(t) + " " + t.trade_type).toUpperCase();
       return hay.indexOf(q) >= 0;
     }).slice(0, 30);
     list.innerHTML = hits.length ? hits.map(function (t) {
@@ -2438,6 +2569,8 @@
       spot: snap.spot,
       instrument: trade.instrument,
       livePnl: snap.livePnl,
+      asOf: todayISO(),
+      multiExpiry: isCalendarType(trade),
     });
   }
 
@@ -2715,6 +2848,8 @@
         qty: effectiveLegQty(instrument, lot),
         exit_price: exited ? Number(exitPx) : null,
         exit_time: exited ? "set" : null,
+        leg_expiry_date: val("leg_expiry_date") || null,
+        ltp: row.dataset.ltp != null && row.dataset.ltp !== "" ? Number(row.dataset.ltp) : null,
       };
     });
   }
@@ -2746,6 +2881,8 @@
       spot: spot,
       instrument: $("mloInstrument").value.trim(),
       livePnl: livePnl,
+      asOf: todayISO(),
+      multiExpiry: isCalendarType($("mloType").value),
       note: lotPending
         ? (lotLoading
           ? "Lot size is still loading for a leg."

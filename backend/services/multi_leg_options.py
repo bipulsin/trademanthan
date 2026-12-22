@@ -1,4 +1,4 @@
-"""Manual multi-leg options journal (Straddle, Short Strangle, Iron Fly, Iron Condor, Ladder).
+"""Manual multi-leg options journal (Straddle, Short Strangle, Iron Fly, Iron Condor, Ladder, Calendar).
 
 PnL sign
 --------
@@ -23,6 +23,12 @@ price is an exit of the main entry (the first non-exit BUY, else the first
 non-exit leg). A priced exit is (exit − entry) × qty when the main is BUY,
 and (entry − exit) × qty when the main is SELL. Trade PnL is the sum of those
 exits, plus live LTP on quantity that no exit leg has taken yet.
+
+Calendar legs each carry their own expiry (two or more distinct expiries).
+The header expiry is derived: the nearest expiry among legs that are still
+open and not yet expired, so DTE, the future LTP, and the ticker follow the
+near month. Legs are never auto-settled: an expired near leg stays open on
+its last LTP until its exit is recorded, while far legs keep marking live.
 """
 from __future__ import annotations
 
@@ -58,10 +64,15 @@ logger = logging.getLogger(__name__)
 
 IST = pytz.timezone("Asia/Kolkata")
 
-TRADE_TYPES = ("STRADDLE", "SHORT_STRANGLE", "IRON_FLY", "IRON_CONDOR", "LADDER")
+TRADE_TYPES = ("STRADDLE", "SHORT_STRANGLE", "IRON_FLY", "IRON_CONDOR", "LADDER", "CALENDAR")
 # UNCLASSIFIED is written by Upstox sync (and kept on edit). Manual create still
 # goes through assert_min_legs, which only accepts TRADE_TYPES.
 ACCEPTED_TRADE_TYPES = TRADE_TYPES + ("UNCLASSIFIED",)
+# Types whose legs may sit on different expiries. The header expiry is derived from the legs.
+MULTI_EXPIRY_TRADE_TYPES = ("CALENDAR",)
+_TRADE_TYPE_ERROR = (
+    "trade_type must be STRADDLE, SHORT_STRANGLE, IRON_FLY, IRON_CONDOR, LADDER, or CALENDAR"
+)
 # Ladder is one or more legs. It does not use the paired CE/PE template.
 MIN_LEGS = {
     "STRADDLE": 2,
@@ -69,6 +80,7 @@ MIN_LEGS = {
     "IRON_FLY": 4,
     "IRON_CONDOR": 4,
     "LADDER": 1,
+    "CALENDAR": 2,
 }
 SIDES = ("BUY", "SELL")
 OPTION_TYPES = ("CE", "PE")
@@ -88,6 +100,7 @@ _COMPACT_TYPES = {
     "IRON_FLY": "IronFly",
     "IRON_CONDOR": "IronCondor",
     "LADDER": "Ladder",
+    "CALENDAR": "Calendar",
     "UNCLASSIFIED": "Unclassified",
 }
 
@@ -170,6 +183,63 @@ def uses_ltp_ratio(trade_type: Any) -> bool:
     return _normalize_trade_type(trade_type) in LTP_RATIO_TRADE_TYPES
 
 
+def is_multi_expiry_type(trade_type: Any) -> bool:
+    return _normalize_trade_type(trade_type) in MULTI_EXPIRY_TRADE_TYPES
+
+
+def leg_expired(leg: Dict[str, Any], today: Optional[date] = None) -> bool:
+    """Open leg whose own expiry is before today (IST). Exited legs are never 'expired'."""
+    if leg_is_exited(leg):
+        return False
+    exp = _parse_date(leg.get("leg_expiry_date") or leg.get("expiry"))
+    if exp is None:
+        return False
+    return exp < (today or ist_today())
+
+
+def calendar_expiry_summary(
+    legs: Sequence[Dict[str, Any]],
+    *,
+    today: Optional[date] = None,
+    fallback: Any = None,
+) -> Dict[str, Any]:
+    """Expiries across a multi-expiry trade's legs.
+
+    ``nearest_expiry`` is the soonest expiry among open legs that has not passed.
+    When every open leg has expired it is the latest of those; with no open legs
+    it is the latest leg expiry, else ``fallback``.
+    """
+    as_of = today or ist_today()
+    all_exp: set = set()
+    open_exp: set = set()
+    expired_open = 0
+    for leg in legs or []:
+        exp = _parse_date(leg.get("leg_expiry_date") or leg.get("expiry"))
+        if exp is None:
+            continue
+        all_exp.add(exp)
+        if leg_is_exited(leg):
+            continue
+        open_exp.add(exp)
+        if exp < as_of:
+            expired_open += 1
+    upcoming = sorted(e for e in open_exp if e >= as_of)
+    if upcoming:
+        nearest: Optional[date] = upcoming[0]
+    elif open_exp:
+        nearest = max(open_exp)
+    elif all_exp:
+        nearest = max(all_exp)
+    else:
+        nearest = _parse_date(fallback)
+    return {
+        "expiries": sorted(all_exp),
+        "open_expiries": sorted(open_exp),
+        "nearest_expiry": nearest,
+        "expired_open_legs": expired_open,
+    }
+
+
 def compact_trade_type(trade_type: Any) -> str:
     """Same short names as the ticker PnL line: IronFly, IronCondor, Straddle, Unclassified."""
     return _COMPACT_TYPES.get(_normalize_trade_type(trade_type), "")
@@ -194,6 +264,12 @@ def default_leg_slots(trade_type: Any) -> List[Dict[str, str]]:
         return [
             {"qualifier": "MAIN", "option_type": "CE"},
             {"qualifier": "MAIN", "option_type": "PE"},
+        ]
+    if kind == "CALENDAR":
+        # Near and far Main on the same right; each leg picks its own expiry.
+        return [
+            {"qualifier": "MAIN", "option_type": "CE"},
+            {"qualifier": "MAIN", "option_type": "CE"},
         ]
     return []
 
@@ -457,6 +533,9 @@ def _trade_needs_spot(trade: Dict[str, Any]) -> bool:
         return False
     if is_crypto_instrument(trade.get("instrument")):
         return True
+    # Calendar payoff values far legs off the underlying price.
+    if is_multi_expiry_type(trade.get("trade_type")):
+        return True
     if _as_float(trade.get("green_zone_ce")) is not None or _as_float(trade.get("green_zone_pe")) is not None:
         return True
     for leg in trade.get("legs") or []:
@@ -468,9 +547,7 @@ def _trade_needs_spot(trade: Dict[str, Any]) -> bool:
 def assert_min_legs(trade_type: str, leg_count: int) -> None:
     kind = _normalize_trade_type(trade_type)
     if kind not in MIN_LEGS:
-        raise MultiLegValidationError(
-            "trade_type must be STRADDLE, SHORT_STRANGLE, IRON_FLY, IRON_CONDOR, or LADDER"
-        )
+        raise MultiLegValidationError(_TRADE_TYPE_ERROR)
     need = MIN_LEGS[kind]
     n = int(leg_count)
     if n < need:
@@ -1556,7 +1633,13 @@ def annotate_adjustment_alerts(
                 active
                 and green_zone_adjustment(spot, trade.get("green_zone_ce"), trade.get("green_zone_pe"))
             )
-        raw_exit = bool(active and exit_adjustment_due(spot, legs))
+        # Exit-adjustment compares Adj legs with the Main CE/PE strikes of one
+        # expiry (straddle / iron geometry). Calendar Mains are not that pair.
+        raw_exit = bool(
+            active
+            and not is_multi_expiry_type(kind)
+            and exit_adjustment_due(spot, legs)
+        )
         show_adj, adj_at, adj_dirty = scope_alert_to_first_trigger_window(
             raw_adj,
             trade.get("adj_alert_first_triggered_at"),
@@ -1748,7 +1831,9 @@ def _ensure_upstox_sync_schema(conn) -> None:
         """
         ALTER TABLE multi_leg_trades
         ADD CONSTRAINT multi_leg_trades_trade_type_check
-        CHECK (trade_type IN ('STRADDLE', 'SHORT_STRANGLE', 'IRON_FLY', 'IRON_CONDOR', 'LADDER', 'UNCLASSIFIED'))
+        CHECK (trade_type IN (
+            'STRADDLE', 'SHORT_STRANGLE', 'IRON_FLY', 'IRON_CONDOR', 'LADDER', 'CALENDAR', 'UNCLASSIFIED'
+        ))
         """
     ))
 
@@ -1983,9 +2068,7 @@ def _normalize_leg_input(
 def _header_from_body(body: Dict[str, Any]) -> Dict[str, Any]:
     kind = _normalize_trade_type(body.get("trade_type"))
     if kind not in ACCEPTED_TRADE_TYPES:
-        raise MultiLegValidationError(
-            "trade_type must be STRADDLE, SHORT_STRANGLE, IRON_FLY, IRON_CONDOR, or LADDER"
-        )
+        raise MultiLegValidationError(_TRADE_TYPE_ERROR)
     instrument = str(body.get("instrument") or "").strip().upper()
     if not instrument:
         raise MultiLegValidationError("instrument is required")
@@ -2125,6 +2208,8 @@ def _public_leg(
     leg["leg_pnl"] = pnl
     leg["exited"] = leg_is_exited(leg)
     leg["direction_sign"] = direction_sign(leg["side"]) if leg.get("side") in SIDES else None
+    leg["dte"] = dte_days(leg.get("leg_expiry_date"))
+    leg["expired"] = leg_expired(leg)
     return leg
 
 
@@ -2140,11 +2225,15 @@ def _public_trade(header: Dict[str, Any], legs: Sequence[Dict[str, Any]]) -> Dic
         public_legs = finalize_ladder_legs(public_legs)
     total = trade_pnl(l.get("leg_pnl") for l in public_legs)
     expiry = _parse_date(header.get("expiry_date"))
+    calendar: Optional[Dict[str, Any]] = None
+    if is_multi_expiry_type(header.get("trade_type")):
+        calendar = calendar_expiry_summary(public_legs, fallback=expiry)
+        expiry = calendar["nearest_expiry"] or expiry
     entry = _parse_date(header.get("entry_date"))
     per_lot = contract_qty_per_lot(instrument)
     if per_lot is None and equity_lot:
         per_lot = float(equity_lot)
-    return {
+    out = {
         "id": str(header.get("trade_id") or header.get("id")),
         "trade_no": _as_int(header.get("trade_no")),
         "trade_type": header.get("trade_type"),
@@ -2178,6 +2267,19 @@ def _public_trade(header: Dict[str, Any], legs: Sequence[Dict[str, Any]]) -> Dic
         "updated_at": _iso_dt(header.get("updated_at")),
         "legs": public_legs,
     }
+    if calendar is not None:
+        out["expiries"] = [d.isoformat() for d in calendar["expiries"]]
+        out["open_expiries"] = [d.isoformat() for d in calendar["open_expiries"]]
+        out["expired_open_legs"] = calendar["expired_open_legs"]
+    return out
+
+
+def _calendar_header_expiry(trade_type: Any, legs: Sequence[Dict[str, Any]], fallback: date) -> date:
+    """Stored expiry_date: unchanged for single-expiry types, nearest open leg for Calendar."""
+    if not is_multi_expiry_type(trade_type):
+        return fallback
+    summary = calendar_expiry_summary(legs, fallback=fallback)
+    return summary["nearest_expiry"] or fallback
 
 
 def _insert_leg(conn, trade_id: str, leg: Dict[str, Any], sort_order: int) -> None:
@@ -2251,6 +2353,7 @@ def create_trade(body: Dict[str, Any]) -> Dict[str, Any]:
     ]
     if header["trade_type"] == "LADDER":
         legs = _drop_blank_ladder_exits(finalize_ladder_legs(legs))
+    header["expiry_date"] = _calendar_header_expiry(header["trade_type"], legs, header["expiry_date"])
     status = status_after_save(closing=False, legs=legs)
     trade_id = str(uuid.uuid4())
     total = trade_pnl(l.get("leg_pnl") for l in legs)
@@ -2327,7 +2430,7 @@ def _query_trades(where_sql: str = "", params: Optional[Dict[str, Any]] = None) 
 
 
 def list_active() -> List[Dict[str, Any]]:
-    """Open Straddle, Iron Fly, Iron Condor, and Unclassified trades. Ladders are excluded."""
+    """Open Straddle, Iron Fly, Iron Condor, Calendar, and Unclassified trades. Ladders are excluded."""
     return _query_trades("t.status = 'ACTIVE' AND t.trade_type <> 'LADDER'")
 
 
@@ -2467,6 +2570,7 @@ def update_trade(trade_id: str, body: Dict[str, Any]) -> Dict[str, Any]:
             raise MultiLegValidationError("UNCLASSIFIED trade needs at least one leg")
     else:
         assert_min_legs(header["trade_type"], len(prepared))
+    header["expiry_date"] = _calendar_header_expiry(header["trade_type"], prepared, header["expiry_date"])
     status = "CLOSED" if ladder_closed else status_after_save(closing=False, legs=prepared)
     status_guard = "CLOSED" if ladder_closed else "ACTIVE"
     total = trade_pnl(l.get("leg_pnl") for l in prepared)

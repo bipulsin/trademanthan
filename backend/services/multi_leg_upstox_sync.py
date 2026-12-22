@@ -596,10 +596,20 @@ def _load_existing(db) -> Tuple[set, set]:
         FROM multi_leg_trades
         """
     )).mappings().all()
+    # A Calendar spans several expiries. Each leg expiry is claimed so a fill on
+    # the far month lands as an orphan that can be assigned to the Calendar.
+    calendar_rows = db.execute(text(
+        """
+        SELECT DISTINCT UPPER(TRIM(t.instrument)) AS instrument, l.leg_expiry_date AS expiry_date
+        FROM multi_leg_trades t
+        JOIN multi_leg_trade_legs l ON l.trade_id = t.id
+        WHERE t.trade_type = 'CALENDAR'
+        """
+    )).mappings().all()
     ids = {str(row[0]).strip() for row in id_rows if row and row[0]}
     # Active and Closed, manual and synced. Any match blocks a new trade.
     keys = set()
-    for row in trade_rows:
+    for row in list(trade_rows) + list(calendar_rows or []):
         key = _trade_key(row.get("instrument"), row.get("expiry_date"))
         if key:
             keys.add(key)
@@ -983,13 +993,26 @@ def list_assignable_trades() -> List[Dict[str, Any]]:
             ORDER BY entry_date DESC, created_at DESC
             """
         )).mappings().all()
+        calendar_rows = db.execute(text(
+            """
+            SELECT DISTINCT CAST(t.id AS text) AS id, l.leg_expiry_date AS expiry_date
+            FROM multi_leg_trades t
+            JOIN multi_leg_trade_legs l ON l.trade_id = t.id
+            WHERE t.trade_type = 'CALENDAR'
+            """
+        )).mappings().all()
     finally:
         db.close()
+    calendar_expiries: Dict[str, set] = {}
+    for row in calendar_rows or []:
+        exp = _parse_date(row.get("expiry_date"))
+        if exp is not None:
+            calendar_expiries.setdefault(str(row.get("id")), set()).add(exp)
     out = []
     for row in rows:
         expiry = _parse_date(row.get("expiry_date"))
         entry = _parse_date(row.get("entry_date"))
-        out.append({
+        item = {
             "id": str(row.get("id")),
             "trade_no": int(row["trade_no"]) if row.get("trade_no") is not None else None,
             "trade_type": row.get("trade_type"),
@@ -997,7 +1020,11 @@ def list_assignable_trades() -> List[Dict[str, Any]]:
             "expiry_date": expiry.isoformat() if expiry else None,
             "status": row.get("status"),
             "entry_date": entry.isoformat() if entry else None,
-        })
+        }
+        spread = calendar_expiries.get(item["id"])
+        if spread:
+            item["expiries"] = [d.isoformat() for d in sorted(spread)]
+        out.append(item)
     return out
 
 

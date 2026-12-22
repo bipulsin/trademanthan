@@ -18,16 +18,40 @@ curve. Max profit / max loss are the extremes of the curve; a tail that is
 still rising or falling (nonzero slope outside every strike) is Unlimited.
 Net credit = sum(entry * lot * (+1 SELL, -1 BUY)). Est. margin and POP are
 not computed here.
+
+Multi-expiry (Calendar)
+-----------------------
+For Calendar trades (``multi_expiry=True``), when open legs sit on two or more
+expiries that have not passed, the curve is
+P&L at the nearest of those expiries (the horizon). Legs expiring on or before
+the horizon use intrinsic as above. A later-expiry leg is valued with
+Black-Scholes (r = 0) at the time left after the horizon, using the volatility
+implied by its current LTP against the current underlying price. If any later
+leg has no LTP, no underlying price, or an LTP that implies no volatility, the
+summary sets ``unavailable`` and returns no curve rather than a wrong one.
+Tail slopes keep the intrinsic rule because a deep in- or out-of-the-money
+option converges to its intrinsic slope.
 """
 from __future__ import annotations
 
+from datetime import date, datetime
 from typing import Any, Dict, Iterable, List, Optional, Sequence
+
+from backend.services.tarang.greeks import bs_price, implied_vol_bs
 
 PAD = 0.125
 SPOT_EDGE_PAD = 0.02
 SAMPLE_COUNT = 201
 SLOPE_EPS = 1e-6
 ZERO_PNL = 1e-4
+DAYS_PER_YEAR = 365.0
+RISK_FREE = 0.0
+# Expiry-day legs still carry a session of time value when implying vol.
+MIN_DAYS_TO_EXPIRY = 1.0
+CALENDAR_UNAVAILABLE = (
+    "Payoff not available for this multi-expiry trade: later-expiry legs need a live LTP "
+    "and an underlying price to value them at the near expiry."
+)
 
 
 def _as_float(raw: Any) -> Optional[float]:
@@ -53,6 +77,19 @@ def _option_type(raw: Any) -> Optional[str]:
     if token in ("CE", "PE"):
         return token
     return None
+
+
+def _as_date(raw: Any) -> Optional[date]:
+    if raw is None or str(raw).strip() == "":
+        return None
+    if isinstance(raw, datetime):
+        return raw.date()
+    if isinstance(raw, date):
+        return raw
+    try:
+        return date.fromisoformat(str(raw).strip()[:10])
+    except ValueError:
+        return None
 
 
 def _exited(raw: Dict[str, Any]) -> bool:
@@ -95,6 +132,8 @@ def normalize_legs(legs: Iterable[Dict[str, Any]]) -> List[Dict[str, Any]]:
                 "direction": direction,
                 "exited": _exited(raw),
                 "exit_price": _as_float(raw.get("exit_price")),
+                "expiry": _as_date(raw.get("leg_expiry_date") or raw.get("expiry")),
+                "ltp": _as_float(raw.get("ltp")),
             }
         )
     return out
@@ -110,8 +149,49 @@ def leg_expiry_pnl(leg: Dict[str, Any], spot: float) -> float:
     if leg.get("exited"):
         mark = leg["exit_price"] if leg.get("exit_price") is not None else leg["entry_price"]
         return (mark - leg["entry_price"]) * leg["lot_size"] * leg["direction"]
-    value = intrinsic(leg["option_type"], spot, leg["strike_price"])
+    remain = leg.get("t_after_horizon")
+    if remain:
+        value = bs_price(spot, leg["strike_price"], remain, leg["iv"], RISK_FREE, leg["option_type"])
+        if value is None:
+            value = intrinsic(leg["option_type"], spot, leg["strike_price"])
+    else:
+        value = intrinsic(leg["option_type"], spot, leg["strike_price"])
     return (value - leg["entry_price"]) * leg["lot_size"] * leg["direction"]
+
+
+def calendar_horizon(legs: Sequence[Dict[str, Any]], as_of: date) -> Optional[date]:
+    """Nearest unexpired open-leg expiry when open legs span two or more of them."""
+    upcoming = sorted({
+        leg["expiry"]
+        for leg in legs
+        if not leg.get("exited") and leg.get("expiry") is not None and leg["expiry"] >= as_of
+    })
+    return upcoming[0] if len(upcoming) >= 2 else None
+
+
+def price_far_legs(
+    legs: Sequence[Dict[str, Any]],
+    horizon: date,
+    as_of: date,
+    current_spot: Optional[float],
+) -> bool:
+    """Attach iv and time-after-horizon to legs expiring after ``horizon``. False when one cannot be priced."""
+    spot = _as_float(current_spot)
+    for leg in legs:
+        if leg.get("exited") or leg.get("expiry") is None or leg["expiry"] <= horizon:
+            continue
+        ltp = leg.get("ltp")
+        if spot is None or spot <= 0 or ltp is None or ltp <= 0:
+            return False
+        days_now = max(float((leg["expiry"] - as_of).days), MIN_DAYS_TO_EXPIRY)
+        iv = implied_vol_bs(
+            ltp, spot, leg["strike_price"], days_now / DAYS_PER_YEAR, RISK_FREE, leg["option_type"]
+        )
+        if iv is None or iv <= 0:
+            return False
+        leg["iv"] = iv
+        leg["t_after_horizon"] = float((leg["expiry"] - horizon).days) / DAYS_PER_YEAR
+    return True
 
 
 def payoff_at(legs: Sequence[Dict[str, Any]], spot: float) -> float:
@@ -210,17 +290,33 @@ def empty_summary() -> Dict[str, Any]:
         "max_loss": None,
         "max_loss_unlimited": False,
         "net_credit": 0.0,
+        "horizon_expiry": None,
+        "unavailable": None,
     }
 
 
 def payoff_summary(
     legs: Iterable[Dict[str, Any]],
     current_spot: Optional[float] = None,
+    as_of: Optional[date] = None,
+    multi_expiry: bool = False,
 ) -> Dict[str, Any]:
-    """Curve, breakevens, and max profit / max loss for one trade."""
+    """Curve, breakevens, and max profit / max loss for one trade.
+
+    ``multi_expiry`` is set for Calendar trades only; other types keep the
+    all-intrinsic curve even when a leg sits on another expiry.
+    """
     clean = normalize_legs(legs)
     if not clean:
         return empty_summary()
+    today = as_of or date.today()
+    horizon = calendar_horizon(clean, today) if multi_expiry else None
+    if horizon is not None and not price_far_legs(clean, horizon, today, current_spot):
+        out = empty_summary()
+        out["net_credit"] = net_credit(clean)
+        out["horizon_expiry"] = horizon.isoformat()
+        out["unavailable"] = CALENDAR_UNAVAILABLE
+        return out
     strikes = [leg["strike_price"] for leg in clean]
     lo, hi = spot_bounds(strikes, current_spot)
     spots = _samples(lo, hi, strikes)
@@ -234,6 +330,9 @@ def payoff_summary(
         if lo <= strike <= hi:
             knots.append(strike)
     extremes = [payoff_at(clean, spot) for spot in knots]
+    if horizon is not None:
+        # Priced far legs curve between strikes, so sampled points can beat the knots.
+        extremes.extend(pnls)
     return {
         "spot_min": lo,
         "spot_max": hi,
@@ -245,4 +344,6 @@ def payoff_summary(
         "max_loss": None if loss_unlimited else float(min(extremes)),
         "max_loss_unlimited": bool(loss_unlimited),
         "net_credit": net_credit(clean),
+        "horizon_expiry": horizon.isoformat() if horizon is not None else None,
+        "unavailable": None,
     }

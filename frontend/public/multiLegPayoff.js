@@ -6,6 +6,11 @@
  *   Exited leg (exit price and exit time both set): flat (exit_price - entry) * qty * sign
  *   qty prefers leg.qty (crypto: lots × contract size) then lot_size.
  *   Net credit is positive when premium is received.
+ *
+ * Multi-expiry (Calendar trades only, model.multiExpiry): when open legs sit on two or more unexpired
+ * expiries, the curve is P&L at the nearest one. Later legs are valued with
+ * Black-Scholes (r = 0) at the volatility implied by their LTP against the
+ * current underlying price. Missing LTP / price → no curve, an explanatory note.
  */
 (function (global) {
   "use strict";
@@ -15,11 +20,90 @@
   var SAMPLE_COUNT = 201;
   var SLOPE_EPS = 1e-6;
   var ZERO_PNL = 1e-4;
+  var DAYS_PER_YEAR = 365;
+  var MIN_DAYS_TO_EXPIRY = 1;
+  var CALENDAR_UNAVAILABLE = "Payoff not available for this multi-expiry trade: later-expiry legs need a live LTP " +
+    "and an underlying price to value them at the near expiry.";
+  var MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
 
   function num(raw) {
     if (raw == null || String(raw).trim() === "") return null;
     var n = Number(raw);
     return Number.isFinite(n) ? n : null;
+  }
+
+  function isoDay(raw) {
+    var s = String(raw == null ? "" : raw).trim().slice(0, 10);
+    return /^\d{4}-\d{2}-\d{2}$/.test(s) ? s : null;
+  }
+
+  function daysBetween(fromIso, toIso) {
+    var a = fromIso.split("-");
+    var b = toIso.split("-");
+    return Math.round((Date.UTC(+b[0], +b[1] - 1, +b[2]) - Date.UTC(+a[0], +a[1] - 1, +a[2])) / 86400000);
+  }
+
+  function todayIst() {
+    try {
+      var s = new Intl.DateTimeFormat("en-CA", {
+        timeZone: "Asia/Kolkata", year: "numeric", month: "2-digit", day: "2-digit",
+      }).format(new Date());
+      if (isoDay(s)) return s;
+    } catch (e) { /* local date below */ }
+    var d = new Date();
+    return d.getFullYear() + "-" + String(d.getMonth() + 1).padStart(2, "0") + "-" + String(d.getDate()).padStart(2, "0");
+  }
+
+  function dayLabel(iso) {
+    return Number(iso.slice(8, 10)) + " " + MONTHS[Number(iso.slice(5, 7)) - 1] + " " + iso.slice(0, 4);
+  }
+
+  /* Abramowitz-Stegun 7.1.26 (|error| < 1.5e-7). */
+  function erf(x) {
+    var sign = x < 0 ? -1 : 1;
+    var ax = Math.abs(x);
+    var t = 1 / (1 + 0.3275911 * ax);
+    var y = 1 - (((((1.061405429 * t - 1.453152027) * t) + 1.421413741) * t - 0.284496736) * t + 0.254829592) * t * Math.exp(-ax * ax);
+    return sign * y;
+  }
+
+  function normCdf(x) {
+    return 0.5 * (1 + erf(x / Math.SQRT2));
+  }
+
+  /* Same as backend tarang.greeks.bs_price with r = 0. */
+  function bsPrice(spot, strike, years, sigma, right) {
+    if (!(spot > 0) || !(strike > 0) || !(years > 0) || !(sigma > 0)) return null;
+    var sq = Math.sqrt(years);
+    var d1 = (Math.log(spot / strike) + 0.5 * sigma * sigma * years) / (sigma * sq);
+    var d2 = d1 - sigma * sq;
+    if (right === "CE") return spot * normCdf(d1) - strike * normCdf(d2);
+    return strike * normCdf(-d2) - spot * normCdf(-d1);
+  }
+
+  /* Bisection like tarang.greeks.implied_vol_bs. */
+  function impliedVol(price, spot, strike, years, right) {
+    if (!(price > 0) || !(spot > 0) || !(strike > 0) || !(years > 0)) return null;
+    var a = 1e-4;
+    var b = 5;
+    var fa = (bsPrice(spot, strike, years, a, right) || 0) - price;
+    var fb = (bsPrice(spot, strike, years, b, right) || 0) - price;
+    if (fa * fb > 0) {
+      var bracketed = false;
+      for (var k = 0; k < 6; k++) {
+        b *= 1.5;
+        fb = (bsPrice(spot, strike, years, b, right) || 0) - price;
+        if (fa * fb <= 0) { bracketed = true; break; }
+      }
+      if (!bracketed) return null;
+    }
+    for (var i = 0; i < 80; i++) {
+      var mid = 0.5 * (a + b);
+      var fm = (bsPrice(spot, strike, years, mid, right) || 0) - price;
+      if (Math.abs(fm) < 1e-6 || (b - a) < 1e-6) return mid;
+      if (fa * fm <= 0) { b = mid; fb = fm; } else { a = mid; fa = fm; }
+    }
+    return 0.5 * (a + b);
   }
 
   function legExited(raw) {
@@ -50,6 +134,8 @@
         direction: direction,
         exited: legExited(raw),
         exit_price: num(raw.exit_price),
+        expiry: isoDay(raw.leg_expiry_date != null ? raw.leg_expiry_date : raw.expiry),
+        ltp: num(raw.ltp),
       });
     });
     return out;
@@ -60,15 +146,48 @@
     return Math.max(0, strike - spot);
   }
 
+  function openValue(leg, spot) {
+    if (leg.yearsAfterHorizon) {
+      var priced = bsPrice(spot, leg.strike_price, leg.yearsAfterHorizon, leg.iv, leg.option_type);
+      if (priced != null) return priced;
+    }
+    return intrinsic(leg.option_type, spot, leg.strike_price);
+  }
+
   function payoffAt(legs, spot) {
     var total = 0;
     legs.forEach(function (leg) {
       var mark = leg.exited
         ? (leg.exit_price != null ? leg.exit_price : leg.entry_price)
-        : intrinsic(leg.option_type, spot, leg.strike_price);
+        : openValue(leg, spot);
       total += (mark - leg.entry_price) * leg.lot_size * leg.direction;
     });
     return total;
+  }
+
+  /* Nearest unexpired open-leg expiry when open legs span two or more of them. */
+  function calendarHorizon(legs, asOf) {
+    var seen = {};
+    legs.forEach(function (leg) {
+      if (!leg.exited && leg.expiry && leg.expiry >= asOf) seen[leg.expiry] = true;
+    });
+    var days = Object.keys(seen).sort();
+    return days.length >= 2 ? days[0] : null;
+  }
+
+  function priceFarLegs(legs, horizon, asOf, currentSpot) {
+    var spot = num(currentSpot);
+    for (var i = 0; i < legs.length; i++) {
+      var leg = legs[i];
+      if (leg.exited || !leg.expiry || leg.expiry <= horizon) continue;
+      if (spot == null || !(spot > 0) || leg.ltp == null || !(leg.ltp > 0)) return false;
+      var daysNow = Math.max(daysBetween(asOf, leg.expiry), MIN_DAYS_TO_EXPIRY);
+      var iv = impliedVol(leg.ltp, spot, leg.strike_price, daysNow / DAYS_PER_YEAR, leg.option_type);
+      if (iv == null || !(iv > 0)) return false;
+      leg.iv = iv;
+      leg.yearsAfterHorizon = daysBetween(horizon, leg.expiry) / DAYS_PER_YEAR;
+    }
+    return true;
   }
 
   function netCredit(legs) {
@@ -139,22 +258,35 @@
     return out;
   }
 
-  function analyze(legs, currentSpot) {
+  function emptyResult(legs) {
+    return {
+      legs: legs || [],
+      spotMin: null,
+      spotMax: null,
+      spots: [],
+      pnl: [],
+      breakevens: [],
+      maxProfit: null,
+      maxProfitUnlimited: false,
+      maxLoss: null,
+      maxLossUnlimited: false,
+      netCredit: legs && legs.length ? netCredit(legs) : 0,
+      horizon: null,
+      unavailable: null,
+    };
+  }
+
+  /* multiExpiry: only Calendar trades opt in; other types keep the all-intrinsic curve. */
+  function analyze(legs, currentSpot, asOf, multiExpiry) {
     var clean = normalizeLegs(legs);
-    if (!clean.length) {
-      return {
-        legs: [],
-        spotMin: null,
-        spotMax: null,
-        spots: [],
-        pnl: [],
-        breakevens: [],
-        maxProfit: null,
-        maxProfitUnlimited: false,
-        maxLoss: null,
-        maxLossUnlimited: false,
-        netCredit: 0,
-      };
+    if (!clean.length) return emptyResult([]);
+    var today = isoDay(asOf) || todayIst();
+    var horizon = multiExpiry ? calendarHorizon(clean, today) : null;
+    if (horizon && !priceFarLegs(clean, horizon, today, currentSpot)) {
+      var blocked = emptyResult(clean);
+      blocked.horizon = horizon;
+      blocked.unavailable = CALENDAR_UNAVAILABLE;
+      return blocked;
     }
     var strikes = clean.map(function (leg) { return leg.strike_price; });
     var bounds = spotBounds(strikes, currentSpot);
@@ -169,6 +301,8 @@
       if (strike >= bounds.lo && strike <= bounds.hi) knots.push(strike);
     });
     var extremes = knots.map(function (spot) { return payoffAt(clean, spot); });
+    // Priced far legs curve between strikes, so sampled points can beat the knots.
+    if (horizon) extremes = extremes.concat(pnls);
     return {
       legs: clean,
       spotMin: bounds.lo,
@@ -181,7 +315,16 @@
       maxLoss: lossUnlimited ? null : Math.min.apply(null, extremes),
       maxLossUnlimited: lossUnlimited,
       netCredit: netCredit(clean),
+      horizon: horizon,
+      unavailable: null,
     };
+  }
+
+  function calendarNote(result) {
+    if (!result || !result.horizon) return "";
+    if (result.unavailable) return result.unavailable;
+    return "Multi-expiry: P&L at the near expiry (" + dayLabel(result.horizon) + "). " +
+      "Later-expiry legs are valued with Black-Scholes at the volatility implied by their current LTP.";
   }
 
   function inr(n) {
@@ -268,6 +411,9 @@
     stats.appendChild(stat("Breakevens", beText, ""));
     host.appendChild(stats);
     if (model && model.note) host.appendChild(el("p", "mlo-payoff-note", model.note));
+    var multi = calendarNote(result);
+    if (multi) host.appendChild(el("p", "mlo-payoff-note", multi));
+    if (result.unavailable) return;
     if (!result.spots.length) {
       host.appendChild(el(
         "p",
@@ -505,7 +651,7 @@
   function render(host, model) {
     if (!host) return;
     var safe = model || {};
-    var result = analyze(safe.legs, safe.spot);
+    var result = analyze(safe.legs, safe.spot, safe.asOf, !!safe.multiExpiry);
     host.hidden = false;
     host._payoffModel = safe;
     host._payoffResult = result;
@@ -521,18 +667,24 @@
       instrument: src.instrument,
       mtm: src.livePnl != null ? src.livePnl : src.mtm,
       note: src.note || "",
+      asOf: src.asOf,
+      multiExpiry: !!src.multiExpiry,
     });
   }
 
   var resizeTimer = null;
-  window.addEventListener("resize", function () {
-    clearTimeout(resizeTimer);
-    resizeTimer = setTimeout(function () {
-      document.querySelectorAll(".mlo-payoff").forEach(function (host) {
-        if (host._payoffResult && host.offsetParent) paint(host, false);
-      });
-    }, 150);
-  });
+  if (typeof global.addEventListener === "function") {
+    global.addEventListener("resize", function () {
+      clearTimeout(resizeTimer);
+      resizeTimer = setTimeout(function () {
+        document.querySelectorAll(".mlo-payoff").forEach(function (host) {
+          if (host._payoffResult && host.offsetParent) paint(host, false);
+        });
+      }, 150);
+    });
+  }
 
-  global.MultiLegPayoff = { analyze: analyze, render: render, renderPayoff: renderPayoff };
-})(window);
+  var api = { analyze: analyze, render: render, renderPayoff: renderPayoff, calendarNote: calendarNote };
+  global.MultiLegPayoff = api;
+  if (typeof module !== "undefined" && module.exports) module.exports = api;
+})(typeof window !== "undefined" ? window : globalThis);
