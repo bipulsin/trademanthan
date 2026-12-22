@@ -12,6 +12,7 @@ from backend.services.trade_log_broker_sync import (
     row_to_any_fill,
     row_to_fill,
     sync_from_broker,
+    upstox_today_rows,
 )
 
 DAY = date(2026, 11, 9)
@@ -957,3 +958,90 @@ def test_missing_metadata_does_not_crash_or_skip(monkeypatch):
     assert _stored_symbol(_Db(), "EQ", "NEWLISTING") == "NEWLISTING"
     assert _stored_symbol(_Db(), "OPT", "ODDSTOCK WEEKLY CE") == "ODDSTOCK WEEKLY CE"
     assert calls == ["savepoint"]
+
+
+def test_partial_fills_of_one_order_make_one_trade():
+    """22 Dec HARSHA: one 200-share buy, exit order filled in five parts in the same second."""
+    rows = [_dhan("NSE_EQ", "HARSHA", qty=200, price=492, when="2026-11-09 13:11:58", orderId="B1")]
+    for qty, price in ((12, 504.6), (45, 504.6), (2, 504.55), (50, 504.55), (91, 504.55)):
+        rows.append(
+            _dhan(
+                "NSE_EQ",
+                "HARSHA",
+                side="SELL",
+                qty=qty,
+                price=price,
+                when="2026-11-09 13:35:52",
+                orderId="S1",
+                exchangeTradeId=f"S1-{qty}",
+            )
+        )
+    store = _Store()
+    result = sync_from_broker("2026-11-09", "dhan", fills=_fills(rows), existing=[], insert_fn=store.insert)
+    assert result["inserted"] == 1
+    assert result["nse_fills"] == 6
+    [row] = store.rows
+    assert (row["symbol"], row["contract"], row["direction"], row["qty"]) == ("HARSHA", "HARSHA-EQ", "LONG", 200)
+    assert (row["entry_time"], row["entry_price"]) == ("13:11:58", 492.0)
+    assert row["exit_time"] == "13:35:52"
+    assert row["exit_price"] == round((57 * 504.6 + 143 * 504.55) / 200, 4)
+
+
+def test_reversal_order_keeps_exact_close_and_open_prices():
+    """22 Dec MPHASIS: one BUY order filled in two parts covers the short, then opens a long."""
+    rows = [
+        _dhan("NSE_FNO", "MPHASIS-Dec2026-FUT", side="SELL", qty=275, price=2372.5,
+              when="2026-11-09 09:47:00", orderId="O1", securityId="59043", exchangeTradeId="s1"),
+        _dhan("NSE_FNO", "MPHASIS-Dec2026-FUT", side="BUY", qty=275, price=2387.6,
+              when="2026-11-09 14:00:24", orderId="O2", securityId="59043", exchangeTradeId="t1"),
+        _dhan("NSE_FNO", "MPHASIS-Dec2026-FUT", side="BUY", qty=275, price=2387.9,
+              when="2026-11-09 14:00:24", orderId="O2", securityId="59043", exchangeTradeId="t2"),
+        _dhan("NSE_FNO", "MPHASIS-Dec2026-FUT", side="SELL", qty=275, price=2388.3,
+              when="2026-11-09 14:19:18", orderId="O3", securityId="59043", exchangeTradeId="s2"),
+    ]
+    store = _Store()
+    sync_from_broker("2026-11-09", "dhan", fills=_fills(rows), existing=[], insert_fn=store.insert)
+    trades = [(r["direction"], r["entry_time"], r["entry_price"], r["exit_time"], r["exit_price"]) for r in store.rows]
+    assert trades == [
+        ("SHORT", "09:47:00", 2372.5, "14:00:24", 2387.6),
+        ("LONG", "14:00:24", 2387.9, "14:19:18", 2388.3),
+    ]
+
+
+def test_dhan_statement_cash_row_uses_the_nse_ticker_from_the_isin(monkeypatch):
+    import backend.services.trade_log_broker_sync as sync
+
+    monkeypatch.setattr(sync, "_isin_index", lambda: {"INE429E01023": "SAFARI"})
+    statement = {
+        "exchangeSegment": "NSE_EQ",
+        "transactionType": "BUY",
+        "tradingSymbol": None,
+        "customSymbol": "Safari Industries",
+        "isin": "INE429E01023",
+        "instrument": "EQUITY",
+        "securityId": "13035",
+        "tradedQuantity": 100,
+        "tradedPrice": 1634.79,
+        "exchangeTime": "2026-11-09T11:22:20",
+        "exchangeTradeId": "0",
+    }
+    fill = row_to_fill(statement, DAY)
+    assert fill is not None and (fill.symbol, fill.kind) == ("SAFARI", "EQ")
+    unknown = row_to_fill(dict(statement, isin="INE000000000", customSymbol="Brand New Listing"), DAY)
+    assert unknown is not None and unknown.symbol == "BRAND NEW LISTING"
+    inserted = []
+    sync_from_broker("2026-11-09", "dhan", fills=[fill], existing=[], insert_fn=inserted.append)
+    assert (inserted[0]["symbol"], inserted[0]["contract"]) == ("SAFARI", "SAFARI-EQ")
+
+
+def test_upstox_order_book_row_is_dropped_when_its_trades_are_listed():
+    trades = [
+        {"order_id": "U1", "trade_id": "t1", "quantity": 40},
+        {"order_id": "U1", "trade_id": "t2", "quantity": 60},
+    ]
+    orders = [
+        {"order_id": "U1", "quantity": 100, "filled_quantity": 100},
+        {"order_id": "U2", "quantity": 25, "filled_quantity": 25},
+    ]
+    kept = upstox_today_rows(trades, orders)
+    assert [row.get("trade_id") or row["order_id"] for row in kept] == ["t1", "t2", "U2"]

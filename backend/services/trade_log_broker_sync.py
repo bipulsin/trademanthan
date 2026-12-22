@@ -10,10 +10,12 @@ the same instrument, entry date-time, and entry price is not inserted again.
 """
 from __future__ import annotations
 
+import json
 import logging
 import re
 from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta
+from functools import lru_cache
 from typing import Any, Callable, Dict, List, Optional, Sequence
 
 import pytz
@@ -118,6 +120,7 @@ class Fill:
     segment: str = SEG_NSE_FO
     kind: str = "FUT"
     symbol: str = ""
+    order_id: str = ""
 
 
 @dataclass
@@ -134,6 +137,7 @@ class PlannedTrade:
     open_trade: bool = True
     kind: str = "FUT"
     symbol: str = ""
+    exit_order: str = ""
 
     @property
     def log_symbol(self) -> str:
@@ -422,6 +426,35 @@ def _equity_symbol(symbol: str) -> str:
     return _EQ_SERIES.sub("", upper).strip()
 
 
+@lru_cache(maxsize=1)
+def _isin_index() -> Dict[str, str]:
+    """ISIN → NSE cash trading symbol, from the instruments master."""
+    out: Dict[str, str] = {}
+    try:
+        from backend.config import get_instruments_file_path
+
+        data = json.loads(get_instruments_file_path().read_text(encoding="utf-8"))
+    except Exception:
+        logger.info("trade_log broker sync: instruments master unavailable for ISIN lookup")
+        return out
+    for inst in data if isinstance(data, list) else []:
+        if not isinstance(inst, dict):
+            continue
+        key = str(inst.get("instrument_key") or "")
+        ticker = str(inst.get("trading_symbol") or "").strip().upper()
+        if key.startswith("NSE_EQ|") and ticker:
+            out.setdefault(key.split("|", 1)[1].strip().upper(), ticker)
+    return out
+
+
+def _nse_ticker(row: Dict[str, Any]) -> str:
+    """Dhan's statement names a cash trade by company (``Safari Industries``); the ISIN gives ``SAFARI``."""
+    isin = _upper(_first(row, "isin", "ISIN"))
+    if not isin:
+        return ""
+    return _isin_index().get(isin, "")
+
+
 def _equity_contract(symbol: str) -> str:
     upper = (symbol or "").upper().strip()
     if _EQ_SERIES.search(upper):
@@ -515,9 +548,11 @@ def row_to_any_fill(row: Dict[str, Any], trade_day: date) -> Optional[Fill]:
     # an id keeps only the first fill in the payload (newest TCS sell).
     if trade_id.upper() in {"", "NA", "NONE", "NULL", "0"}:
         trade_id = ""
+    segment = classify_segment(row)
+    if segment == SEG_NSE_EQ and not _first(row, "trading_symbol", "tradingsymbol", "tradingSymbol"):
+        symbol = _nse_ticker(row) or symbol
     fill_id = trade_id or f"{symbol}|{stamp.isoformat()}|{side}|{qty}|{price}"
     instrument = _compact(symbol)
-    segment = classify_segment(row)
     if segment == SEG_NSE_EQ:
         kind = "EQ"
         underlying = _equity_symbol(symbol) or instrument
@@ -550,7 +585,13 @@ def row_to_any_fill(row: Dict[str, Any], trade_day: date) -> Optional[Fill]:
         segment=segment,
         kind=kind,
         symbol=display,
+        order_id=_order_id(row),
     )
+
+
+def _order_id(row: Dict[str, Any]) -> str:
+    raw = str(_first(row, "orderId", "order_id") or "").strip()
+    return "" if raw.upper() in {"NA", "NONE", "NULL", "0"} else raw
 
 
 def row_to_fill(row: Dict[str, Any], trade_day: date, *, segment_hint: str = "") -> Optional[Fill]:
@@ -582,6 +623,8 @@ def _pair_group(fills: Sequence[Fill]) -> List[PlannedTrade]:
     side: Optional[str] = None
     book: List[tuple] = []
     plans: List[PlannedTrade] = []
+    # qty, entry cost, exit cost of the last closed plan, so partial exits merge without rounding drift.
+    last_closed: List[float] = []
 
     def _make(
         *,
@@ -630,17 +673,37 @@ def _pair_group(fills: Sequence[Fill]) -> List[PlannedTrade]:
             else:
                 book[0] = (left, lot_price, lot_ts)
         if consumed:
-            plans.append(
-                _make(
-                    direction="LONG" if entry_side == "BUY" else "SHORT",
-                    qty=sum(int(chunk[0]) for chunk in consumed),
+            direction = "LONG" if entry_side == "BUY" else "SHORT"
+            qty = sum(int(chunk[0]) for chunk in consumed)
+            entry_cost = sum(int(chunk[0]) * float(chunk[1]) for chunk in consumed)
+            last = plans[-1] if plans else None
+            if (
+                fill.order_id
+                and last is not None
+                and not last.open_trade
+                and last.exit_order == fill.order_id
+                and last.direction == direction
+            ):
+                # Another partial fill of the same exit order closes the same position.
+                last_closed[0] += qty
+                last_closed[1] += entry_cost
+                last_closed[2] += qty * float(fill.price)
+                last.qty = int(last_closed[0])
+                last.entry_price = round(last_closed[1] / last_closed[0], 4)
+                last.exit_price = round(last_closed[2] / last_closed[0], 4)
+            else:
+                plan = _make(
+                    direction=direction,
+                    qty=qty,
                     entry_price=_vwap(consumed),
                     entry_ts=min(chunk[2] for chunk in consumed),
                     exit_price=fill.price,
                     exit_ts=fill.ts,
                     open_trade=False,
                 )
-            )
+                plan.exit_order = fill.order_id
+                plans.append(plan)
+                last_closed[:] = [qty, entry_cost, qty * float(fill.price)]
         if remaining > 0:
             side = fill.side
             book.append((remaining, fill.price, fill.ts))
@@ -1130,7 +1193,7 @@ def _fetch_upstox(trade_day: date) -> List[Fill]:
             raise TradeLogBrokerSyncError(
                 _upstox_message(response if isinstance(response, dict) else {"message": err or "Upstox order book failed"})
             )
-        fills = [row_to_any_fill(row, trade_day) for row in list(trade_rows) + list(order_rows)]
+        fills = [row_to_any_fill(row, trade_day) for row in upstox_today_rows(trade_rows, order_rows)]
         return [fill for fill in fills if fill]
     raw_rows: List[Dict[str, Any]] = []
     failure: Any = None
@@ -1150,6 +1213,26 @@ def _fetch_upstox(trade_day: date) -> List[Fill]:
         if fill:
             fills.append(fill)
     return fills
+
+
+def upstox_today_rows(
+    trade_rows: Sequence[Dict[str, Any]],
+    order_rows: Sequence[Dict[str, Any]],
+) -> List[Dict[str, Any]]:
+    """Trade-book fills, plus order-book rows only for orders the trade book does not list.
+
+    An order-book row carries the order's total filled qty at its average price,
+    so keeping it beside that order's partial fills would count the order twice.
+    """
+    trades = [row for row in trade_rows or [] if isinstance(row, dict)]
+    traded_orders = {_order_id(row) for row in trades}
+    traded_orders.discard("")
+    extra = [
+        row
+        for row in order_rows or []
+        if isinstance(row, dict) and (not _order_id(row) or _order_id(row) not in traded_orders)
+    ]
+    return trades + extra
 
 
 def _upstox_history(ux, trade_day: date, segment: str) -> tuple:
