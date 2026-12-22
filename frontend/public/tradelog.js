@@ -167,6 +167,19 @@
         setStatus("Form cleared for a new trade.", true);
     }
 
+    function esc(v) {
+        return String(v == null ? "" : v)
+            .replace(/&/g, "&amp;")
+            .replace(/</g, "&lt;")
+            .replace(/>/g, "&gt;")
+            .replace(/"/g, "&quot;");
+    }
+
+    function pxAt(px, t) {
+        if (px == null || px === "") return "—";
+        return esc(px) + (t ? " @ " + esc(t) : "");
+    }
+
     function pnlClass(v) {
         if (v == null) return "";
         return Number(v) >= 0 ? "tl-pnl-pos" : "tl-pnl-neg";
@@ -223,15 +236,16 @@
                 var tr = document.createElement("tr");
                 tr.dataset.id = String(row.id);
                 var pnl = row.gross_pnl_inr;
+                var contract = row.contract && row.contract !== row.symbol ? row.contract : "";
                 tr.innerHTML =
-                    "<td>" + (row.session_date || "").slice(0, 10) + "</td>" +
-                    "<td>" + (row.symbol || "") + "</td>" +
-                    "<td>" + (row.direction || "") + "</td>" +
-                    "<td>" + (row.qty != null ? row.qty : "") + "</td>" +
-                    "<td>" + (row.entry_price != null ? row.entry_price : "") + " @ " + (row.entry_time || "") + "</td>" +
-                    "<td>" + (row.exit_price != null ? row.exit_price : "") + " @ " + (row.exit_time || "") + "</td>" +
-                    "<td class='" + pnlClass(pnl) + "'>" + (pnl != null ? "₹" + pnl : "") + "</td>" +
-                    "<td>" + (row.exit_trigger_type || "") + "</td>" +
+                    "<td>" + esc((row.session_date || "").slice(0, 10)) + "</td>" +
+                    "<td" + (contract ? ' title="' + esc(contract) + '"' : "") + ">" + esc(row.symbol || "") + "</td>" +
+                    "<td>" + esc(row.direction || "") + "</td>" +
+                    "<td>" + (row.qty != null ? esc(row.qty) : "—") + "</td>" +
+                    "<td>" + pxAt(row.entry_price, row.entry_time) + "</td>" +
+                    "<td>" + pxAt(row.exit_price, row.exit_time) + "</td>" +
+                    "<td class='" + pnlClass(pnl) + "'>" + (pnl != null ? "₹" + esc(pnl) : "—") + "</td>" +
+                    "<td>" + esc(row.exit_trigger_type || "") + "</td>" +
                     '<td class="tl-td-actions">' +
                     '<button type="button" class="tl-del-btn" title="Delete trade" aria-label="Delete trade #' + row.id + '">' +
                     '<i class="fas fa-trash-alt" aria-hidden="true"></i></button></td>';
@@ -366,7 +380,7 @@
             submit.disabled = true;
             submit.textContent = "Syncing…";
         }
-        setSyncStatus("Fetching stock and index futures…", false);
+        setSyncStatus("Fetching NSE trades…", false);
         try {
             var res = await fetch(apiBase() + "/api/trade-log/sync-from-broker", {
                 method: "POST",

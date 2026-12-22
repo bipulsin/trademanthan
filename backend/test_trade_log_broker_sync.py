@@ -1,11 +1,44 @@
-"""Trade log broker sync: futures filter, dedup, and insert."""
+"""Trade log broker sync: NSE segment filter, dedup, and insert."""
 from __future__ import annotations
 
+import contextlib
+import sys
+import types
 from datetime import date
 
-from backend.services.trade_log_broker_sync import dhan_rows_for_day, row_to_fill, sync_from_broker
+from backend.services.trade_log_broker_sync import (
+    _stored_symbol,
+    dhan_rows_for_day,
+    row_to_any_fill,
+    row_to_fill,
+    sync_from_broker,
+)
 
 DAY = date(2026, 11, 9)
+
+
+class _Store:
+    """In-memory trade_log. Fails on the DB unique key instead of silently upserting over a row."""
+
+    def __init__(self, rows=None):
+        self.rows = [dict(row) for row in rows or []]
+        self.next_id = 1000
+
+    @staticmethod
+    def _key(row):
+        return (str(row["session_date"])[:10], row["symbol"], row["direction"], row["entry_time"])
+
+    def insert(self, payload):
+        key = self._key(payload)
+        assert all(self._key(row) != key for row in self.rows), f"upsert would overwrite {key}"
+        row = dict(payload)
+        row["id"] = self.next_id
+        self.next_id += 1
+        self.rows.append(row)
+
+
+def _fills(rows, day=DAY):
+    return [fill for fill in (row_to_any_fill(row, day) for row in rows) if fill]
 
 
 def _dhan(segment, symbol, side="BUY", qty=65, price=24550.5, when="2026-11-09 10:15:03", **extra):
@@ -41,7 +74,7 @@ def _upstox(segment, symbol, key, side="BUY", qty=30, price=52000, **extra):
     return row
 
 
-def test_futures_filter_keeps_nse_and_drops_mcx_bse_and_the_rest():
+def test_segment_filter_keeps_nse_cash_and_fo_and_drops_mcx_bse_currency():
     nifty = row_to_fill(_dhan("NSE_FNO", "NIFTY-Nov2026-FUT", qty=65, price=24550.5), DAY)
     finnifty = row_to_fill(
         _dhan("NSE_FNO", "FINNIFTY-Nov2026-FUT", qty=40, price=21000, when="2026-11-09 10:16:00"),
@@ -135,10 +168,11 @@ def test_futures_filter_keeps_nse_and_drops_mcx_bse_and_the_rest():
     assert banknifty is not None and banknifty.underlying == "BANKNIFTY" and banknifty.side == "SELL"
     assert sensex is None
     assert bankex is None
-    assert option_call is None
-    assert option_symbol is None
-    assert opt_product is None
-    assert equity is None
+    assert option_call is not None and option_call.kind == "OPT" and option_call.symbol == "NIFTY 24500 CE"
+    assert option_symbol is not None and option_symbol.symbol == "NIFTY 24500 CE"
+    assert opt_product is not None and opt_product.symbol == "RELIANCE 1400 PE"
+    assert equity is not None and equity.kind == "EQ" and equity.segment == "NSE_EQ"
+    assert equity.symbol == "RELIANCE"
     assert mcx is None
     assert currency is None
     assert crude_no_exchange is None
@@ -589,7 +623,7 @@ def test_past_day_keeps_trade_book_rows_until_the_statement_is_posted():
     merged = dhan_rows_for_day([], book, day)
     fills = [row_to_fill(row, day) for row in merged]
     kept = [fill for fill in fills if fill]
-    assert sorted(fill.underlying for fill in kept) == ["LAURUSLABS", "LAURUSLABS", "LODHA"]
+    assert sorted(fill.underlying for fill in kept) == ["BHARTIARTL", "LAURUSLABS", "LAURUSLABS", "LODHA"]
 
     history = [
         _dhan(
@@ -605,3 +639,321 @@ def test_past_day_keeps_trade_book_rows_until_the_statement_is_posted():
     assert order_ids.count("111") == 1
     assert "112" in order_ids
     assert "902" not in order_ids
+
+
+def test_nse_cash_symbol_not_in_arbitrage_master_is_synced():
+    rows = [
+        _dhan("NSE_EQ", "IRFC", qty=500, price=131.2, when="2026-11-09 09:40:00", securityId="2029"),
+        _dhan(
+            "NSE_EQ",
+            "IRFC",
+            side="SELL",
+            qty=500,
+            price=133.05,
+            when="2026-11-09 13:05:10",
+            securityId="2029",
+        ),
+        _upstox("EQ", "SUZLON-EQ", "NSE_EQ|INE040H01021", qty=1000, price=61.5, instrument_type="EQ"),
+    ]
+    store = _Store()
+    result = sync_from_broker("2026-11-09", "dhan", fills=_fills(rows), existing=[], insert_fn=store.insert)
+
+    by_symbol = {row["symbol"]: row for row in store.rows}
+    assert sorted(by_symbol) == ["IRFC", "SUZLON"]
+    irfc = by_symbol["IRFC"]
+    assert irfc["contract"] == "IRFC-EQ"
+    assert irfc["direction"] == "LONG"
+    assert irfc["qty"] == 500
+    assert (irfc["entry_time"], irfc["entry_price"]) == ("09:40:00", 131.2)
+    assert (irfc["exit_time"], irfc["exit_price"]) == ("13:05:10", 133.05)
+    assert irfc["notes"] == "Synced from Dhan (NSE cash)"
+    assert by_symbol["SUZLON"]["contract"] == "SUZLON-EQ"
+    assert by_symbol["SUZLON"]["exit_price"] is None
+    assert result["inserted"] == 2
+    assert result["fetched_by_segment"] == {"NSE_EQ": 3}
+    assert result["skipped_by_segment"] == {}
+
+
+def test_nfo_options_and_futures_not_in_arbitrage_master_are_synced():
+    rows = [
+        # Upstox order book: exchange NFO, trading symbol in the instruments-master format.
+        {
+            "exchange": "NFO",
+            "instrument_token": "NSE_FO|59306",
+            "trading_symbol": "NIFTY 28700 CE 22 DEC 26",
+            "transaction_type": "BUY",
+            "quantity": 65,
+            "average_price": 42.5,
+            "order_timestamp": "2026-11-09 10:01:00",
+            "trade_id": "ux-opt-1",
+            "status": "complete",
+        },
+        {
+            "exchange": "NFO",
+            "instrument_token": "NSE_FO|59306",
+            "trading_symbol": "NIFTY 28700 CE 22 DEC 26",
+            "transaction_type": "SELL",
+            "quantity": 65,
+            "average_price": 61.0,
+            "order_timestamp": "2026-11-09 11:15:30",
+            "trade_id": "ux-opt-2",
+            "status": "complete",
+        },
+        _upstox("FO", "VEDL FUT 29 DEC 26", "NSE_FO|59150", qty=1150, price=470.4),
+        _dhan(
+            "NSE_FNO",
+            "IREDA-Dec2026-150-CE",
+            drvOptionType="CALL",
+            qty=3450,
+            price=4.2,
+            when="2026-11-09 09:30:00",
+        ),
+        # MCX the NSE-listed stock, not the commodity exchange.
+        _dhan("NSE_FNO", "MCX-Dec2026-FUT", qty=125, price=9800, when="2026-11-09 09:45:00"),
+    ]
+    fills = _fills(rows)
+    assert [fill.segment for fill in fills] == ["NSE_FO"] * 5
+    store = _Store()
+    result = sync_from_broker("2026-11-09", "upstox", fills=fills, existing=[], insert_fn=store.insert)
+
+    by_symbol = {row["symbol"]: row for row in store.rows}
+    assert sorted(by_symbol) == ["IREDA 150 CE", "MCX", "NIFTY 28700 CE", "VEDL"]
+    nifty = by_symbol["NIFTY 28700 CE"]
+    assert nifty["contract"] == "NIFTY 28700 CE 22 DEC 26"
+    assert nifty["direction"] == "LONG"
+    assert (nifty["entry_price"], nifty["exit_price"]) == (42.5, 61.0)
+    assert nifty["notes"] == "Synced from Upstox (NSE option)"
+    assert by_symbol["VEDL"]["contract"] == "VEDL FUT 29 DEC 26"
+    assert by_symbol["VEDL"]["notes"] == "Synced from Upstox"
+    assert by_symbol["MCX"]["contract"] == "MCX-Dec2026-FUT"
+    assert result["inserted"] == 4
+    assert result["skipped_mcx"] == 0
+
+
+def test_mcx_trades_are_skipped_by_segment_and_counted():
+    rows = [
+        _dhan("MCX_COMM", "CRUDEOIL-18Dec2026-FUT", qty=100, price=5500, when="2026-11-09 18:32:04"),
+        _upstox("COM", "GOLDM25DECFUT", "MCX_FO|451666", qty=1, price=72000),
+        {
+            "exchange": "NSE",
+            "segment": "COM",
+            "instrument_token": "NSE_COM|132844",
+            "trading_symbol": "GOLD FUT 05 FEB 27",
+            "transaction_type": "BUY",
+            "quantity": 1,
+            "average_price": 99000,
+            "order_timestamp": "2026-11-09 12:00:00",
+            "trade_id": "nse-com-1",
+            "status": "complete",
+        },
+        _dhan("BSE_EQ", "RELIANCE", qty=1, price=1280, when="2026-11-09 10:20:00"),
+        _dhan("BSE_FNO", "SENSEX-Nov2026-FUT", qty=10, price=80000, when="2026-11-09 10:21:00"),
+        _dhan("NSE_CURRENCY", "USDINR-Nov2026-FUT", qty=1, price=84, when="2026-11-09 10:22:00"),
+        _dhan("NSE_FNO", "SBIN-Nov2026-FUT", qty=750, price=1034.55),
+        _dhan("NSE_EQ", "SBIN", qty=100, price=1030.1),
+    ]
+    fills = _fills(rows)
+    assert [row_to_fill(row, DAY) is None for row in rows] == [True] * 6 + [False, False]
+    store = _Store()
+    result = sync_from_broker("2026-11-09", "dhan", fills=fills, existing=[], insert_fn=store.insert)
+
+    assert result["fetched_by_segment"] == {
+        "BSE_EQ": 1,
+        "BSE_FO": 1,
+        "CDS": 1,
+        "MCX": 2,
+        "NSE_COM": 1,
+        "NSE_EQ": 1,
+        "NSE_FO": 1,
+    }
+    assert result["skipped_mcx"] == 2
+    assert result["skipped_by_segment"]["NSE_COM"] == 1
+    assert result["inserted"] == 2
+    assert "Skipped 2 MCX fill(s)." in result["message"]
+    assert sorted(row["contract"] for row in store.rows) == ["SBIN-EQ", "SBIN-Nov2026-FUT"]
+    # Cash and future share symbol, side, and second: the second one takes the next second.
+    assert sorted(row["entry_time"] for row in store.rows) == ["10:15:03", "10:15:04"]
+
+
+def test_resync_does_not_duplicate_cash_options_or_repeat_round_trips():
+    def leg(side, when, price):
+        return _dhan(
+            "NSE_FNO",
+            "NIFTY-Nov2026-24500-CE",
+            side=side,
+            qty=65,
+            price=price,
+            when=f"2026-11-09 {when}",
+            drvOptionType="CALL",
+            securityId="45001",
+            exchangeTradeId="0",
+        )
+
+    rows = [
+        leg("BUY", "09:20:00", 100),
+        leg("SELL", "09:25:00", 110),
+        leg("BUY", "10:00:00", 105),
+        leg("SELL", "10:10:00", 98),
+        leg("BUY", "11:00:00", 90),
+        leg("SELL", "11:30:00", 120),
+        _dhan("NSE_EQ", "RELIANCE", qty=50, price=1280, when="2026-11-09 09:20:01"),
+        _dhan("NSE_FNO", "RELIANCE25NOVFUT", qty=250, price=1281, when="2026-11-09 09:20:01"),
+    ]
+    store = _Store()
+    first = sync_from_broker("2026-11-09", "dhan", fills=_fills(rows), existing=[], insert_fn=store.insert)
+    assert first["inserted"] == 5
+    assert [row["entry_time"] for row in store.rows if row["symbol"] == "NIFTY 24500 CE"] == [
+        "09:20:00",
+        "10:00:00",
+        "11:00:00",
+    ]
+
+    updates = []
+    second = sync_from_broker(
+        "2026-11-09",
+        "dhan",
+        fills=_fills(rows),
+        existing=[dict(row) for row in store.rows],
+        insert_fn=store.insert,
+        update_fn=lambda row, plan: updates.append(row["id"]),
+    )
+    assert second["inserted"] == 0
+    assert second["updated"] == 0
+    assert second["skipped"] == second["duplicates"] == 5
+    assert updates == []
+    assert len(store.rows) == 5
+
+
+def test_option_never_rewrites_a_futures_broker_row():
+    existing = [
+        {
+            "id": 7,
+            "session_date": "2026-11-09",
+            "symbol": "NIFTY",
+            "contract": "NIFTY-Nov2026-FUT",
+            "direction": "LONG",
+            "entry_time": "09:15:00",
+            "entry_price": 24500,
+            "exit_time": None,
+            "exit_price": None,
+            "source": "broker_dhan",
+        }
+    ]
+    fills = _fills(
+        [
+            _dhan(
+                "NSE_FNO",
+                "NIFTY-Nov2026-24500-CE",
+                drvOptionType="CALL",
+                qty=65,
+                price=120,
+                when="2026-11-09 10:00:00",
+            )
+        ]
+    )
+    updates = []
+    inserted = []
+    result = sync_from_broker(
+        "2026-11-09",
+        "dhan",
+        fills=fills,
+        existing=existing,
+        insert_fn=inserted.append,
+        update_fn=lambda row, plan: updates.append(row["id"]),
+    )
+    assert updates == []
+    assert [row["symbol"] for row in inserted] == ["NIFTY 24500 CE"]
+    assert result["updated"] == 0
+
+
+def test_manual_row_on_the_same_second_is_not_overwritten():
+    manual = {
+        "id": 50,
+        "session_date": "2026-11-09",
+        "symbol": "RELIANCE",
+        "contract": "RELIANCE FUT 25 NOV 26",
+        "direction": "LONG",
+        "entry_time": "09:20:01",
+        "entry_price": 1280,
+        "exit_time": None,
+        "exit_price": None,
+        "source": "tradelog_ui",
+    }
+    rows = [_dhan("NSE_FNO", "RELIANCE25NOVFUT", qty=250, price=1281, when="2026-11-09 09:20:01")]
+    store = _Store([manual])
+    first = sync_from_broker("2026-11-09", "dhan", fills=_fills(rows), existing=store.rows, insert_fn=store.insert)
+    assert first["inserted"] == 1
+    assert store.rows[0] == manual
+    assert store.rows[1]["entry_time"] == "09:20:02"
+
+    updates = []
+    second = sync_from_broker(
+        "2026-11-09",
+        "dhan",
+        fills=_fills(rows),
+        existing=[dict(row) for row in store.rows],
+        insert_fn=store.insert,
+        update_fn=lambda row, plan: updates.append(row["id"]),
+    )
+    assert (second["inserted"], second["updated"], second["skipped"]) == (0, 0, 1)
+    assert updates == []
+
+
+def test_missing_metadata_does_not_crash_or_skip(monkeypatch):
+    rows = [
+        # Venue says only NSE: cash vs F&O comes from the symbol.
+        {
+            "exchange": "NSE",
+            "transaction_type": "BUY",
+            "trading_symbol": "NEWLISTING",
+            "quantity": 10,
+            "average_price": 99.5,
+            "order_timestamp": "2026-11-09 10:00:00",
+            "status": "complete",
+        },
+        # Option with no strike anywhere: stored under the broker's symbol.
+        {
+            "exchangeSegment": "NSE_FNO",
+            "transactionType": "SELL",
+            "tradingSymbol": "ODDSTOCK WEEKLY CE",
+            "drvOptionType": "CALL",
+            "tradedQuantity": 50,
+            "tradedPrice": 3.5,
+            "exchangeTime": "2026-11-09 11:00:00",
+        },
+        # No security id, trade id, instrument type, or timestamp.
+        {
+            "exchangeSegment": "NSE_FNO",
+            "transactionType": "BUY",
+            "tradingSymbol": "NEWCO-Dec2026-FUT",
+            "tradedQuantity": 100,
+            "tradedPrice": 250,
+        },
+    ]
+    store = _Store()
+    result = sync_from_broker("2026-11-09", "upstox", fills=_fills(rows), existing=[], insert_fn=store.insert)
+    assert result["inserted"] == 3
+    by_symbol = {row["symbol"]: row for row in store.rows}
+    assert sorted(by_symbol) == ["NEWCO", "NEWLISTING", "ODDSTOCK WEEKLY CE"]
+    assert by_symbol["NEWLISTING"]["contract"] == "NEWLISTING-EQ"
+    assert by_symbol["ODDSTOCK WEEKLY CE"]["direction"] == "SHORT"
+    assert by_symbol["NEWCO"]["entry_time"] == "15:30:00"
+
+    def boom(_db, _symbol):
+        raise RuntimeError("relation arbitrage_master does not exist")
+
+    calls = []
+
+    class _Db:
+        def begin_nested(self):
+            calls.append("savepoint")
+            return contextlib.nullcontext()
+
+    journal = types.ModuleType("backend.services.trade_log_journal")
+    journal.lookup_master = boom
+    monkeypatch.setitem(sys.modules, "backend.services.trade_log_journal", journal)
+    assert _stored_symbol(_Db(), "FUT", "NEWCO") == "NEWCO"
+    assert calls == ["savepoint"]
+    assert _stored_symbol(_Db(), "EQ", "NEWLISTING") == "NEWLISTING"
+    assert _stored_symbol(_Db(), "OPT", "ODDSTOCK WEEKLY CE") == "ODDSTOCK WEEKLY CE"
+    assert calls == ["savepoint"]

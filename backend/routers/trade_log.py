@@ -238,7 +238,7 @@ def sync_journal_from_broker(
     body: SyncFromBrokerBody,
     user: User = Depends(_auth_user),
 ) -> Dict[str, Any]:
-    """Pull one day's stock and index futures from Upstox or Dhan into trade_log."""
+    """Pull one day's NSE trades (cash and F&O; MCX skipped) from Upstox or Dhan into trade_log."""
     from backend.services.trade_log_broker_sync import TradeLogBrokerSyncError, sync_from_broker
 
     try:

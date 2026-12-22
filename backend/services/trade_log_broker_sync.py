@@ -1,12 +1,12 @@
-"""Sync one day's NSE stock and index futures into trade_log.
+"""Sync one day's NSE trades into trade_log.
 
-Only NSE equity-stock futures and NSE index futures (NIFTY, BANKNIFTY,
-FINNIFTY, MIDCPNIFTY, and other NSE index futures) are kept. MCX and other
-commodities, options, equity cash, currency, and BSE futures (SENSEX, BANKEX)
-are dropped. A row with no exchange or segment is dropped. A round trip becomes
-one trade_log row with entry and exit. A single side is stored as an open
-trade (exit empty). A row already stored for the same instrument, entry
-date-time, and entry price is not inserted again.
+Every NSE trade is kept: equity cash (NSE_EQ) and NSE F&O (stock and index
+futures and options), whether or not the symbol is in arbitrage_master. MCX
+and NSE commodity rows are skipped by exchange/segment. BSE (cash and F&O,
+including SENSEX and BANKEX), currency (CDS), and rows that name no venue are
+also skipped. A round trip becomes one trade_log row with entry and exit. A
+single side is stored as an open trade (exit empty). A row already stored for
+the same instrument, entry date-time, and entry price is not inserted again.
 """
 from __future__ import annotations
 
@@ -61,6 +61,42 @@ _COMMODITY_ROOTS = {
 _BSE_INDEX_ROOTS = {"SENSEX", "BANKEX", "SENSEX50"}
 _DMY = re.compile(r"^(\d{1,2})[/\-.](\d{1,2})[/\-.](\d{4})")
 
+# Segment labels. Only the first two are written to trade_log.
+SEG_NSE_EQ = "NSE_EQ"
+SEG_NSE_FO = "NSE_FO"
+SEG_MCX = "MCX"
+SEG_NSE_COM = "NSE_COM"
+SEG_BSE_EQ = "BSE_EQ"
+SEG_BSE_FO = "BSE_FO"
+SEG_CDS = "CDS"
+SEG_OTHER = "OTHER"
+SEG_UNKNOWN = "UNKNOWN"
+KEEP_SEGMENTS = (SEG_NSE_EQ, SEG_NSE_FO)
+
+_NSE_FO_TOKENS = {"NFO", "NSE_FNO", "NSE_FO"}
+_BSE_FO_TOKENS = {"BFO", "BSE_FNO", "BSE_FO"}
+_CURRENCY_TOKENS = {
+    "CDS",
+    "CD",
+    "BCD",
+    "NCD",
+    "CURRENCY",
+    "NSE_CURRENCY",
+    "BSE_CURRENCY",
+    "NSE_CURR",
+    "NCD_FO",
+    "BCD_FO",
+    "CDS_FO",
+    "NSE_CDS",
+    "BSE_CDS",
+}
+_NSE_COM_TOKENS = {"NSE_COM", "NSCOM", "NCO"}
+_FO_SEGMENTS = {"FO", "FNO", "D", "DERIVATIVES"}
+_EQ_SEGMENTS = {"EQ", "E", "CASH", "NSE_EQ"}
+# Exchange series suffix on a cash symbol (RELIANCE-EQ, IRFC-BE).
+_EQ_SERIES = re.compile(r"-(EQ|BE|BZ|SM|ST)$")
+_KIND_NOTE = {"EQ": "NSE cash", "OPT": "NSE option", "FO": "NSE F&O"}
+
 
 class TradeLogBrokerSyncError(Exception):
     def __init__(self, message: str, *, login_url: Optional[str] = None):
@@ -79,6 +115,9 @@ class Fill:
     ts: datetime
     fill_id: str
     security_id: str = ""
+    segment: str = SEG_NSE_FO
+    kind: str = "FUT"
+    symbol: str = ""
 
 
 @dataclass
@@ -93,6 +132,12 @@ class PlannedTrade:
     exit_price: Optional[float] = None
     exit_time: Optional[str] = None
     open_trade: bool = True
+    kind: str = "FUT"
+    symbol: str = ""
+
+    @property
+    def log_symbol(self) -> str:
+        return self.symbol or self.underlying
 
 
 def parse_trade_date(raw: Any) -> date:
@@ -131,8 +176,10 @@ def normalize_broker(raw: Any) -> str:
 
 
 def underlying_from_future_symbol(symbol: str) -> str:
-    """RELIANCE25NOVFUT / NIFTY-Nov2026-FUT / TCS NOV FUT NSE → underlying."""
-    raw = re.sub(r"\b(NSE|BSE|MCX)\b", " ", (symbol or "").upper())
+    """RELIANCE25NOVFUT / NIFTY-Nov2026-FUT / TCS NOV FUT NSE / VEDL FUT 29 DEC 26 → underlying."""
+    # A venue tag follows the name; a leading MCX or BSE is the NSE-listed stock.
+    raw = re.sub(r"(?<=[\s\-_])(NSE|BSE|MCX)\b", " ", (symbol or "").upper())
+    raw = re.sub(r"\bFUT\b", " ", raw)
     compact = re.sub(r"[^A-Z0-9]", "", raw)
     compact = re.sub(r"FUT$", "", compact)
     if not compact:
@@ -182,13 +229,19 @@ def _row_symbol(row: Dict[str, Any]) -> str:
     )
 
 
+def _compact(raw: Any) -> str:
+    return re.sub(r"[^A-Z0-9]", "", str(raw or "").upper())
+
+
 def is_commodity_symbol(symbol: str) -> bool:
-    """True for MCX-style underlyings, even when the exchange field is blank or wrong."""
-    root = underlying_from_future_symbol(symbol)
-    compact = re.sub(r"[^A-Z0-9]", "", (symbol or "").upper())
-    if "MCX" in compact:
+    """True for MCX-style underlyings, even when the exchange field is blank or wrong.
+
+    The NSE-listed stock MCX (Multi Commodity Exchange) is not a commodity.
+    """
+    upper = (symbol or "").upper().strip()
+    if re.search(r"[\s\-_]MCX$", upper):
         return True
-    return root in _COMMODITY_ROOTS
+    return underlying_from_future_symbol(symbol) in _COMMODITY_ROOTS
 
 
 def is_bse_only_symbol(symbol: str) -> bool:
@@ -196,51 +249,18 @@ def is_bse_only_symbol(symbol: str) -> bool:
     return underlying_from_future_symbol(symbol) in _BSE_INDEX_ROOTS
 
 
-def _has_nse_fno_marker(exchange: str, segment: str, key: str) -> bool:
-    """True only when the row itself says NSE F&O. A missing field is not assumed."""
-    if not exchange and not segment and not key:
+def _looks_like_option(raw: Any) -> bool:
+    """NIFTY25NOV24500CE / NIFTY-Nov2026-24500-CE / NIFTY 24500 CE 22 DEC 26. RELIANCE is not."""
+    upper = str(raw or "").upper().strip()
+    if not upper:
         return False
-    blob = f"{exchange} {segment} {key}"
-    if "BSE" in blob or "MCX" in blob:
-        return False
-    if key.startswith("NSE_FO") or key.startswith("NSE_FNO"):
+    if re.search(r"\d(CE|PE)$", _compact(upper)):
         return True
-    if segment in {"NSE_FNO", "NSE_FO"} and exchange in {"", "NSE", "NSE_FNO", "NSE_FO"}:
-        return True
-    if exchange in {"NSE_FNO", "NSE_FO"}:
-        return True
-    if exchange == "NSE" and segment in {"FO", "FNO"}:
-        return True
-    return False
+    return bool(re.search(r"\b(CE|PE|CALL|PUT)\b", upper))
 
 
-def is_stock_or_index_future(row: Dict[str, Any], *, segment_hint: str = "") -> bool:
-    """True only for NSE stock futures and NSE index futures.
-
-    Allow: Dhan exchangeSegment NSE_FNO, or Upstox exchange NSE + segment FO,
-    or an instrument key NSE_FO|… / NSE_FNO|…, and a futures symbol
-    (NIFTY, BANKNIFTY, FINNIFTY, MIDCPNIFTY, RELIANCE, and other NSE futures).
-
-    Deny: MCX / MCX_COMM / COM, commodity symbols (GOLD, SILVER, CRUDEOIL,
-    NATURALGAS, COPPER, and the other MCX roots) even if the exchange is
-    missing or says NSE, options, equity cash, currency, and BSE / BSE_FNO /
-    BSE_FO (including SENSEX and BANKEX). If the row has no exchange, segment,
-    or NSE instrument key, it is rejected. ``segment_hint`` is ignored so a
-    caller cannot widen a row that did not name its venue.
-
-    productType is not a filter. Margin, Intraday, and CNC futures all stay
-    when the row is an NSE future.
-    """
-    del segment_hint  # fail closed: only fields on the broker row count
-    if not isinstance(row, dict):
-        return False
-    exchange = _upper(_first(row, "exchange", "exchangeSegment", "exchange_segment"))
-    segment = _upper(_first(row, "segment", "exchange_segment"))
-    key = _upper(_first(row, "instrument_token", "instrument_key", "instrumentToken"))
-    symbol = _row_symbol(row)
-    compact = re.sub(r"[^A-Z0-9]", "", symbol)
-    option_type = _upper(_first(row, "drvOptionType", "option_type", "optionType"))
-    instrument_type = _upper(
+def _instrument_type(row: Dict[str, Any]) -> str:
+    return _upper(
         _first(
             row,
             "instrument_type",
@@ -250,36 +270,163 @@ def is_stock_or_index_future(row: Dict[str, Any], *, segment_hint: str = "") -> 
             "instrument",
         )
     )
-    blob = f"{exchange} {segment} {key} {compact}"
 
-    if is_commodity_symbol(symbol) or is_bse_only_symbol(symbol):
-        return False
-    if "MCX" in blob or segment in {"COM", "MCX_COMM"} or exchange in {"MCX", "MCX_COMM", "MCX_FO"}:
-        return False
-    if "BSE" in f"{exchange} {segment} {key}":
-        return False
-    if any(part in blob for part in ("CURRENCY", "NSE_CDS", "BSE_CDS", "NCD_FO", "BCD_FO", "CDS_FO")):
-        return False
-    if segment in {"CD", "CDS", "CURRENCY"} or exchange in {"NSE_CURRENCY", "BSE_CURRENCY", "NSE_CURR"}:
-        return False
-    if exchange in {"NSE_EQ", "BSE_EQ"} or segment in {"EQ", "NSE_EQ", "BSE_EQ"}:
-        return False
-    if key.startswith("NSE_EQ") or key.startswith("BSE_EQ"):
-        return False
-    if option_type in {"CE", "PE", "CALL", "PUT"}:
-        return False
-    if instrument_type.startswith("OPT") or instrument_type in {"CE", "PE", "CALL", "PUT"}:
-        return False
-    if compact.endswith(("CE", "PE", "CALL", "PUT")):
-        return False
-    root = underlying_from_future_symbol(symbol)
-    if root.startswith(_CURRENCY_ROOTS):
-        return False
-    if not _has_nse_fno_marker(exchange, segment, key):
-        return False
-    if "FUT" in compact or instrument_type.startswith("FUT"):
+
+def _option_right(row: Dict[str, Any], symbol: str) -> str:
+    raw = _upper(_first(row, "drvOptionType", "option_type", "optionType"))
+    if raw in ("CE", "CALL"):
+        return "CE"
+    if raw in ("PE", "PUT"):
+        return "PE"
+    upper = (symbol or "").upper()
+    matched = re.search(r"\b(CE|PE|CALL|PUT)\b", upper) or re.search(r"\d(CE|PE)$", _compact(upper))
+    if not matched:
+        return ""
+    return "CE" if matched.group(1) in ("CE", "CALL") else "PE"
+
+
+def _is_derivative_symbol(row: Dict[str, Any], symbol: str) -> bool:
+    instrument_type = _instrument_type(row)
+    if instrument_type.startswith(("FUT", "OPT")):
         return True
-    return False
+    if _option_right(row, symbol):
+        return True
+    if "FUT" in _compact(symbol):
+        return True
+    return bool(_first(row, "expiry", "drvExpiryDate", "expiry_date"))
+
+
+def classify_segment(row: Dict[str, Any]) -> str:
+    """Venue of one broker row, from its exchange / segment / instrument key.
+
+    NSE_EQ and NSE_FO are synced. MCX and NSE_COM are commodities. BSE_EQ,
+    BSE_FO, CDS (currency), OTHER, and UNKNOWN (no venue on the row) are not
+    NSE trades. Codes seen: Dhan exchangeSegment NSE_EQ / NSE_FNO / BSE_EQ /
+    BSE_FNO / MCX_COMM / NSE_CURRENCY; Upstox exchange NSE / NFO / BSE / BFO /
+    MCX / CDS with segment EQ / FO / COM / CD and keys NSE_EQ|… / NSE_FO|… /
+    MCX_FO|… / NCD_FO|… / NSE_COM|….
+    """
+    if not isinstance(row, dict):
+        return SEG_UNKNOWN
+    exchange = _upper(_first(row, "exchange", "exchangeSegment", "exchange_segment"))
+    segment = _upper(_first(row, "segment", "exchange_segment"))
+    key_venue = _upper(_first(row, "instrument_token", "instrument_key", "instrumentToken")).split("|", 1)[0]
+    tokens = {token for token in (exchange, segment, key_venue) if token}
+    if not tokens:
+        return SEG_UNKNOWN
+    symbol = _row_symbol(row)
+    if any("MCX" in token for token in tokens):
+        return SEG_MCX
+    if tokens & _NSE_COM_TOKENS:
+        return SEG_NSE_COM
+    if tokens & {"COM", "COMMODITY"}:
+        return SEG_NSE_COM if exchange.startswith("NSE") else SEG_MCX
+    if tokens & _CURRENCY_TOKENS:
+        return SEG_CDS
+    if any(token.startswith("BSE") or token in _BSE_FO_TOKENS for token in tokens):
+        if tokens & _BSE_FO_TOKENS or segment in _FO_SEGMENTS:
+            return SEG_BSE_FO
+        return SEG_BSE_EQ
+    if not any(token.startswith("NSE") or token in _NSE_FO_TOKENS for token in tokens):
+        return SEG_OTHER
+    if tokens & _NSE_FO_TOKENS or segment in _FO_SEGMENTS:
+        label = SEG_NSE_FO
+    elif tokens & _EQ_SEGMENTS or segment in _EQ_SEGMENTS:
+        label = SEG_NSE_EQ
+    elif tokens & {"NSE_INDEX"}:
+        return SEG_OTHER
+    else:
+        # Bare exchange "NSE": the symbol decides cash vs F&O.
+        label = SEG_NSE_FO if _is_derivative_symbol(row, symbol) else SEG_NSE_EQ
+    if label == SEG_NSE_FO:
+        # Mislabelled rows: a commodity, BSE index, or currency contract is never NSE F&O.
+        if is_commodity_symbol(symbol):
+            return SEG_MCX
+        if is_bse_only_symbol(symbol):
+            return SEG_BSE_FO
+        if underlying_from_future_symbol(symbol).startswith(_CURRENCY_ROOTS):
+            return SEG_CDS
+    return label
+
+
+def _fo_kind(row: Dict[str, Any], symbol: str) -> str:
+    """OPT, FUT, or FO when an NSE F&O row says neither."""
+    instrument_type = _instrument_type(row)
+    if instrument_type.startswith("OPT") or instrument_type in {"CE", "PE", "CALL", "PUT"}:
+        return "OPT"
+    if _option_right(row, symbol):
+        return "OPT"
+    if instrument_type.startswith("FUT") or "FUT" in _compact(symbol):
+        return "FUT"
+    strike = _num(_first(row, "drvStrikePrice", "strike_price", "strikePrice", "strike"))
+    if _first(row, "expiry", "drvExpiryDate", "expiry_date") and strike <= 0:
+        return "FUT"
+    return "FO"
+
+
+def _leading_root(symbol: str) -> str:
+    """Name before the expiry / strike: NIFTY, BAJAJ-AUTO, M&M."""
+    upper = (symbol or "").upper().strip()
+    months = set(_MONTHS.split("|"))
+    parts: List[str] = []
+    for token in re.split(r"[\s\-]+", upper):
+        if not token or token in months or not re.fullmatch(r"[A-Z&]+", token):
+            break
+        if token in {"FUT", "CE", "PE", "CALL", "PUT"}:
+            break
+        parts.append(token)
+    if parts:
+        return "-".join(parts)
+    matched = re.match(r"^([A-Z&]+)", _compact(upper) if "&" not in upper else upper)
+    return matched.group(1) if matched else ""
+
+
+def _option_strike(row: Dict[str, Any], symbol: str) -> Optional[float]:
+    strike = _num(_first(row, "drvStrikePrice", "strike_price", "strikePrice", "strike"))
+    if strike > 0:
+        return strike
+    upper = (symbol or "").upper().strip()
+    patterns = (
+        # NIFTY 28700 CE 22 DEC 26 (Upstox) / RELIANCE 1200 CE
+        r"\s(\d+(?:\.\d+)?)\s+(?:CE|PE|CALL|PUT)\b",
+        # NIFTY-Nov2026-24500-CE (Dhan)
+        r"-(\d+(?:\.\d+)?)-(?:CE|PE|CALL|PUT)$",
+    )
+    for pattern in patterns:
+        matched = re.search(pattern, upper)
+        if matched:
+            return float(matched.group(1))
+    compact = _compact(upper)
+    # NIFTY25NOV24500CE (monthly) / NIFTY2511424500CE (weekly)
+    matched = re.match(rf"^[A-Z&]+?\d{{2}}(?:{_MONTHS})(\d+)(?:CE|PE)$", compact) or re.match(
+        r"^[A-Z&]+?\d{2}[1-9OND]\d{2}(\d+)(?:CE|PE)$", compact
+    )
+    return float(matched.group(1)) if matched else None
+
+
+def _option_symbol(row: Dict[str, Any], symbol: str) -> tuple:
+    """(underlying, ``NIFTY 24500 CE``) — the manual trade log's option format."""
+    root = _leading_root(symbol)
+    right = _option_right(row, symbol)
+    strike = _option_strike(row, symbol)
+    if not root or not right or strike is None:
+        return root or _compact(symbol), re.sub(r"\s+", " ", symbol.upper().strip())
+    label = str(int(strike)) if float(strike) == int(strike) else f"{strike:g}"
+    return root, f"{root} {label} {right}"
+
+
+def _equity_symbol(symbol: str) -> str:
+    """RELIANCE / RELIANCE-EQ / NSE:IRFC → RELIANCE / IRFC."""
+    upper = re.sub(r"^NSE[:_ ]", "", (symbol or "").upper().strip())
+    upper = re.sub(r"\s+(EQ|BE)$", "", upper)
+    return _EQ_SERIES.sub("", upper).strip()
+
+
+def _equity_contract(symbol: str) -> str:
+    upper = (symbol or "").upper().strip()
+    if _EQ_SERIES.search(upper):
+        return upper
+    return f"{_equity_symbol(upper)}-EQ"
 
 
 def _parse_ts(raw: Any, trade_day: date) -> datetime:
@@ -317,8 +464,9 @@ def _on_trade_day(stamp: datetime, row: Dict[str, Any], trade_day: date) -> bool
     return True
 
 
-def row_to_fill(row: Dict[str, Any], trade_day: date, *, segment_hint: str = "") -> Optional[Fill]:
-    if not is_stock_or_index_future(row, segment_hint=segment_hint):
+def row_to_any_fill(row: Dict[str, Any], trade_day: date) -> Optional[Fill]:
+    """One executed broker row on ``trade_day``, from any segment, tagged with its segment."""
+    if not isinstance(row, dict):
         return None
     status = _upper(_first(row, "status", "order_status", "orderStatus")).lower()
     traded_qty = _num(_first(row, "filled_quantity", "tradedQuantity"))
@@ -368,8 +516,26 @@ def row_to_fill(row: Dict[str, Any], trade_day: date, *, segment_hint: str = "")
     if trade_id.upper() in {"", "NA", "NONE", "NULL", "0"}:
         trade_id = ""
     fill_id = trade_id or f"{symbol}|{stamp.isoformat()}|{side}|{qty}|{price}"
-    instrument = re.sub(r"[^A-Z0-9]", "", symbol.upper())
-    underlying = underlying_from_future_symbol(symbol) or instrument
+    instrument = _compact(symbol)
+    segment = classify_segment(row)
+    if segment == SEG_NSE_EQ:
+        kind = "EQ"
+        underlying = _equity_symbol(symbol) or instrument
+        display = underlying
+    elif segment == SEG_NSE_FO:
+        kind = _fo_kind(row, symbol)
+        if kind == "OPT":
+            underlying, display = _option_symbol(row, symbol)
+        elif kind == "FUT":
+            underlying = underlying_from_future_symbol(symbol) or instrument
+            display = underlying
+        else:
+            underlying = underlying_from_future_symbol(symbol) or instrument
+            display = re.sub(r"\s+", " ", symbol.upper())
+    else:
+        kind = ""
+        underlying = underlying_from_future_symbol(symbol) or instrument
+        display = underlying
     security_id = str(_first(row, "securityId", "security_id") or "").strip()
     return Fill(
         instrument=instrument,
@@ -381,7 +547,19 @@ def row_to_fill(row: Dict[str, Any], trade_day: date, *, segment_hint: str = "")
         ts=stamp,
         fill_id=fill_id,
         security_id=security_id,
+        segment=segment,
+        kind=kind,
+        symbol=display,
     )
+
+
+def row_to_fill(row: Dict[str, Any], trade_day: date, *, segment_hint: str = "") -> Optional[Fill]:
+    """NSE cash or NSE F&O fill, else None. ``segment_hint`` never widens a row with no venue."""
+    del segment_hint
+    fill = row_to_any_fill(row, trade_day)
+    if fill is None or fill.segment not in KEEP_SEGMENTS:
+        return None
+    return fill
 
 
 def _vwap(chunks: Sequence[tuple]) -> float:
@@ -426,6 +604,8 @@ def _pair_group(fills: Sequence[Fill]) -> List[PlannedTrade]:
             exit_price=None if open_trade else exit_price,
             exit_time=None if open_trade or exit_ts is None else _clock(exit_ts),
             open_trade=open_trade,
+            kind=sample.kind or "FUT",
+            symbol=sample.symbol or sample.underlying,
         )
 
     for fill in ordered:
@@ -481,24 +661,28 @@ def _pair_group(fills: Sequence[Fill]) -> List[PlannedTrade]:
     return _disambiguate_entry_times(plans)
 
 
+def _next_second(clock: str) -> str:
+    hh, mm, ss = (int(part) for part in clock.split(":"))
+    total = (hh * 3600 + mm * 60 + ss + 1) % 86400
+    hour, rem = divmod(total, 3600)
+    minute, sec = divmod(rem, 60)
+    return f"{hour:02d}:{minute:02d}:{sec:02d}"
+
+
 def _disambiguate_entry_times(plans: List[PlannedTrade]) -> List[PlannedTrade]:
     """trade_log is unique on date + symbol + side + entry time."""
     used = set()
     for plan in plans:
         clock = plan.entry_time
         for _ in range(60):
-            key = (plan.underlying, plan.direction, clock)
+            key = (plan.log_symbol, plan.direction, clock)
             if key not in used:
                 plan.entry_time = clock
                 used.add(key)
                 break
-            hh, mm, ss = (int(part) for part in clock.split(":"))
-            total = (hh * 3600 + mm * 60 + ss + 1) % 86400
-            hour, rem = divmod(total, 3600)
-            minute, sec = divmod(rem, 60)
-            clock = f"{hour:02d}:{minute:02d}:{sec:02d}"
+            clock = _next_second(clock)
         else:
-            used.add((plan.underlying, plan.direction, plan.entry_time))
+            used.add((plan.log_symbol, plan.direction, plan.entry_time))
     return plans
 
 
@@ -531,11 +715,14 @@ def plans_from_fills(fills: Sequence[Fill]) -> List[PlannedTrade]:
     for fill in fills:
         if fill.qty <= 0 or fill.price <= 0:
             continue
-        # Second gate: a commodity or BSE index fill never becomes a trade_log row.
-        if is_commodity_symbol(fill.symbol_raw) or is_commodity_symbol(fill.underlying):
+        if fill.segment not in KEEP_SEGMENTS:
             continue
-        if is_bse_only_symbol(fill.symbol_raw) or is_bse_only_symbol(fill.underlying):
-            continue
+        # Second gate for F&O: a commodity or BSE index contract never becomes a trade_log row.
+        if fill.kind != "EQ":
+            if is_commodity_symbol(fill.symbol_raw) or is_commodity_symbol(fill.underlying):
+                continue
+            if is_bse_only_symbol(fill.symbol_raw) or is_bse_only_symbol(fill.underlying):
+                continue
         grouped.setdefault(fill.security_id or fill.instrument or fill.underlying, []).append(fill)
     plans: List[PlannedTrade] = []
     for instrument in sorted(grouped):
@@ -601,9 +788,40 @@ def _same_session(row: Dict[str, Any], session_date: date) -> bool:
     return not row_day or row_day == session_date.isoformat()
 
 
+def _row_kind(row: Dict[str, Any]) -> str:
+    """OPT, EQ, or FUT. Rows journaled before cash and option sync are futures."""
+    contract = str(row.get("contract") or "").strip()
+    symbol = str(row.get("symbol") or "").strip()
+    if _looks_like_option(contract) or _looks_like_option(symbol):
+        return "OPT"
+    if _EQ_SERIES.search(contract.upper()):
+        return "EQ"
+    return "FUT"
+
+
+def plan_contract(plan: PlannedTrade) -> str:
+    if plan.kind == "EQ":
+        return _equity_contract(plan.symbol_raw)
+    return plan.symbol_raw
+
+
 def _same_instrument_row(row: Dict[str, Any], plan: PlannedTrade) -> bool:
+    """Same contract. Cash, futures, and options on one underlying never match each other."""
+    kind = _row_kind(row)
+    if plan.kind in ("OPT", "FO"):
+        if plan.kind == "OPT" and kind != "OPT":
+            return False
+        contract = _compact(row.get("contract"))
+        if contract and contract == _compact(plan.symbol_raw):
+            return True
+        return _compact(row.get("symbol")) == _compact(plan.log_symbol)
+    if kind != plan.kind:
+        return False
     names = _instrument_names(row)
-    wanted = {plan.instrument, plan.underlying, re.sub(r"[^A-Z0-9]", "", plan.symbol_raw.upper())}
+    if plan.kind == "EQ":
+        wanted = {_compact(plan.log_symbol), _compact(plan_contract(plan))}
+    else:
+        wanted = {plan.instrument, plan.underlying, _compact(plan.symbol_raw)}
     wanted.discard("")
     return bool(names.intersection(wanted))
 
@@ -626,27 +844,56 @@ def is_duplicate(row: Dict[str, Any], plan: PlannedTrade, session_date: date) ->
     row_price = _price_key(row.get("entry_price"))
     if row_price is None or row_price != _price_key(plan.entry_price):
         return False
-    names = _instrument_names(row)
-    wanted = {plan.instrument, plan.underlying, re.sub(r"[^A-Z0-9]", "", plan.symbol_raw.upper())}
-    wanted.discard("")
-    return bool(names.intersection(wanted))
+    return _same_instrument_row(row, plan)
+
+
+def _blocks_slot(row: Dict[str, Any], plan: PlannedTrade, session_date: date) -> bool:
+    """True when inserting ``plan`` would hit ``row`` on the unique (date, symbol, side, entry time).
+
+    The insert is an upsert, so a hit would overwrite that row. Another contract
+    on the same symbol (cash vs future), another plan from this run, or a manual
+    row with a different entry price takes the next free second instead.
+    """
+    if not _same_session(row, session_date):
+        return False
+    if str(row.get("direction") or "").strip().upper() != plan.direction:
+        return False
+    if _clock_text(row.get("entry_time")) != plan.entry_time:
+        return False
+    if _compact(row.get("symbol")) != _compact(plan.log_symbol):
+        return False
+    if row.get("_planned"):
+        return True
+    if not _same_instrument_row(row, plan):
+        return True
+    if _is_broker_row(row):
+        return False
+    return _price_key(row.get("entry_price")) != _price_key(plan.entry_price)
 
 
 def trade_payload(plan: PlannedTrade, session_date: date, broker: str) -> Dict[str, Any]:
     label = "Dhan" if broker == "dhan" else "Upstox"
+    note = _KIND_NOTE.get(plan.kind)
     return {
         "session_date": session_date.isoformat(),
-        "symbol": plan.underlying,
-        "contract": plan.symbol_raw,
+        "symbol": plan.log_symbol,
+        "contract": plan_contract(plan),
         "direction": plan.direction,
         "qty": int(plan.qty),
         "entry_time": plan.entry_time,
         "entry_price": float(plan.entry_price),
         "exit_time": None if plan.open_trade else plan.exit_time,
         "exit_price": None if plan.open_trade else plan.exit_price,
-        "notes": f"Synced from {label}",
+        "notes": f"Synced from {label}" + (f" ({note})" if note else ""),
         "source": f"broker_{broker}",
+        "instrument_kind": plan.kind,
     }
+
+
+def _needs_update(row: Dict[str, Any], plan: PlannedTrade) -> bool:
+    if not _entry_matches(row, plan):
+        return True
+    return not plan.open_trade and _price_key(row.get("exit_price")) != _price_key(plan.exit_price)
 
 
 def apply_plans(
@@ -657,59 +904,107 @@ def apply_plans(
     insert_fn: Callable[[Dict[str, Any]], None],
     update_fn: Optional[Callable[[Dict[str, Any], PlannedTrade], None]] = None,
 ) -> Dict[str, Any]:
+    """Insert new trades. A broker row for the same contract is corrected in place.
+
+    Manual rows are never changed. Each existing row answers at most one plan,
+    so several round trips on one contract re-sync without rewriting each other.
+    """
     inserted = 0
     updated = 0
     skipped = 0
     open_trades = 0
     closed_trades = 0
     seen: List[Dict[str, Any]] = [dict(row) for row in existing]
+
+    slots: List[Dict[str, Any]] = []
     for plan in plans:
-        broker_row = next(
+        for _ in range(60):
+            if not any(_blocks_slot(row, plan, session_date) for row in seen + slots):
+                break
+            plan.entry_time = _next_second(plan.entry_time)
+        slots.append(
+            {
+                "session_date": session_date.isoformat(),
+                "symbol": plan.log_symbol,
+                "direction": plan.direction,
+                "entry_time": plan.entry_time,
+                "_planned": True,
+            }
+        )
+
+    reserved = set()
+    for plan in plans:
+        for idx, row in enumerate(seen):
+            if idx not in reserved and is_duplicate(row, plan, session_date):
+                reserved.add(idx)
+                break
+
+    claimed = set()
+
+    def _count(plan: PlannedTrade) -> None:
+        nonlocal open_trades, closed_trades
+        if plan.open_trade:
+            open_trades += 1
+        else:
+            closed_trades += 1
+
+    def _update(row: Dict[str, Any], plan: PlannedTrade) -> None:
+        update_fn(row, plan)
+        row["direction"] = plan.direction
+        row["entry_time"] = plan.entry_time
+        row["entry_price"] = plan.entry_price
+        row["exit_time"] = None if plan.open_trade else plan.exit_time
+        row["exit_price"] = None if plan.open_trade else plan.exit_price
+        row["symbol"] = plan.log_symbol
+        row["contract"] = plan_contract(plan)
+
+    for plan in plans:
+        dup_idx = next(
+            (idx for idx, row in enumerate(seen) if idx not in claimed and is_duplicate(row, plan, session_date)),
+            None,
+        )
+        if dup_idx is not None:
+            claimed.add(dup_idx)
+            row = seen[dup_idx]
+            if (
+                update_fn is not None
+                and _is_broker_row(row)
+                and row.get("id") is not None
+                and _needs_update(row, plan)
+            ):
+                _update(row, plan)
+                updated += 1
+                _count(plan)
+            else:
+                # Exact instrument + entry time + entry price already journaled.
+                # Manual rows (no broker source) are left untouched.
+                skipped += 1
+            continue
+        broker_idx = next(
             (
-                row
-                for row in seen
-                if _is_broker_row(row)
+                idx
+                for idx, row in enumerate(seen)
+                if idx not in claimed
+                and idx not in reserved
+                and _is_broker_row(row)
                 and row.get("id") is not None
                 and _same_session(row, session_date)
                 and _same_instrument_row(row, plan)
             ),
             None,
         )
-        if broker_row is not None and update_fn is not None:
-            exit_matches = plan.open_trade or _price_key(broker_row.get("exit_price")) == _price_key(
-                plan.exit_price
-            )
-            if _entry_matches(broker_row, plan) and exit_matches:
-                skipped += 1
-                continue
-            update_fn(broker_row, plan)
-            broker_row["direction"] = plan.direction
-            broker_row["entry_time"] = plan.entry_time
-            broker_row["entry_price"] = plan.entry_price
-            broker_row["exit_time"] = None if plan.open_trade else plan.exit_time
-            broker_row["exit_price"] = None if plan.open_trade else plan.exit_price
-            broker_row["symbol"] = plan.underlying
-            broker_row["contract"] = plan.symbol_raw
+        if broker_idx is not None and update_fn is not None:
+            claimed.add(broker_idx)
+            _update(seen[broker_idx], plan)
             updated += 1
-            if plan.open_trade:
-                open_trades += 1
-            else:
-                closed_trades += 1
-            continue
-        duplicate = next((row for row in seen if is_duplicate(row, plan, session_date)), None)
-        if duplicate is not None:
-            # Exact instrument + entry time + entry price already journaled.
-            # Manual rows (no broker source) are left untouched.
-            skipped += 1
+            _count(plan)
             continue
         payload = trade_payload(plan, session_date, broker)
         insert_fn(payload)
         inserted += 1
         seen.append(payload)
-        if plan.open_trade:
-            open_trades += 1
-        else:
-            closed_trades += 1
+        claimed.add(len(seen) - 1)
+        _count(plan)
     return {
         "inserted": inserted,
         "updated": updated,
@@ -719,32 +1014,59 @@ def apply_plans(
     }
 
 
-def _summary(broker: str, trade_day: date, fill_count: int, applied: Dict[str, Any]) -> Dict[str, Any]:
+def segment_counts(fills: Sequence[Fill]) -> Dict[str, Dict[str, int]]:
+    """Executed fills per segment, and the ones not synced because they are not NSE."""
+    fetched: Dict[str, int] = {}
+    for fill in fills:
+        fetched[fill.segment] = fetched.get(fill.segment, 0) + 1
+    skipped = {segment: count for segment, count in fetched.items() if segment not in KEEP_SEGMENTS}
+    return {"fetched_by_segment": dict(sorted(fetched.items())), "skipped_by_segment": dict(sorted(skipped.items()))}
+
+
+def _summary(
+    broker: str,
+    trade_day: date,
+    fill_count: int,
+    applied: Dict[str, Any],
+    segments: Optional[Dict[str, Dict[str, int]]] = None,
+) -> Dict[str, Any]:
     label = "Dhan" if broker == "dhan" else "Upstox"
     inserted = int(applied["inserted"])
     updated = int(applied["updated"])
     skipped = int(applied["skipped"])
+    segments = segments or {"fetched_by_segment": {}, "skipped_by_segment": {}}
+    skipped_segments = segments["skipped_by_segment"]
+    skipped_mcx = int(skipped_segments.get(SEG_MCX, 0))
     if fill_count <= 0:
-        message = f"No stock or index futures on {trade_day.isoformat()} for {label}."
+        message = f"No NSE trades on {trade_day.isoformat()} for {label}."
     elif inserted == 0 and updated == 0:
         message = (
-            f"No new futures trades from {label} on {trade_day.isoformat()}. "
+            f"No new NSE trades from {label} on {trade_day.isoformat()}. "
             f"{skipped} already in the trade log."
         )
     else:
-        message = f"Synced {inserted} futures trade(s) from {label} for {trade_day.isoformat()}."
+        message = f"Synced {inserted} NSE trade(s) from {label} for {trade_day.isoformat()}."
         if updated:
             message += f" {updated} broker trade(s) updated to the chronological entry."
         if skipped:
             message += f" {skipped} already in the trade log."
+    if skipped_mcx:
+        message += f" Skipped {skipped_mcx} MCX fill(s)."
+    other_skipped = sum(count for segment, count in skipped_segments.items() if segment != SEG_MCX)
+    if other_skipped:
+        message += f" Skipped {other_skipped} non-NSE fill(s)."
     return {
         "ok": True,
         "broker": broker,
         "date": trade_day.isoformat(),
-        "futures_fills": fill_count,
+        "nse_fills": fill_count,
         "inserted": inserted,
         "updated": updated,
         "skipped": skipped,
+        "duplicates": skipped,
+        "skipped_mcx": skipped_mcx,
+        "fetched_by_segment": segments["fetched_by_segment"],
+        "skipped_by_segment": skipped_segments,
         "open_trades": int(applied["open_trades"]),
         "closed_trades": int(applied["closed_trades"]),
         "message": message.strip(),
@@ -808,17 +1130,40 @@ def _fetch_upstox(trade_day: date) -> List[Fill]:
             raise TradeLogBrokerSyncError(
                 _upstox_message(response if isinstance(response, dict) else {"message": err or "Upstox order book failed"})
             )
-        fills = [row_to_fill(row, trade_day) for row in list(trade_rows) + list(order_rows)]
+        fills = [row_to_any_fill(row, trade_day) for row in list(trade_rows) + list(order_rows)]
         return [fill for fill in fills if fill]
+    raw_rows: List[Dict[str, Any]] = []
+    failure: Any = None
+    any_ok = False
+    # Past days: NSE cash (EQ) and F&O (FO) statements. COM (MCX) and CD are not requested.
+    for segment in ("EQ", "FO"):
+        rows, ok, response = _upstox_history(ux, trade_day, segment)
+        raw_rows.extend(rows)
+        any_ok = any_ok or ok
+        if not ok:
+            failure = response
+    if not any_ok:
+        raise TradeLogBrokerSyncError(_upstox_message(failure))
+    fills = []
+    for row in raw_rows:
+        fill = row_to_any_fill(row, trade_day)
+        if fill:
+            fills.append(fill)
+    return fills
+
+
+def _upstox_history(ux, trade_day: date, segment: str) -> tuple:
+    """(rows, first page ok, last response) for one historical-trades segment."""
     page = 1
     total_pages = 1
-    raw_rows: List[Dict[str, Any]] = []
+    rows: List[Dict[str, Any]] = []
+    response: Any = None
     while page <= total_pages and page <= 40:
         response = ux.make_api_request(
             url="https://api.upstox.com/v2/charges/historical-trades",
             method="GET",
             params={
-                "segment": "FO",
+                "segment": segment,
                 "start_date": trade_day.isoformat(),
                 "end_date": trade_day.isoformat(),
                 "page_number": page,
@@ -827,12 +1172,19 @@ def _fetch_upstox(trade_day: date) -> List[Fill]:
             timeout=20,
         )
         if not isinstance(response, dict) or response.get("status") != "success":
-            if page == 1 and not raw_rows:
-                raise TradeLogBrokerSyncError(_upstox_message(response))
+            if page == 1:
+                logger.info("trade_log broker sync: upstox historical-trades %s failed", segment)
+                return rows, False, response
             break
         data = response.get("data") or []
         if isinstance(data, list):
-            raw_rows.extend(item for item in data if isinstance(item, dict))
+            for item in data:
+                if not isinstance(item, dict):
+                    continue
+                row = dict(item)
+                # The statement was requested for this segment; the row still names its exchange.
+                row.setdefault("segment", segment)
+                rows.append(row)
         meta = response.get("metadata") if isinstance(response.get("metadata"), dict) else {}
         page_meta = meta.get("page") if isinstance(meta.get("page"), dict) else {}
         try:
@@ -840,12 +1192,7 @@ def _fetch_upstox(trade_day: date) -> List[Fill]:
         except (TypeError, ValueError):
             total_pages = 1
         page += 1
-    fills = []
-    for row in raw_rows:
-        fill = row_to_fill(row, trade_day, segment_hint="FO")
-        if fill:
-            fills.append(fill)
-    return fills
+    return rows, True, response
 
 
 def _dhan_browser_login_url() -> Optional[str]:
@@ -901,7 +1248,7 @@ def dhan_rows_for_day(
 
 
 def _fetch_dhan(trade_day: date) -> List[Fill]:
-    """Stock and index futures via get_valid_token(). Auth failures retry once inside DhanClient."""
+    """Every executed fill (all segments) via get_valid_token(). Auth failures retry once inside DhanClient."""
     from backend.dhan.auth import DhanAuthError
     from backend.dhan.client import DhanApiError, DhanClient
 
@@ -933,7 +1280,7 @@ def _fetch_dhan(trade_day: date) -> List[Fill]:
     for row in rows or []:
         if not isinstance(row, dict):
             continue
-        fill = row_to_fill(row, trade_day)
+        fill = row_to_any_fill(row, trade_day)
         if fill:
             fills.append(fill)
     return fills
@@ -955,10 +1302,13 @@ def _load_existing(db, trade_day: date) -> List[Dict[str, Any]]:
 
 
 def _master_symbol(db, symbol: str) -> str:
+    """arbitrage_master spelling of a futures underlying (BAJAJAUTO → BAJAJ-AUTO). A miss keeps ``symbol``."""
     try:
         from backend.services.trade_log_journal import lookup_master
 
-        master = lookup_master(db, symbol)
+        # Savepoint: a failed lookup must not abort the sync transaction.
+        with db.begin_nested():
+            master = lookup_master(db, symbol)
     except Exception:
         logger.info("trade_log broker sync: master lookup skipped for %s", symbol)
         return symbol
@@ -967,7 +1317,20 @@ def _master_symbol(db, symbol: str) -> str:
     return symbol
 
 
-def _sync_db(trade_day: date, broker: str, plans: Sequence[PlannedTrade], fill_count: int) -> Dict[str, Any]:
+def _stored_symbol(db, plan_kind: str, symbol: str) -> str:
+    # Cash and option symbols are stored as the broker names them; only futures use the master spelling.
+    if plan_kind == "FUT":
+        return _master_symbol(db, symbol)
+    return symbol
+
+
+def _sync_db(
+    trade_day: date,
+    broker: str,
+    plans: Sequence[PlannedTrade],
+    fill_count: int,
+    segments: Optional[Dict[str, Dict[str, int]]] = None,
+) -> Dict[str, Any]:
     from backend.database import SessionLocal
     from backend.services.rule27_trade_log import ensure_trade_log_table, update_trade_fields, upsert_trade
     from backend.services.trade_log_journal import refresh_session_log
@@ -979,24 +1342,26 @@ def _sync_db(trade_day: date, broker: str, plans: Sequence[PlannedTrade], fill_c
 
         def insert_fn(payload: Dict[str, Any]) -> None:
             stored = dict(payload)
-            stored["symbol"] = _master_symbol(db, str(stored.get("symbol") or ""))
+            stored["symbol"] = _stored_symbol(
+                db, str(stored.get("instrument_kind") or "FUT"), str(stored.get("symbol") or "")
+            )
             upsert_trade(db, stored)
 
         def update_fn(row: Dict[str, Any], plan: PlannedTrade) -> None:
-            label = "Dhan" if broker == "dhan" else "Upstox"
+            fields = trade_payload(plan, trade_day, broker)
             update_trade_fields(
                 db,
                 int(row["id"]),
                 {
-                    "symbol": _master_symbol(db, plan.underlying),
-                    "contract": plan.symbol_raw,
+                    "symbol": _stored_symbol(db, plan.kind, plan.log_symbol),
+                    "contract": fields["contract"],
                     "direction": plan.direction,
                     "qty": plan.qty,
                     "entry_time": plan.entry_time,
                     "entry_price": plan.entry_price,
-                    "exit_time": None if plan.open_trade else plan.exit_time,
-                    "exit_price": None if plan.open_trade else plan.exit_price,
-                    "notes": f"Synced from {label}",
+                    "exit_time": fields["exit_time"],
+                    "exit_price": fields["exit_price"],
+                    "notes": fields["notes"],
                 },
             )
 
@@ -1005,15 +1370,16 @@ def _sync_db(trade_day: date, broker: str, plans: Sequence[PlannedTrade], fill_c
             refresh_session_log(db, trade_day.isoformat(), None, f"broker_{broker}")
         db.commit()
         logger.info(
-            "trade_log broker sync %s %s fills=%s inserted=%s updated=%s skipped=%s",
+            "trade_log broker sync %s %s fills=%s inserted=%s updated=%s skipped=%s segments=%s",
             broker,
             trade_day.isoformat(),
             fill_count,
             applied["inserted"],
             applied["updated"],
             applied["skipped"],
+            (segments or {}).get("fetched_by_segment"),
         )
-        return _summary(broker, trade_day, fill_count, applied)
+        return _summary(broker, trade_day, fill_count, applied, segments)
     except TradeLogBrokerSyncError:
         db.rollback()
         raise
@@ -1033,7 +1399,7 @@ def sync_from_broker(
     insert_fn: Optional[Callable[[Dict[str, Any]], None]] = None,
     update_fn: Optional[Callable[[Dict[str, Any], PlannedTrade], None]] = None,
 ) -> Dict[str, Any]:
-    """Fetch one IST day's futures and insert trade_log rows.
+    """Fetch one IST day's NSE trades (read-only broker calls) and insert trade_log rows.
 
     Pass ``fills`` to skip the broker call. Pass ``insert_fn`` to skip the database.
     """
@@ -1044,9 +1410,11 @@ def sync_from_broker(
     else:
         loaded = list(fills)
     loaded = _unique_fills(loaded)
-    plans = plans_from_fills(loaded)
+    segments = segment_counts(loaded)
+    kept = [fill for fill in loaded if fill.segment in KEEP_SEGMENTS]
+    plans = plans_from_fills(kept)
     if insert_fn is None and existing is None:
-        return _sync_db(day, name, plans, len(loaded))
+        return _sync_db(day, name, plans, len(kept), segments)
     applied = apply_plans(
         plans,
         list(existing or []),
@@ -1055,4 +1423,4 @@ def sync_from_broker(
         insert_fn or (lambda _payload: None),
         update_fn,
     )
-    return _summary(name, day, len(loaded), applied)
+    return _summary(name, day, len(kept), applied, segments)
