@@ -35,6 +35,46 @@ body.mlo-page .right-panel {
 
 .mlo-adj-banner[hidden] { display: none; }
 
+.mlo-safe-exit-banner {
+    font-size: 1.05rem;
+    text-align: left;
+}
+
+.mlo-safe-exit-banner > div + div { margin-top: 6px; }
+
+.mlo-safe-card { width: min(640px, 100%); }
+
+.mlo-safe-check {
+    display: flex;
+    align-items: flex-start;
+    gap: 10px;
+    margin: 8px 0;
+    line-height: 1.4;
+}
+
+.mlo-safe-pill {
+    flex: 0 0 auto;
+    font-family: "IBM Plex Mono", ui-monospace, monospace;
+    font-size: 0.72rem;
+    letter-spacing: 0.04em;
+    border-radius: 999px;
+    padding: 2px 8px;
+    border: 1px solid currentColor;
+}
+
+.mlo-safe-check.is-ok .mlo-safe-pill { color: #3dba7a; }
+.mlo-safe-check.is-bad .mlo-safe-pill { color: #e06b6b; }
+
+.mlo-safe-legs td,
+.mlo-safe-legs th { white-space: nowrap; }
+
+.mlo-safe-note { margin-top: 10px; }
+
+.mlo-row-vix {
+    font-family: "IBM Plex Mono", ui-monospace, monospace;
+    white-space: nowrap;
+}
+
 .mlo-ratio-ok {
     color: #fff;
     font-weight: 400;

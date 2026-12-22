@@ -70,6 +70,12 @@ TRADE_TYPES = ("STRADDLE", "SHORT_STRANGLE", "IRON_FLY", "IRON_CONDOR", "LADDER"
 ACCEPTED_TRADE_TYPES = TRADE_TYPES + ("UNCLASSIFIED",)
 # Types whose legs may sit on different expiries. The header expiry is derived from the legs.
 MULTI_EXPIRY_TRADE_TYPES = ("CALENDAR",)
+# multi_leg_trades.strategy_tag: a named recipe on top of trade_type. Set only by
+# its own create endpoint; Edit never changes it.
+SAFE_CALENDAR_TAG = "SAFE_CALENDAR"
+STRATEGY_TAGS = (SAFE_CALENDAR_TAG,)
+INDIA_VIX_KEY = "NSE_INDEX|India VIX"
+VIX_SPOT_NAME = "INDIA_VIX"
 _TRADE_TYPE_ERROR = (
     "trade_type must be STRADDLE, SHORT_STRANGLE, IRON_FLY, IRON_CONDOR, LADDER, or CALENDAR"
 )
@@ -185,6 +191,18 @@ def uses_ltp_ratio(trade_type: Any) -> bool:
 
 def is_multi_expiry_type(trade_type: Any) -> bool:
     return _normalize_trade_type(trade_type) in MULTI_EXPIRY_TRADE_TYPES
+
+
+def strategy_tag_of(trade: Dict[str, Any]) -> Optional[str]:
+    token = str((trade or {}).get("strategy_tag") or "").strip().upper()
+    return token if token in STRATEGY_TAGS else None
+
+
+def is_safe_calendar(trade: Dict[str, Any]) -> bool:
+    return (
+        strategy_tag_of(trade) == SAFE_CALENDAR_TAG
+        and _normalize_trade_type((trade or {}).get("trade_type")) == "CALENDAR"
+    )
 
 
 def leg_expired(leg: Dict[str, Any], today: Optional[date] = None) -> bool:
@@ -1551,6 +1569,7 @@ def underlying_spot_ltps(instruments: Iterable[str]) -> Dict[str, Optional[float
         "NIFTY": UpstoxService.NIFTY50_KEY,
         "BANKNIFTY": UpstoxService.BANKNIFTY_KEY,
         "SENSEX": "BSE_INDEX|SENSEX",
+        VIX_SPOT_NAME: INDIA_VIX_KEY,
     }
     wanted: List[str] = []
     crypto_wanted: List[str] = []
@@ -1600,6 +1619,9 @@ def annotate_adjustment_alerts(
         name = str(trade.get("instrument") or "").strip().upper()
         if name and name not in need:
             need.append(name)
+        # Safe Calendar shows live India VIX; it rides the same spot quote batch.
+        if is_safe_calendar(trade) and VIX_SPOT_NAME not in need:
+            need.append(VIX_SPOT_NAME)
     fetched = spots
     if fetched is None and need:
         try:
@@ -1628,6 +1650,9 @@ def annotate_adjustment_alerts(
         trade["ltp_ratio_pe_leg_id"] = str(pe_leg["id"]) if pe_leg and pe_leg.get("id") else None
         if ratio_trade:
             raw_adj = bool(active and straddle_adjustment_due(legs))
+        elif is_safe_calendar(trade):
+            # Green zone is hidden for Safe Calendar; its exit alerts come from VIX and expiry.
+            raw_adj = False
         else:
             raw_adj = bool(
                 active
@@ -1683,6 +1708,13 @@ def annotate_adjustment_alerts(
             if show_exit
             else ""
         )
+    if any(is_safe_calendar(t) for t in trades or []):
+        try:
+            from backend.services.multi_leg_safe_calendar import annotate as annotate_safe_calendar
+
+            annotate_safe_calendar(trades, _as_float(fetched.get(VIX_SPOT_NAME)), clock)
+        except Exception:
+            logger.info("safe calendar annotate failed", exc_info=True)
     if persist and trigger_updates:
         _persist_alert_first_triggers(trigger_updates)
     return trades
@@ -1898,6 +1930,9 @@ def _ensure_trade_numbers(conn) -> None:
         "ALTER TABLE multi_leg_trades ADD COLUMN IF NOT EXISTS "
         "exit_adj_alert_first_triggered_at TIMESTAMPTZ"
     ))
+    conn.execute(text(
+        "ALTER TABLE multi_leg_trades ADD COLUMN IF NOT EXISTS strategy_tag TEXT"
+    ))
 
 
 def ensure_multi_leg_tables() -> None:
@@ -2023,9 +2058,11 @@ def _normalize_leg_input(
         if exit_px is not None and exit_px < 0:
             raise MultiLegValidationError("exit_price must be >= 0")
     client_lot = _as_int(raw.get("lot_size"))
+    contract_lot: Optional[int] = None
     try:
         resolved = resolve_option_contract(instrument, strike, right, leg_exp)
         lot = int(resolved["lot_size"])
+        contract_lot = lot
         key = resolved["instrument_key"]
         listed = resolved.get("expiry")
         if isinstance(listed, date) and not isinstance(listed, datetime):
@@ -2035,6 +2072,20 @@ def _normalize_leg_input(
         key = str(raw.get("instrument_key") or "").strip() or None
         if not lot or lot <= 0 or not key:
             raise
+    # Calendar legs can hold several lots (Safe Calendar buys 4 PE lots).
+    # lot_size stays in contract units, so it must be a whole number of lots.
+    if (
+        contract_lot
+        and _normalize_trade_type(trade_type) == "CALENDAR"
+        and not is_crypto_instrument(instrument)
+        and client_lot
+        and client_lot > 0
+    ):
+        if client_lot % contract_lot:
+            raise MultiLegValidationError(
+                f"leg size {client_lot} is not a whole number of lots ({contract_lot} per lot)"
+            )
+        lot = client_lot
     # Ladder + crypto: keep the client size (ladder = filled units across N lots;
     # crypto = Delta lots). Other equity/index types use the master contract lot.
     if (preserve_lot or is_crypto_instrument(instrument)) and client_lot and client_lot > 0:
@@ -2125,7 +2176,7 @@ def _load_trade_rows(db, trade_id: Optional[str] = None, where_sql: str = "", pa
                    t.trade_no, t.max_profit, t.green_zone_ce, t.green_zone_pe,
                    t.adj_alert_first_date, t.exit_adj_alert_first_date,
                    t.adj_alert_first_triggered_at, t.exit_adj_alert_first_triggered_at,
-                   t.created_at, t.updated_at,
+                   t.strategy_tag, t.created_at, t.updated_at,
                    l.id AS leg_id, l.qualifier, l.side, l.option_type, l.strike_price, l.leg_expiry_date,
                    l.entry_price, l.entry_time, l.exit_price, l.exit_time, l.ltp, l.delta,
                    l.lot_size, l.instrument_key, l.leg_pnl, l.upstox_order_id, l.sort_order
@@ -2271,6 +2322,13 @@ def _public_trade(header: Dict[str, Any], legs: Sequence[Dict[str, Any]]) -> Dic
         out["expiries"] = [d.isoformat() for d in calendar["expiries"]]
         out["open_expiries"] = [d.isoformat() for d in calendar["open_expiries"]]
         out["expired_open_legs"] = calendar["expired_open_legs"]
+    tag = strategy_tag_of(header)
+    if tag:
+        out["strategy_tag"] = tag
+    if is_safe_calendar(out):
+        from backend.services.multi_leg_safe_calendar import trade_expiries
+
+        out["safe_calendar"] = trade_expiries(public_legs)
     return out
 
 
@@ -2354,6 +2412,13 @@ def create_trade(body: Dict[str, Any]) -> Dict[str, Any]:
     if header["trade_type"] == "LADDER":
         legs = _drop_blank_ladder_exits(finalize_ladder_legs(legs))
     header["expiry_date"] = _calendar_header_expiry(header["trade_type"], legs, header["expiry_date"])
+    strategy_tag = None
+    if str(body.get("strategy_tag") or "").strip():
+        strategy_tag = strategy_tag_of(body)
+        if strategy_tag is None:
+            raise MultiLegValidationError("strategy_tag must be " + ", ".join(STRATEGY_TAGS))
+        if strategy_tag == SAFE_CALENDAR_TAG and header["trade_type"] != "CALENDAR":
+            raise MultiLegValidationError("SAFE_CALENDAR is only valid on a CALENDAR trade")
     status = status_after_save(closing=False, legs=legs)
     trade_id = str(uuid.uuid4())
     total = trade_pnl(l.get("leg_pnl") for l in legs)
@@ -2368,10 +2433,12 @@ def create_trade(body: Dict[str, Any]) -> Dict[str, Any]:
                 """
                 INSERT INTO multi_leg_trades (
                     id, trade_type, instrument, spot_price_entry, entry_date, expiry_date,
-                    status, total_pnl, trade_no, max_profit, green_zone_ce, green_zone_pe
+                    status, total_pnl, trade_no, max_profit, green_zone_ce, green_zone_pe,
+                    strategy_tag
                 ) VALUES (
                     CAST(:id AS uuid), :trade_type, :instrument, :spot, :entry_date, :expiry_date,
-                    :status, :pnl, :trade_no, :max_profit, :green_zone_ce, :green_zone_pe
+                    :status, :pnl, :trade_no, :max_profit, :green_zone_ce, :green_zone_pe,
+                    :strategy_tag
                 )
                 """
             ),
@@ -2388,6 +2455,7 @@ def create_trade(body: Dict[str, Any]) -> Dict[str, Any]:
                 "max_profit": max_profit,
                 "green_zone_ce": green_ce,
                 "green_zone_pe": green_pe,
+                "strategy_tag": strategy_tag,
             },
         )
         for i, leg in enumerate(legs):

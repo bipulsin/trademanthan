@@ -274,6 +274,20 @@
     return String(raw || "").toUpperCase().replace(/[\s-]/g, "_") === "CALENDAR";
   }
 
+  /** Calendar created by the Safe Calendar-NIFTY button (strategy_tag SAFE_CALENDAR). */
+  function isSafeCalendar(t) {
+    return !!t && String(t.strategy_tag || "").toUpperCase() === "SAFE_CALENDAR" && isCalendarType(t);
+  }
+
+  function tradeTypeText(t) {
+    return isSafeCalendar(t) ? "Safe Calendar" : typeLabel(t && t.trade_type);
+  }
+
+  function safeVixText(t) {
+    var vix = t && t.safe_calendar && t.safe_calendar.vix;
+    return (vix && vix.text) || "VIX —";
+  }
+
   /** "27 Jan", plus "'27" when it is not the current IST year. */
   function shortExpiry(iso) {
     var day = String(iso || "").slice(0, 10);
@@ -284,6 +298,11 @@
 
   /** Calendar header expiry: every leg expiry, e.g. "27 Jan / 24 Feb". Other types keep expiry_date. */
   function tradeExpiryText(t) {
+    if (isSafeCalendar(t) && t.safe_calendar && t.safe_calendar.expiry_text) {
+      var safe = t.safe_calendar.expiry_text;
+      if (Number(t.expired_open_legs) > 0) safe += " · " + t.expired_open_legs + " expired";
+      return safe;
+    }
     if (isCalendarType(t) && t.expiries && t.expiries.length) {
       var text = t.expiries.map(shortExpiry).join(" / ");
       if (Number(t.expired_open_legs) > 0) text += " · " + t.expired_open_legs + " expired";
@@ -1438,12 +1457,13 @@
     $("mloEntryDate").value = (trade && trade.entry_date) || todayISO();
     $("mloExpiry").value = (trade && trade.expiry_date) || "";
     var showHeaderExtras = nextMode !== "exit";
+    var showGreen = showHeaderExtras && !isSafeCalendar(trade);
     $("mloMaxProfitField").hidden = !showHeaderExtras;
     $("mloMaxProfit").value = showHeaderExtras && trade && trade.max_profit != null ? trade.max_profit : "";
-    $("mloGreenCeField").hidden = !showHeaderExtras;
-    $("mloGreenPeField").hidden = !showHeaderExtras;
-    $("mloGreenCe").value = showHeaderExtras && trade && trade.green_zone_ce != null ? trade.green_zone_ce : "";
-    $("mloGreenPe").value = showHeaderExtras && trade && trade.green_zone_pe != null ? trade.green_zone_pe : "";
+    $("mloGreenCeField").hidden = !showGreen;
+    $("mloGreenPeField").hidden = !showGreen;
+    $("mloGreenCe").value = showGreen && trade && trade.green_zone_ce != null ? trade.green_zone_ce : "";
+    $("mloGreenPe").value = showGreen && trade && trade.green_zone_pe != null ? trade.green_zone_pe : "";
     $("mloLegs").innerHTML = "";
     showFormError("");
     var legs = (trade && trade.legs) || [];
@@ -1486,7 +1506,7 @@
   function tradeChoiceLabel(t) {
     var num = t.trade_no != null ? String(t.trade_no) : "—";
     var label = num + " · " + t.instrument + " · " + tradeChoiceExpiry(t);
-    return isCalendarType(t) ? label + " · Calendar" : label;
+    return isCalendarType(t) ? label + " · " + tradeTypeText(t) : label;
   }
 
   function rowField(label, value, extraClass, fieldClass) {
@@ -1653,6 +1673,7 @@
       var open = !!expandedTrades[t.id];
       var inst = t.instrument;
       var calendar = isCalendarType(t);
+      var safe = isSafeCalendar(t);
       var legs = (t.legs || []).map(function (leg) {
         if (isLadderType(t.trade_type)) return ladderReportLeg(leg, inst, t);
         if (isRatioTrade(t) && legIsExited(leg)) {
@@ -1706,15 +1727,17 @@
           '<span class="mlo-row-hold">' +
             rowField("Trade No", t.trade_no == null ? "—" : t.trade_no, "", "mlo-row-no") +
           "</span>" +
-          rowField("Instrument and Type", t.instrument + " · " + typeLabel(t.trade_type), "", "mlo-row-identity") +
+          rowField("Instrument and Type", t.instrument + " · " + tradeTypeText(t), "", "mlo-row-identity") +
           '<span class="mlo-row-meta">' +
             rowField(calendar ? "Expiries" : "Expiry date", tradeExpiryText(t), "", "mlo-row-expiry") +
             rowField("DTE", t.dte == null ? "—" : t.dte, "", "mlo-row-dte") +
             ratioField +
           "</span>" +
           '<span class="mlo-row-hold">' +
-            rowField("Future LTP", futureLtpText(t.future_ltp), "", "mlo-row-future") +
-            rowField("Green zone", greenZoneText(t), "mlo-row-zone", "mlo-row-green") +
+            (safe
+              ? rowField("India VIX", safeVixText(t), "mlo-row-vix", "mlo-row-future")
+              : rowField("Future LTP", futureLtpText(t.future_ltp), "", "mlo-row-future") +
+                rowField("Green zone", greenZoneText(t), "mlo-row-zone", "mlo-row-green")) +
           "</span>" +
           rowField("P&L", money(t.total_pnl, inst), pnlClass(t.total_pnl), "mlo-row-pnl") +
           '<span class="mlo-row-actions">' +
@@ -1792,7 +1815,7 @@
         '<td><span class="mlo-report-id"><button type="button" class="mlo-btn mlo-expand" data-idx="' + idx + '" aria-expanded="false">' +
         '<i class="fas fa-chevron-down mlo-report-chevron" aria-hidden="true"></i>' +
         esc(t.instrument) + "</button> " +
-        '<span class="mlo-meta">' + esc(typeLabel(t.trade_type)) + "</span></span>" +
+        '<span class="mlo-meta">' + esc(tradeTypeText(t)) + "</span></span>" +
         '<span class="mlo-report-sub">' + esc(tradeExpiryText(t)) + whenHtml + "</span></td>" +
         '<td data-label="Contract expiry">' + esc(calendar ? tradeExpiryText(t) : t.expiry_date) + "</td>" +
         '<td data-label="Entry date">' + esc(entryLabel) + "</td>" +
@@ -2276,6 +2299,113 @@
     }
   }
 
+  var safePlan = null;
+  var safeBusy = false;
+
+  function fmtPlain(n, digits) {
+    if (n == null || n === "" || Number.isNaN(Number(n))) return "—";
+    return new Intl.NumberFormat("en-IN", { maximumFractionDigits: digits == null ? 2 : digits }).format(Number(n));
+  }
+
+  function safeCheckRow(title, gate, note) {
+    if (!gate) return "";
+    return '<div class="mlo-safe-check ' + (gate.ok ? "is-ok" : "is-bad") + '">' +
+      '<span class="mlo-safe-pill">' + (gate.ok ? "PASS" : "FAIL") + "</span>" +
+      "<div><strong>" + esc(title) + "</strong> " + esc(gate.message || "") +
+      (note ? '<div class="mlo-meta">' + esc(note) + "</div>" : "") + "</div></div>";
+  }
+
+  function renderSafePlan(plan, errorText) {
+    safePlan = plan || null;
+    var body = $("mloSafeBody");
+    var err = $("mloSafeErr");
+    if (!plan) {
+      body.innerHTML = "";
+    } else {
+      var asOf = plan.as_of ? exitClockText(plan.as_of) : "";
+      var head = '<p class="mlo-meta">NIFTY spot <strong>' + esc(fmtPlain(plan.spot)) + "</strong>" +
+        " · ATM " + esc(fmtPlain(plan.atm, 0)) +
+        (asOf ? " · " + esc(asOf) + " IST" : "") +
+        " · " + (plan.market_open ? "Market open" : "Market closed (last traded prices)") + "</p>";
+      var cfg = plan.config || {};
+      var checks = safeCheckRow("VIX", plan.vix) +
+        safeCheckRow("Premium", plan.premium, cfg.premium_unit_note) +
+        (plan.premium ? "" : '<div class="mlo-safe-check is-bad"><span class="mlo-safe-pill">FAIL</span><div><strong>Premium</strong> not computed.</div></div>');
+      var rows = (plan.legs || []).map(function (leg) {
+        var lots = leg.lots + (leg.qty ? " (" + leg.qty + ")" : "");
+        return "<tr><td>" + esc(leg.leg) + "</td><td>" + esc(leg.side) + "</td><td>" + esc(lots) + "</td><td>" +
+          esc(leg.option_type) + "</td><td>" + esc(leg.strike) + "</td><td>" + esc(leg.expiry_label || "—") + "</td><td>" +
+          esc(fmtPlain(leg.ltp)) + "</td></tr>";
+      }).join("");
+      var table = rows
+        ? '<div class="mlo-table-wrap so-table-wrap"><table class="mlo-table so-table mlo-safe-legs"><thead><tr>' +
+          "<th>Leg</th><th>Side</th><th>Lots (qty)</th><th>CE/PE</th><th>Strike</th><th>Expiry</th><th>LTP</th></tr></thead><tbody>" +
+          rows + "</tbody></table></div>"
+        : "";
+      var expiries = plan.next_month_expiry || plan.weekly_expiry
+        ? '<p class="mlo-meta">Next month ' + esc((plan.legs || []).filter(function (l) { return l.expiry_kind === "NEXT_MONTH"; }).map(function (l) { return l.expiry_label; })[0] || "—") +
+          " · Next weekly " + esc((plan.legs || []).filter(function (l) { return l.expiry_kind === "NEXT_WEEKLY"; }).map(function (l) { return l.expiry_label; })[0] || "—") + "</p>"
+        : "";
+      body.innerHTML = head + checks + expiries + table +
+        '<p class="mlo-meta mlo-safe-note">Journal entry only. Entry price = current LTP, entry time = now. No broker order is placed.</p>';
+    }
+    var message = errorText || (plan && !plan.can_create ? plan.message : "");
+    err.hidden = !message;
+    err.textContent = message || "";
+    $("mloSafeConfirm").disabled = safeBusy || !(plan && plan.can_create);
+  }
+
+  async function loadSafePlan() {
+    $("mloSafeConfirm").disabled = true;
+    $("mloSafeBody").innerHTML = '<p class="mlo-meta">Checking NIFTY spot, India VIX, and option prices…</p>';
+    $("mloSafeErr").hidden = true;
+    try {
+      renderSafePlan(await api("/safe-calendar/preview"));
+    } catch (e) {
+      renderSafePlan(null, (e && e.message) || "Could not compute the Safe Calendar legs");
+    }
+  }
+
+  function openSafeModal() {
+    safePlan = null;
+    $("mloSafeModal").hidden = false;
+    loadSafePlan();
+  }
+
+  function closeSafeModal() {
+    $("mloSafeModal").hidden = true;
+  }
+
+  async function confirmSafeCalendar() {
+    if (!safePlan || !safePlan.can_create || safeBusy) return;
+    safeBusy = true;
+    $("mloSafeConfirm").disabled = true;
+    try {
+      var data = await api("/safe-calendar", {
+        method: "POST",
+        body: JSON.stringify({ signature: safePlan.signature }),
+      });
+      if (data && data.created) {
+        closeSafeModal();
+        setSyncBanner(data.message || "Created Safe Calendar-NIFTY", false);
+        await loadActive(true);
+      } else {
+        renderSafePlan((data && data.preview) || safePlan, (data && data.message) || "Not created");
+      }
+    } catch (e) {
+      renderSafePlan(safePlan, (e && e.message) || "Not created");
+    } finally {
+      safeBusy = false;
+      $("mloSafeConfirm").disabled = !(safePlan && safePlan.can_create);
+    }
+  }
+
+  $("mloSafeCalendar").addEventListener("click", openSafeModal);
+  $("mloSafeCancel").addEventListener("click", closeSafeModal);
+  $("mloSafeClose").addEventListener("click", closeSafeModal);
+  $("mloSafeRefresh").addEventListener("click", loadSafePlan);
+  $("mloSafeConfirm").addEventListener("click", confirmSafeCalendar);
+
   $("mloSyncCancel").addEventListener("click", closeSyncModal);
   $("mloSyncClose").addEventListener("click", closeSyncModal);
   $("mloSyncForm").addEventListener("submit", function (ev) {
@@ -2480,13 +2610,47 @@
     if (message) window.alert(message);
   }
 
+  var SAFE_EXIT_AUDIO_PREFIX = "mloSafeExit:";
+  var safeExitPlayed = {};
+
+  /** Audio once per trade, condition, and IST day (alert keys end with the date). Survives reloads. */
+  function playSafeExitAudioOnce(key) {
+    if (!key || safeExitPlayed[key]) return;
+    safeExitPlayed[key] = true;
+    var storageKey = SAFE_EXIT_AUDIO_PREFIX + key;
+    try {
+      if (localStorage.getItem(storageKey)) return;
+      var today = todayISO();
+      for (var i = localStorage.length - 1; i >= 0; i--) {
+        var k = localStorage.key(i);
+        if (k && k.indexOf(SAFE_EXIT_AUDIO_PREFIX) === 0 && k.slice(-10) !== today) localStorage.removeItem(k);
+      }
+      localStorage.setItem(storageKey, String(Date.now()));
+    } catch (e) { /* private mode: the in-page latch still dedupes */ }
+    playAlert("adjustment_exit.mp3");
+  }
+
+  function setSafeExitBanner(messages) {
+    var el = $("mloSafeExitBanner");
+    if (!el) return;
+    el.hidden = !messages.length;
+    el.innerHTML = messages.map(function (m) { return "<div>" + esc(m) + "</div>"; }).join("");
+  }
+
   function handleAlerts(trades) {
     var seen = {};
     var straddleAdj = false;
     var niftyAdj = false;
     var niftyExit = false;
+    var safeMessages = [];
     (trades || []).forEach(function (t) {
       if (!t || (t.status && t.status !== "ACTIVE")) return;
+      if (isSafeCalendar(t)) {
+        ((t.safe_calendar && t.safe_calendar.exit_alerts) || []).forEach(function (a) {
+          if (a && a.message) safeMessages.push(a.message);
+          if (a) playSafeExitAudioOnce(a.key);
+        });
+      }
       var id = t.id || ((t.trade_type || "") + ":" + (t.instrument || ""));
       var pairKey = (t.ltp_ratio_ce_leg_id || "") + "+" + (t.ltp_ratio_pe_leg_id || "");
       var adjKey = isRatioTrade(t) ? (id + ":adj:" + pairKey) : (id + ":adj");
@@ -2508,6 +2672,7 @@
       considerAlert(exitKey, !!t.exit_adjustment_alert, "Exit Adjustment", "adjustment_exit.mp3", false, nifty);
     });
     setAdjBanner(straddleAdj);
+    setSafeExitBanner(safeMessages);
     if (niftyAdj) playNiftyAdjAudioIfDue("adjustment", "adjustment.mp3");
     if (niftyExit) playNiftyAdjAudioIfDue("adjustment_exit", "adjustment_exit.mp3");
     Object.keys(alertLatch).forEach(function (key) {

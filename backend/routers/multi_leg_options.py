@@ -32,6 +32,7 @@ from backend.services.multi_leg_options import (
     update_trade,
 )
 from backend.services.multi_leg_broker_sync import sync_multi_leg_from_broker
+from backend.services.multi_leg_safe_calendar import compute_plan, create_safe_calendar
 from backend.services.multi_leg_upstox_sync import (
     assign_orphan,
     dismiss_orphan,
@@ -111,6 +112,11 @@ class SyncBody(BaseModel):
     broker: Optional[str] = None
 
 
+class SafeCalendarBody(BaseModel):
+    # Legs signature from the preview the user confirmed. A different plan is not created.
+    signature: Optional[str] = None
+
+
 def _call(fn, *args, **kwargs):
     try:
         return fn(*args, **kwargs)
@@ -174,6 +180,21 @@ def active(_user: User = Depends(_auth_user)) -> Dict[str, Any]:
     trades = list_active()
     annotate_adjustment_alerts(trades)
     return {"ok": True, "count": len(trades), "trades": trades, **journal_orphan_state()}
+
+
+@router.get("/safe-calendar/preview")
+def safe_calendar_preview(_user: User = Depends(_auth_user)) -> Dict[str, Any]:
+    """Dry run of Safe Calendar-NIFTY: legs, LTPs, VIX and premium checks. Nothing is saved."""
+    return compute_plan()
+
+
+@router.post("/safe-calendar")
+def safe_calendar_create(
+    body: Optional[SafeCalendarBody] = None,
+    _user: User = Depends(_auth_user),
+) -> Dict[str, Any]:
+    """Record a Safe Calendar-NIFTY journal trade when every check passes. No broker order."""
+    return _call(create_safe_calendar, body.signature if body is not None else None)
 
 
 @router.post("/sync/upstox")

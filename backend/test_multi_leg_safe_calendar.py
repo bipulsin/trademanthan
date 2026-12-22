@@ -1,0 +1,646 @@
+"""Safe Calendar-NIFTY: strikes, expiries, VIX/premium gates, create, display, exit alerts."""
+from datetime import date, datetime
+
+import pytest
+
+from backend.services import multi_leg_options as mlo
+from backend.services import multi_leg_safe_calendar as safe
+from backend.services.multi_leg_options import IST, MultiLegValidationError
+
+TRADE_ID = "dddddddd-dddd-dddd-dddd-dddddddddddd"
+MON_21_DEC = IST.localize(datetime(2026, 12, 21, 11, 0))
+LISTED = [
+    date(2026, 12, 22),
+    date(2026, 12, 29),
+    date(2027, 1, 5),
+    date(2027, 1, 12),
+    date(2027, 1, 19),
+    date(2027, 1, 25),
+    date(2027, 2, 23),
+    date(2027, 3, 30),
+]
+MONTHLY = [date(2026, 12, 29), date(2027, 1, 25), date(2027, 2, 23), date(2027, 3, 30)]
+
+
+@pytest.fixture(autouse=True)
+def _no_network(monkeypatch):
+    monkeypatch.setattr(safe, "nse_holidays", lambda year: frozenset({date(2026, 12, 25), date(2027, 1, 26)}))
+    monkeypatch.setattr(safe, "vix_closes_before", lambda today, fetch=None: [])
+    monkeypatch.setattr(mlo, "_upstox", lambda: (_ for _ in ()).throw(AssertionError("no network in tests")))
+
+
+def _master_rows():
+    def ms(day):
+        return int(IST.localize(datetime(day.year, day.month, day.day, 15, 30)).timestamp() * 1000)
+
+    rows = []
+    token = 50000
+    for exp in LISTED:
+        for strike in (25600, 25900, 26000, 26200):
+            for right in ("CE", "PE"):
+                token += 1
+                rows.append({
+                    "instrument_type": right,
+                    "strike_price": strike,
+                    "expiry": ms(exp),
+                    "instrument_key": f"NSE_FO|{token}",
+                    "lot_size": 65,
+                    "segment": "NSE_FO",
+                    "underlying_symbol": "NIFTY",
+                    "weekly": exp not in MONTHLY,
+                })
+    return rows
+
+
+def _key_for(rows, strike, right, exp):
+    from backend.services.stock_option_signals import expiry_date_from_instrument
+
+    for row in rows:
+        if (
+            row["strike_price"] == strike
+            and row["instrument_type"] == right
+            and expiry_date_from_instrument(row) == exp
+            ):
+                return row["instrument_key"]
+    return None
+
+
+def _market(monkeypatch, *, spot=25868.0, vix=15.2, prices=None, rows=None):
+    """Fake quotes: spot/VIX plus per-(strike, right, expiry) LTPs."""
+    rows = rows if rows is not None else _master_rows()
+    monkeypatch.setattr(mlo, "_rows_for_instrument", lambda _sym: rows)
+    default = {
+        (26000, "PE", date(2027, 1, 25)): 450.0,
+        (26000, "CE", date(2027, 1, 25)): 420.0,
+        (25900, "PE", date(2026, 12, 22)): 60.0,
+        (26200, "PE", date(2026, 12, 22)): 340.0,
+        (25600, "PE", date(2026, 12, 22)): 8.5,
+    }
+    if prices:
+        default.update(prices)
+    by_key = {_key_for(rows, s, r, e): px for (s, r, e), px in default.items() if px is not None}
+    calls = []
+
+    def fake_ltps(keys):
+        calls.append(list(keys))
+        out = {}
+        for k in keys:
+            if k == safe.NIFTY_SPOT_KEY:
+                out[k] = spot
+            elif k == safe.INDIA_VIX_KEY:
+                out[k] = vix
+            else:
+                out[k] = by_key.get(k)
+        return out
+
+    monkeypatch.setattr(mlo, "_fetch_ltps", fake_ltps)
+    return calls
+
+
+# ------------------------------------------------------ strikes and expiries
+
+def test_users_example_spot_25868_on_monday_21_dec():
+    atm, legs, problems = safe.plan_legs(25868, date(2026, 12, 21), LISTED, MONTHLY)
+    assert problems == []
+    assert atm == 25900
+    got = [(l["side"], l["lots"], l["option_type"], l["strike"], l["expiry"]) for l in legs]
+    assert got == [
+        ("BUY", 4, "PE", 26000, date(2027, 1, 25)),
+        ("BUY", 1, "CE", 26000, date(2027, 1, 25)),
+        ("SELL", 1, "PE", 25900, date(2026, 12, 22)),
+        ("SELL", 1, "PE", 26200, date(2026, 12, 22)),
+        ("SELL", 1, "PE", 25600, date(2026, 12, 22)),
+    ]
+
+
+def test_click_on_weekly_expiry_day_uses_the_following_weekly():
+    _, legs, _ = safe.plan_legs(25868, date(2026, 12, 22), LISTED, MONTHLY)
+    assert {l["expiry"] for l in legs if l["side"] == "SELL"} == {date(2026, 12, 29)}
+    assert {l["expiry"] for l in legs if l["side"] == "BUY"} == {date(2027, 1, 25)}
+
+
+def test_end_of_month_edges():
+    # Monthly expiry day: weekly skips to the next week, next month is still January.
+    assert safe.next_weekly_expiry(LISTED, date(2026, 12, 29)) == date(2027, 1, 5)
+    assert safe.next_month_expiry(MONTHLY, date(2026, 12, 29)) == date(2027, 1, 25)
+    # After December's monthly has expired the front month is January, so next month rolls to February.
+    assert safe.next_weekly_expiry(LISTED, date(2026, 12, 30)) == date(2027, 1, 5)
+    assert safe.next_month_expiry(MONTHLY, date(2026, 12, 30)) == date(2027, 2, 23)
+    # The week before the monthly, the monthly contract is that week's expiry.
+    assert safe.next_weekly_expiry(LISTED, date(2026, 12, 23)) == date(2026, 12, 29)
+
+
+def test_missing_expiries_are_reported():
+    _, legs, problems = safe.plan_legs(25868, date(2027, 3, 31), LISTED, MONTHLY)
+    assert all(l["expiry"] is None for l in legs)
+    assert len(problems) == 2
+
+
+def test_atm_rounding_at_x50_rounds_up():
+    assert safe.atm_strike(25868) == 25900
+    assert safe.atm_strike(25850) == 25900
+    assert safe.atm_strike(25849.95) == 25800
+    assert safe.atm_strike(25950.0) == 26000
+    _, legs, _ = safe.plan_legs(25850, date(2026, 12, 21), LISTED, MONTHLY)
+    assert [l["strike"] for l in legs] == [26000, 26000, 25900, 26200, 25600]
+
+
+def test_thresholds_live_in_one_config():
+    cfg = safe.SAFE_CALENDAR_CONFIG
+    assert (cfg["vix_min"], cfg["vix_max"]) == (12.0, 19.0)
+    assert (cfg["premium_min"], cfg["premium_max"]) == (800.0, 1200.0)
+    assert [l["lots"] for l in cfg["legs"]] == [4, 1, 1, 1, 1]
+    assert [l["strike_offset"] for l in cfg["legs"]] == [100, 100, 0, 300, -300]
+
+
+# --------------------------------------------------------------------- gates
+
+@pytest.mark.parametrize("vix,ok", [(12.0, True), (19.0, True), (15.5, True), (11.99, False), (19.01, False)])
+def test_vix_gate_boundaries(vix, ok):
+    assert safe.vix_gate(vix)["ok"] is ok
+
+
+def test_vix_gate_messages():
+    assert safe.vix_gate(20.4)["message"] == "India VIX 20.4 is above 19 (allowed 12–19)."
+    assert safe.vix_gate(11.2)["message"] == "India VIX 11.2 is below 12 (allowed 12–19)."
+    missing = safe.vix_gate(None)
+    assert missing["ok"] is False and "unavailable" in missing["message"]
+
+
+def _premium_legs(pe, ce):
+    exp = date(2027, 1, 25)
+    return (
+        {"option_type": "PE", "strike": 26000, "expiry": exp, "ltp": pe},
+        {"option_type": "CE", "strike": 26000, "expiry": exp, "ltp": ce},
+    )
+
+
+@pytest.mark.parametrize("pe,ce,ok", [
+    (400, 400, True),
+    (600, 600, True),
+    (450, 420, True),
+    (400, 399.95, False),
+    (600, 600.05, False),
+])
+def test_premium_gate_boundaries(pe, ce, ok):
+    assert safe.premium_gate(*_premium_legs(pe, ce))["ok"] is ok
+
+
+def test_premium_gate_message_and_units():
+    gate = safe.premium_gate(*_premium_legs(700, 584))
+    assert gate["value"] == 1284
+    assert gate["message"] == "Premium PE 26000 + CE 26000 (25-Jan-27) = 1,284 is above 1,200 (allowed 800–1,200)."
+    assert "option points per unit" in gate["unit_note"]
+    low = safe.premium_gate(*_premium_legs(300, 250))
+    assert "is below 800" in low["message"]
+    missing = safe.premium_gate(*_premium_legs(None, 420))
+    assert missing["ok"] is False and missing["value"] is None
+    assert missing["message"] == "Premium unavailable: no LTP for PE 26000 (25-Jan-27)."
+
+
+# -------------------------------------------------------------- full preview
+
+def test_preview_builds_legs_lots_and_passes(monkeypatch):
+    calls = _market(monkeypatch)
+    plan = safe.compute_plan(MON_21_DEC)
+    assert plan["can_create"] is True, plan["problems"]
+    assert plan["atm"] == 25900
+    assert plan["next_month_expiry"] == "2027-01-25"
+    assert plan["weekly_expiry"] == "2026-12-22"
+    legs = plan["legs"]
+    assert [(l["side"], l["option_type"], l["strike"], l["expiry"], l["lots"], l["qty"]) for l in legs] == [
+        ("BUY", "PE", 26000, "2027-01-25", 4, 260),
+        ("BUY", "CE", 26000, "2027-01-25", 1, 65),
+        ("SELL", "PE", 25900, "2026-12-22", 1, 65),
+        ("SELL", "PE", 26200, "2026-12-22", 1, 65),
+        ("SELL", "PE", 25600, "2026-12-22", 1, 65),
+    ]
+    assert [l["expiry_label"] for l in legs] == ["25-Jan-27"] * 2 + ["22-Dec-26"] * 3
+    assert all(l["instrument_key"].startswith("NSE_FO|") for l in legs)
+    assert plan["premium"]["value"] == 870 and plan["premium"]["ok"]
+    assert plan["vix"]["ok"]
+    # Two quote batches: spot + VIX, then the five option keys together.
+    assert len(calls) == 2 and len(calls[1]) == 5
+
+
+def test_preview_with_both_gates_failing_lists_both(monkeypatch):
+    _market(monkeypatch, vix=20.4, prices={
+        (26000, "PE", date(2027, 1, 25)): 700.0,
+        (26000, "CE", date(2027, 1, 25)): 584.0,
+    })
+    plan = safe.compute_plan(MON_21_DEC)
+    assert plan["can_create"] is False
+    assert plan["message"] == (
+        "Can't create: India VIX 20.4 is above 19 (allowed 12–19). "
+        "Premium PE 26000 + CE 26000 (25-Jan-27) = 1,284 is above 1,200 (allowed 800–1,200)."
+    )
+
+
+def test_preview_missing_spot_vix_and_ltp(monkeypatch):
+    _market(monkeypatch, spot=None)
+    plan = safe.compute_plan(MON_21_DEC)
+    assert plan["can_create"] is False and plan["legs"] == []
+    assert any("NIFTY spot unavailable" in p for p in plan["problems"])
+
+    _market(monkeypatch, vix=None)
+    plan = safe.compute_plan(MON_21_DEC)
+    assert plan["can_create"] is False
+    assert any("India VIX unavailable" in p for p in plan["problems"])
+
+    _market(monkeypatch, prices={(25600, "PE", date(2026, 12, 22)): None})
+    plan = safe.compute_plan(MON_21_DEC)
+    assert plan["can_create"] is False
+    assert "No LTP for SELL PE 25600 (22-Dec-26)." in plan["problems"]
+
+    _market(monkeypatch, rows=[])
+    plan = safe.compute_plan(MON_21_DEC)
+    assert plan["can_create"] is False
+    assert any("instrument master" in p for p in plan["problems"])
+
+
+def test_preview_when_market_is_closed(monkeypatch):
+    _market(monkeypatch)
+    evening = IST.localize(datetime(2026, 12, 21, 18, 0))
+    plan = safe.compute_plan(evening)
+    assert plan["market_open"] is False and plan["can_create"] is False
+    assert plan["legs"] and plan["premium"]["ok"]
+    assert plan["problems"][-1].startswith("NSE market is closed")
+    holiday = IST.localize(datetime(2026, 12, 25, 11, 0))
+    assert safe.compute_plan(holiday)["market_open"] is False
+
+
+# -------------------------------------------------------------------- create
+
+class _Fetch:
+    def __init__(self, row):
+        self._row = row
+
+    def fetchone(self):
+        return self._row
+
+
+class _RecordingDB:
+    def __init__(self):
+        self.statements = []
+
+    def execute(self, stmt, params=None):
+        sql = str(stmt)
+        self.statements.append((sql, dict(params or {})))
+        if "MAX(trade_no)" in sql:
+            return _Fetch((41,))
+        return _Fetch(None)
+
+    def commit(self):
+        return None
+
+    def rollback(self):
+        return None
+
+    def close(self):
+        return None
+
+
+def _bind_db(monkeypatch):
+    db = _RecordingDB()
+    monkeypatch.setattr(mlo, "ensure_multi_leg_tables", lambda: None)
+    monkeypatch.setattr(mlo, "SessionLocal", lambda: db)
+    monkeypatch.setattr(mlo, "get_trade", lambda trade_id: {"id": trade_id, "trade_no": 42})
+    monkeypatch.setattr("backend.services.multi_leg_ws_ltp.sync_subscriptions", lambda **kwargs: None)
+    return db
+
+
+def _params(db, marker):
+    return [params for sql, params in db.statements if marker in sql]
+
+
+def test_create_records_tagged_calendar_with_lot_sizes(monkeypatch):
+    _market(monkeypatch)
+    db = _bind_db(monkeypatch)
+    monkeypatch.setattr(mlo, "ist_today", lambda now=None: date(2026, 12, 21))
+    preview = safe.compute_plan(MON_21_DEC)
+    out = safe.create_safe_calendar(preview["signature"], MON_21_DEC)
+    assert out["created"] is True
+    assert out["message"].startswith("Created Safe Calendar-NIFTY #42")
+    header = _params(db, "INSERT INTO multi_leg_trades")[0]
+    assert header["trade_type"] == "CALENDAR"
+    assert header["strategy_tag"] == "SAFE_CALENDAR"
+    assert header["instrument"] == "NIFTY"
+    assert header["spot"] == 25868.0
+    assert header["expiry_date"] == date(2026, 12, 22)
+    legs = _params(db, "INSERT INTO multi_leg_trade_legs")
+    assert [(l["side"], l["option_type"], l["strike_price"], l["leg_expiry_date"], l["lot_size"]) for l in legs] == [
+        ("BUY", "PE", 26000, date(2027, 1, 25), 260),
+        ("BUY", "CE", 26000, date(2027, 1, 25), 65),
+        ("SELL", "PE", 25900, date(2026, 12, 22), 65),
+        ("SELL", "PE", 26200, date(2026, 12, 22), 65),
+        ("SELL", "PE", 25600, date(2026, 12, 22), 65),
+    ]
+    assert [l["qualifier"] for l in legs] == ["MAIN"] * 5
+    assert [l["entry_price"] for l in legs] == [450.0, 420.0, 60.0, 340.0, 8.5]
+    assert all(l["entry_time"] == MON_21_DEC for l in legs)
+    assert [l["leg_pnl"] for l in legs] == [0.0] * 5
+
+
+def test_create_is_blocked_when_a_gate_fails_or_the_plan_moved(monkeypatch):
+    created = []
+    monkeypatch.setattr(mlo, "create_trade", lambda body: created.append(body) or {"trade_no": 1})
+    _market(monkeypatch, vix=20.4)
+    out = safe.create_safe_calendar(None, MON_21_DEC)
+    assert out["created"] is False
+    assert out["message"].startswith("Not created: India VIX 20.4 is above 19")
+
+    _market(monkeypatch)
+    evening = IST.localize(datetime(2026, 12, 21, 18, 0))
+    assert safe.create_safe_calendar(None, evening)["message"].startswith("Not created: NSE market is closed")
+
+    out = safe.create_safe_calendar("BUY:PE:25900:2027-01-25:4|stale", MON_21_DEC)
+    assert out["created"] is False and "changed since the preview" in out["message"]
+    assert created == []
+
+
+def test_strategy_tag_is_validated(monkeypatch):
+    _bind_db(monkeypatch)
+    monkeypatch.setattr(mlo, "resolve_option_contract", lambda *a: {"lot_size": 65, "instrument_key": "NSE_FO|1"})
+    body = {
+        "trade_type": "STRADDLE",
+        "instrument": "NIFTY",
+        "spot_price_entry": 26000,
+        "strategy_tag": "SAFE_CALENDAR",
+        "legs": [
+            {"qualifier": "MAIN", "side": "SELL", "option_type": "CE", "strike_price": 26000,
+             "entry_price": 100, "entry_time": "2026-12-21T11:00:00+05:30", "leg_expiry_date": "2027-01-25"},
+            {"qualifier": "MAIN", "side": "SELL", "option_type": "PE", "strike_price": 26000,
+             "entry_price": 100, "entry_time": "2026-12-21T11:00:00+05:30", "leg_expiry_date": "2027-01-25"},
+        ],
+    }
+    with pytest.raises(MultiLegValidationError, match="only valid on a CALENDAR"):
+        mlo.create_trade(body)
+    with pytest.raises(MultiLegValidationError, match="strategy_tag must be"):
+        mlo.create_trade({**body, "trade_type": "CALENDAR", "strategy_tag": "OTHER"})
+
+
+def test_calendar_keeps_whole_lot_sizes_and_straddle_is_unchanged(monkeypatch):
+    monkeypatch.setattr(mlo, "resolve_option_contract", lambda *a: {"lot_size": 65, "instrument_key": "NSE_FO|1"})
+    raw = {"qualifier": "MAIN", "side": "BUY", "option_type": "PE", "strike_price": 26000, "entry_price": 450,
+           "entry_time": "2026-12-21T11:00:00+05:30", "leg_expiry_date": "2027-01-25", "lot_size": 260}
+    exp = date(2027, 1, 25)
+    cal = mlo._normalize_leg_input(raw, instrument="NIFTY", header_expiry=exp, trade_type="CALENDAR")
+    assert cal["lot_size"] == 260 and cal["qty"] == 260
+    with pytest.raises(MultiLegValidationError, match="whole number of lots"):
+        mlo._normalize_leg_input({**raw, "lot_size": 100}, instrument="NIFTY", header_expiry=exp, trade_type="CALENDAR")
+    plain = mlo._normalize_leg_input({**raw, "lot_size": None}, instrument="NIFTY", header_expiry=exp, trade_type="CALENDAR")
+    assert plain["lot_size"] == 65
+    straddle = mlo._normalize_leg_input(raw, instrument="NIFTY", header_expiry=exp, trade_type="STRADDLE")
+    assert straddle["lot_size"] == 65
+
+
+# ------------------------------------------------------------------- display
+
+def _header(**extra):
+    row = {
+        "trade_id": TRADE_ID,
+        "trade_type": "CALENDAR",
+        "instrument": "NIFTY",
+        "spot_price_entry": 25868,
+        "entry_date": date(2026, 12, 21),
+        "expiry_date": date(2026, 12, 22),
+        "status": "ACTIVE",
+        "trade_no": 123,
+        "strategy_tag": "SAFE_CALENDAR",
+    }
+    row.update(extra)
+    return row
+
+
+def _row(n, side, right, strike, expiry, lot=65, **extra):
+    row = {
+        "leg_id": f"{n:08d}-0000-0000-0000-000000000000",
+        "qualifier": "MAIN",
+        "side": side,
+        "option_type": right,
+        "strike_price": strike,
+        "leg_expiry_date": expiry,
+        "entry_price": 100.0,
+        "entry_time": MON_21_DEC,
+        "exit_price": None,
+        "exit_time": None,
+        "ltp": 100.0,
+        "lot_size": lot,
+    }
+    row.update(extra)
+    return row
+
+
+def _safe_rows():
+    jan, dec = date(2027, 1, 25), date(2026, 12, 22)
+    return [
+        _row(1, "BUY", "PE", 26000, jan, lot=260),
+        _row(2, "BUY", "CE", 26000, jan),
+        _row(3, "SELL", "PE", 25900, dec),
+        _row(4, "SELL", "PE", 26200, dec),
+        _row(5, "SELL", "PE", 25600, dec),
+    ]
+
+
+def _public(monkeypatch, header, rows, today=date(2026, 12, 21)):
+    monkeypatch.setattr(mlo, "ist_today", lambda now=None: today)
+    monkeypatch.setattr(mlo, "_resolve_contract_lot_for_legs", lambda instrument, legs: 65)
+    return mlo._public_trade(header, rows)
+
+
+def test_expiry_column_shows_next_month_then_weekly(monkeypatch):
+    trade = _public(monkeypatch, _header(), _safe_rows())
+    assert trade["strategy_tag"] == "SAFE_CALENDAR"
+    assert trade["safe_calendar"]["expiry_text"] == "25-Jan-27 / 22-Dec-26"
+    assert trade["safe_calendar"]["weekly_expiry"] == "2026-12-22"
+    assert trade["safe_calendar"]["next_month_expiry"] == "2027-01-25"
+    assert trade["legs"][0]["lot_size"] == 260 and trade["legs"][0]["qty"] == 260
+
+
+def test_rolled_weekly_sell_legs_show_the_open_weekly(monkeypatch):
+    rows = _safe_rows()
+    for row in rows[2:]:
+        row.update(exit_price=5.0, exit_time=IST.localize(datetime(2026, 12, 22, 15, 0)))
+    rows.append(_row(6, "SELL", "PE", 25900, date(2026, 12, 29), qualifier="ADJ"))
+    trade = _public(monkeypatch, _header(), rows, today=date(2026, 12, 23))
+    assert trade["safe_calendar"]["expiry_text"] == "25-Jan-27 / 29-Dec-26"
+
+
+def test_plain_calendar_and_other_types_have_no_safe_fields(monkeypatch):
+    calendar = _public(monkeypatch, _header(strategy_tag=None), _safe_rows())
+    assert "strategy_tag" not in calendar and "safe_calendar" not in calendar
+    straddle = _public(monkeypatch, _header(trade_type="STRADDLE", strategy_tag=None), _safe_rows()[2:4])
+    assert "strategy_tag" not in straddle and "safe_calendar" not in straddle
+    # A tag on a trade later edited to another type no longer counts as Safe Calendar.
+    retyped = _public(monkeypatch, _header(trade_type="IRON_FLY"), _safe_rows()[:4])
+    assert "safe_calendar" not in retyped
+
+
+CLOSES = [(date(2026, 12, 16), 16.4), (date(2026, 12, 17), 15.8), (date(2026, 12, 18), 15.1)]
+
+
+def test_vix_history_display_live_and_pre_open():
+    live = safe.vix_series(14.6, CLOSES, session_started=True)
+    assert live["text"] == "VIX 15.8 → 15.1 → 14.6 (today)"
+    assert live["declining"] is True
+    flat = safe.vix_series(15.1, CLOSES, session_started=True)
+    assert flat["declining"] is False
+    pre_open = safe.vix_series(15.1, CLOSES, session_started=False)
+    assert pre_open["text"] == "VIX 16.4 → 15.8 → 15.1 (last close 18-Dec-26)"
+    assert pre_open["declining"] is None
+    assert safe.vix_series(None, [], session_started=True)["text"] == "VIX —"
+
+
+def test_vix_history_is_fetched_once_per_day(monkeypatch):
+    monkeypatch.undo()
+    monkeypatch.setattr(safe, "_VIX_CACHE", {"day": None, "closes": [], "tried_at": 0.0})
+    calls = []
+
+    def fetch(today):
+        calls.append(today)
+        return list(CLOSES)
+
+    day = date(2026, 12, 21)
+    assert safe.vix_closes_before(day, fetch) == CLOSES
+    assert safe.vix_closes_before(day, fetch) == CLOSES
+    assert len(calls) == 1
+    safe.vix_closes_before(date(2026, 12, 22), fetch)
+    assert len(calls) == 2
+
+
+# ---------------------------------------------------------------- exit alerts
+
+def _safe_trade(monkeypatch, **header):
+    trade = _public(monkeypatch, _header(**header), _safe_rows())
+    return trade
+
+
+def test_vix_declining_three_days_fires_exit_alert(monkeypatch):
+    trade = _safe_trade(monkeypatch)
+    series = safe.vix_series(14.6, CLOSES, session_started=True)
+    alerts = safe.exit_alerts(trade, series, IST.localize(datetime(2026, 12, 18, 11, 0)))
+    assert [a["code"] for a in alerts] == ["VIX_DECLINING"]
+    assert alerts[0]["message"].startswith(
+        "Exit Safe Calendar-NIFTY #123: India VIX declining 3 days (15.8 → 15.1 → 14.6)."
+    )
+
+
+def test_day_before_weekly_expiry_fires_exit_alert(monkeypatch):
+    trade = _safe_trade(monkeypatch)
+    flat = safe.vix_series(15.5, CLOSES, session_started=True)
+    alerts = safe.exit_alerts(trade, flat, MON_21_DEC)
+    assert [a["code"] for a in alerts] == ["DAY_BEFORE_WEEKLY"]
+    assert alerts[0]["message"] == (
+        "Exit Safe Calendar-NIFTY #123: last trading day before the weekly expiry 22-Dec-26 of the sell legs."
+    )
+    # Friday is not the day before a Tuesday expiry.
+    assert safe.exit_alerts(trade, flat, IST.localize(datetime(2026, 12, 18, 11, 0))) == []
+    # Expiry day itself does not fire.
+    assert safe.exit_alerts(trade, flat, IST.localize(datetime(2026, 12, 22, 11, 0))) == []
+
+
+def test_day_before_weekly_respects_nse_holidays(monkeypatch):
+    monkeypatch.setattr(safe, "nse_holidays", lambda year: frozenset({date(2026, 12, 21)}))
+    trade = _safe_trade(monkeypatch)
+    flat = safe.vix_series(15.5, CLOSES, session_started=True)
+    friday = IST.localize(datetime(2026, 12, 18, 11, 0))
+    assert [a["code"] for a in safe.exit_alerts(trade, flat, friday)] == ["DAY_BEFORE_WEEKLY"]
+
+
+def test_exit_alerts_only_for_active_trades_in_market_hours(monkeypatch):
+    trade = _safe_trade(monkeypatch)
+    series = safe.vix_series(14.6, CLOSES, session_started=True)
+    assert safe.exit_alerts(trade, series, IST.localize(datetime(2026, 12, 21, 8, 30))) == []
+    assert safe.exit_alerts(trade, series, IST.localize(datetime(2026, 12, 21, 16, 0))) == []
+    closed = _safe_trade(monkeypatch, status="CLOSED")
+    assert safe.exit_alerts(closed, series, MON_21_DEC) == []
+
+
+def test_exit_alert_keys_dedupe_per_trade_condition_and_day(monkeypatch):
+    trade = _safe_trade(monkeypatch)
+    series = safe.vix_series(14.6, CLOSES, session_started=True)
+    morning = safe.exit_alerts(trade, series, IST.localize(datetime(2026, 12, 21, 10, 0)))
+    later = safe.exit_alerts(trade, series, IST.localize(datetime(2026, 12, 21, 14, 0)))
+    assert [a["key"] for a in morning] == [a["key"] for a in later]
+    assert {a["key"] for a in morning} == {
+        f"{TRADE_ID}:VIX_DECLINING:2026-12-21",
+        f"{TRADE_ID}:DAY_BEFORE_WEEKLY:2026-12-21",
+    }
+    next_day = safe.exit_alerts(trade, series, IST.localize(datetime(2026, 12, 22, 10, 0)))
+    assert {a["key"] for a in next_day} == {f"{TRADE_ID}:VIX_DECLINING:2026-12-22"}
+
+
+def test_annotate_adds_vix_and_alerts_and_hides_green_zone_alert(monkeypatch):
+    monkeypatch.setattr(safe, "vix_closes_before", lambda today, fetch=None: list(CLOSES))
+    trade = _safe_trade(monkeypatch)
+    trade.update(green_zone_ce=25000, green_zone_pe=24000)
+    plain = _public(monkeypatch, _header(strategy_tag=None, trade_id="eeeeeeee-eeee-eeee-eeee-eeeeeeeeeeee"), _safe_rows())
+    plain.update(green_zone_ce=25000, green_zone_pe=24000)
+    trades = [trade, plain]
+    now = IST.localize(datetime(2026, 12, 18, 11, 0))
+    mlo.annotate_adjustment_alerts(trades, {"NIFTY": 25868, "INDIA_VIX": 14.6}, now=now, persist=False)
+    assert trade["adjustment_alert"] is False
+    assert trade["safe_calendar"]["vix"]["text"] == "VIX 15.8 → 15.1 → 14.6 (today)"
+    assert trade["safe_exit_alert"] is True
+    assert "India VIX declining 3 days" in trade["safe_exit_message"]
+    # Plain Calendar keeps its green-zone alert and gets no Safe Calendar fields.
+    assert plain["adjustment_alert"] is True
+    assert "safe_calendar" not in plain and "safe_exit_alert" not in plain
+
+
+def test_annotate_requests_vix_in_the_spot_batch_only_for_safe_trades(monkeypatch):
+    asked = []
+    monkeypatch.setattr(mlo, "underlying_spot_ltps", lambda names: asked.append(list(names)) or {})
+    trade = _safe_trade(monkeypatch)
+    mlo.annotate_adjustment_alerts([trade], now=MON_21_DEC, persist=False)
+    assert asked == [["NIFTY", "INDIA_VIX"]]
+    asked.clear()
+    plain = _public(monkeypatch, _header(strategy_tag=None), _safe_rows())
+    mlo.annotate_adjustment_alerts([plain], now=MON_21_DEC, persist=False)
+    assert asked == [["NIFTY"]]
+
+
+def test_ticker_carries_the_safe_exit_alert(monkeypatch):
+    from backend.services import ticker_live
+
+    trade = _safe_trade(monkeypatch)
+    trade["total_pnl"] = 1000.0
+
+    def fake_annotate(trades):
+        for t in trades:
+            t["safe_exit_alert"] = True
+            t["safe_exit_message"] = "Exit Safe Calendar-NIFTY #123: test"
+        return trades
+
+    monkeypatch.setattr(mlo, "list_active", lambda: [trade])
+    monkeypatch.setattr(mlo, "annotate_adjustment_alerts", fake_annotate)
+    rows = ticker_live._multi_leg_trades()
+    assert rows[0]["alerts"] == [{"text": "Exit Safe Calendar-NIFTY #123: test", "sound": "adjustment_exit"}]
+
+
+def test_router_exposes_preview_and_create():
+    from backend.routers.multi_leg_options import router
+
+    paths = {(route.path, tuple(sorted(route.methods))) for route in router.routes}
+    assert ("/multi-leg-options/safe-calendar/preview", ("GET",)) in paths
+    assert ("/multi-leg-options/safe-calendar", ("POST",)) in paths
+
+
+def test_schema_adds_strategy_tag_column():
+    statements = []
+
+    class _Conn:
+        def execute(self, stmt, params=None):
+            statements.append(str(stmt))
+
+            class _R:
+                def mappings(self):
+                    return self
+
+                def all(self):
+                    return []
+
+            return _R()
+
+    mlo._ensure_trade_numbers(_Conn())
+    assert any("ADD COLUMN IF NOT EXISTS strategy_tag TEXT" in s for s in statements)

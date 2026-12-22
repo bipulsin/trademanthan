@@ -679,6 +679,8 @@ def _multi_leg_trades() -> List[Dict[str, Any]]:
                 alerts.append({"text": adj_text, "sound": "adjustment"})
         if trade.get("exit_adjustment_alert") and trade.get("exit_adjustment_message"):
             alerts.append({"text": trade["exit_adjustment_message"], "sound": "adjustment_exit"})
+        if trade.get("safe_exit_alert") and trade.get("safe_exit_message"):
+            alerts.append({"text": trade["safe_exit_message"], "sound": "adjustment_exit"})
         if alerts:
             row["alerts"] = alerts
         out.append(row)

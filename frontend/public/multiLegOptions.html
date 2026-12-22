@@ -17,7 +17,7 @@
     <link rel="stylesheet" href="left-menu.css?v=3.48" />
     <link rel="stylesheet" href="theme.css?v=1.4" />
     <link rel="stylesheet" href="stockOptions.css?v=28" />
-    <link rel="stylesheet" href="multiLegOptions.css?v=22" />
+    <link rel="stylesheet" href="multiLegOptions.css?v=23" />
 </head>
 <body class="stock-options-page theme-page left-menu-web-hamburger stock-options-body mlo-page" data-theme="dark">
     <div class="mobile-title-bar">
@@ -41,6 +41,7 @@
                     <div class="so-header-aside">
                         <div class="mlo-header-actions">
                             <button type="button" class="button-41" id="mloSyncUpstox"><span class="text">Sync frm Broker</span></button>
+                            <button type="button" class="button-41" id="mloSafeCalendar"><span class="text">Safe Calendar-NIFTY</span></button>
                             <button type="button" class="button-41" id="mloNewTrade"><span class="text">+ New Trade</span></button>
                         </div>
                     </div>
@@ -48,6 +49,7 @@
                 <div class="settings-content">
                 <p class="mlo-banner so-note" id="mloBanner" hidden></p>
                 <p class="mlo-adj-banner" id="mloAdjBanner" hidden>Adjustment on Straddle / Short Strangle</p>
+                <div class="mlo-adj-banner mlo-safe-exit-banner" id="mloSafeExitBanner" role="alert" hidden></div>
                 <p class="mlo-sync-banner" id="mloSyncBanner" hidden></p>
                 <nav class="bf-tabs" aria-label="Multi-leg views">
                     <button type="button" class="bf-tab active" data-tab="active">Active</button>
@@ -202,9 +204,24 @@
             </form>
         </div>
     </div>
+    <div class="mlo-modal so-modal" id="mloSafeModal" hidden>
+        <div class="mlo-modal-card so-modal-card mlo-safe-card" role="dialog" aria-modal="true" aria-labelledby="mloSafeTitle">
+            <div class="mlo-modal-head">
+                <h2 id="mloSafeTitle">Safe Calendar-NIFTY</h2>
+                <button type="button" class="mlo-icon-btn" id="mloSafeClose" aria-label="Close">&times;</button>
+            </div>
+            <div id="mloSafeBody"></div>
+            <p class="mlo-err" id="mloSafeErr" hidden></p>
+            <div class="mlo-modal-actions">
+                <button type="button" class="mlo-btn so-modal-btn secondary" id="mloSafeCancel">Cancel</button>
+                <button type="button" class="mlo-btn so-modal-btn secondary" id="mloSafeRefresh">Refresh</button>
+                <button type="button" class="mlo-btn so-modal-btn primary" id="mloSafeConfirm" disabled>Create trade</button>
+            </div>
+        </div>
+    </div>
     <script src="left-menu.js?v=3.92"></script>
     <script src="multiLegPayoff.js?v=6"></script>
     <script src="ladderReportGroups.js?v=1"></script>
-    <script src="multiLegOptions.js?v=30"></script>
+    <script src="multiLegOptions.js?v=31"></script>
 </body>
 </html>
