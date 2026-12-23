@@ -14,7 +14,7 @@
     <link rel="stylesheet" href="settings.css?v=2">
     <link rel="stylesheet" href="left-menu.css?v=3.48">
     <link rel="stylesheet" href="theme.css?v=1.4">
-    <link rel="stylesheet" href="tradelog.css?v=6">
+    <link rel="stylesheet" href="tradelog.css?v=7">
 </head>
 <body class="tradelog-page theme-page left-menu-web-hamburger" data-theme="dark">
     <div class="mobile-title-bar">
@@ -32,8 +32,8 @@
                     <div class="tl-title-section">
                         <h1 class="tl-page-title"><i class="fas fa-book" aria-hidden="true"></i> Kavach Trade Log</h1>
                         <p class="tl-subtitle">
-                            Journal executed futures, or a stock option as <code>RELIANCE 1200 CE</code>.
-                            Futures stay on the current-month future from arbitrage_master.
+                            Journal executed NSE cash, futures, or a stock option as <code>RELIANCE 1200 CE</code>.
+                            Symbols are checked against the instruments master. A bare F&amp;O underlying uses the current-month future.
                             An option uses that future’s expiry, with option lot size. Gross P&amp;L is points × qty.
                         </p>
                     </div>
@@ -59,11 +59,14 @@
                     </section>
 
                     <section class="tl-card" id="tlPaneForm" role="tabpanel" aria-labelledby="tlTabForm" hidden>
-                        <p class="tl-hint">Use the date picker for a past session. Leave qty blank to use 1 lot (futures lot, or the option lot when the symbol is like RELIANCE 1200 CE). Selecting a row on Existing trades opens this tab for edit.</p>
+                        <p class="tl-hint">Use the date picker for a past session. Symbol search uses the instruments master (NSE cash and F&amp;O). Leave qty blank to use 1 lot (cash qty 1, futures lot, or the option lot when the symbol is like RELIANCE 1200 CE). Selecting a row on Existing trades opens this tab for edit.</p>
                         <input type="hidden" id="tlEditId" value="">
                         <div class="tl-form">
                             <label>Session date <input type="date" id="tlDate"></label>
-                            <label>Symbol <input type="text" id="tlSymbol" placeholder="ITC or RELIANCE 1200 CE"></label>
+                            <label class="tl-symbol-wrap">Symbol
+                                <input type="text" id="tlSymbol" placeholder="ITC, IRFC, or RELIANCE 1200 CE" autocomplete="off" spellcheck="false">
+                                <ul class="tl-suggest" id="tlSymbolSuggest" hidden></ul>
+                            </label>
                             <label>Side
                                 <select id="tlDir">
                                     <option value="LONG">LONG</option>
@@ -88,6 +91,13 @@
                                 <textarea id="tlNotes" rows="4"></textarea>
                             </label>
                         </div>
+                        <dl class="tl-meta" id="tlResolvedMeta">
+                            <div><dt>Contract</dt><dd id="tlMetaContract">—</dd></div>
+                            <div><dt>Underlying</dt><dd id="tlMetaUnderlying">—</dd></div>
+                            <div><dt>Sector</dt><dd id="tlMetaSector">—</dd></div>
+                            <div><dt>Lot size</dt><dd id="tlMetaLot">—</dd></div>
+                            <div class="tl-span2"><dt>Instrument key</dt><dd id="tlMetaKey">—</dd></div>
+                        </dl>
                         <div class="tl-actions">
                             <button type="button" class="tl-btn tl-btn-primary" id="tlSaveFormBtn"><i class="fas fa-save"></i> Save</button>
                             <button type="button" class="tl-btn" id="tlClearFormBtn">New trade</button>
@@ -147,6 +157,6 @@
         </div>
     </div>
     <script src="left-menu.js?v=3.92"></script>
-    <script src="tradelog.js?v=8"></script>
+    <script src="tradelog.js?v=9"></script>
 </body>
 </html>

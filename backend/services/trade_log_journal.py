@@ -1,4 +1,4 @@
-"""Parse journal paste + enrich trade_log rows from arbitrage_master."""
+"""Parse journal paste + enrich trade_log rows from the instruments master."""
 from __future__ import annotations
 
 import json
@@ -25,10 +25,6 @@ from backend.services.rule27_trade_log import (
     _points,
     normalize_exit_trigger_type,
 )
-from backend.services.smart_futures_picker.position_sizing import (
-    get_futures_lot_size_by_instrument_key,
-)
-
 logger = logging.getLogger(__name__)
 
 _MONTHS = (
@@ -425,76 +421,48 @@ def _finalize_trade_math(out: Dict[str, Any], warnings: list, lot: Optional[int]
     return out
 
 
-def _enrich_stock_option(
-    db: Session,
-    out: Dict[str, Any],
-    opt: Dict[str, Any],
-    warnings: list,
-) -> Dict[str, Any]:
-    """``SYMBOL STRIKE CE|PE`` uses the current-month future expiry, not the future contract."""
-    from backend.services.stock_option_signals import (
-        contract_from_arbitrage_master,
-        find_option_instrument_by_key,
-        lookup_option_instrument_key,
-    )
-
-    master = lookup_master(db, opt["underlying"])
-    if not master:
-        warnings.append("symbol not found in arbitrage_master")
-        out["parse_warnings"] = warnings
-        out["master_ok"] = False
-        return out
-    month = contract_from_arbitrage_master(db, opt["underlying"])
-    if not month:
-        warnings.append("current-month future not found for option")
-        out["parse_warnings"] = warnings
-        out["master_ok"] = False
-        return out
-    ikey = lookup_option_instrument_key(opt["underlying"], opt["strike"], opt["right"], month)
-    inst = find_option_instrument_by_key(ikey) if ikey else None
-    if not inst:
-        warnings.append(f"option contract not found for {opt['display']} ({month})")
-        out["parse_warnings"] = warnings
-        out["master_ok"] = False
-        return out
-    try:
-        lot = int(float(inst.get("lot_size") or inst.get("lotSize") or 0))
-    except (TypeError, ValueError):
-        lot = 0
+def _apply_resolved_instrument(out: Dict[str, Any], resolved: Dict[str, Any], warnings: list) -> Dict[str, Any]:
     out["master_ok"] = True
-    out["instrument_type"] = "OPT"
-    out["symbol"] = opt["display"]
-    out["underlying"] = opt["underlying"]
-    out["contract"] = str(inst.get("trading_symbol") or "").strip() or ikey
-    out["future_symbol"] = master.get("future_symbol")
-    out["option_expiry"] = month
-    out["strike"] = opt["strike"]
-    out["option_right"] = opt["right"]
-    return _finalize_trade_math(out, warnings, lot or None)
+    out["instrument_type"] = resolved.get("instrument_type")
+    out["symbol"] = resolved.get("symbol") or out.get("symbol")
+    out["contract"] = resolved.get("contract")
+    out["future_symbol"] = resolved.get("future_symbol")
+    out["instrument_key"] = resolved.get("instrument_key")
+    out["underlying"] = resolved.get("underlying")
+    out["sector"] = resolved.get("sector")
+    if resolved.get("option_expiry"):
+        out["option_expiry"] = resolved.get("option_expiry")
+    if resolved.get("strike") is not None:
+        out["strike"] = resolved.get("strike")
+    if resolved.get("option_right"):
+        out["option_right"] = resolved.get("option_right")
+    lot = resolved.get("lot_size")
+    if out.get("instrument_type") == "EQ" and not lot:
+        lot = 1
+    return _finalize_trade_math(out, warnings, int(lot) if lot else None)
 
 
 def enrich_from_master(db: Session, parsed: Dict[str, Any]) -> Dict[str, Any]:
-    """Fill contract, qty (1 lot if omitted), points, gross PnL from master + prices."""
+    """Fill contract, qty, points, and gross PnL from the instruments master + prices.
+
+    ``db`` is unused; kept so existing callers stay unchanged. ``master_ok`` means
+    the symbol resolved in the instruments master.
+    """
+    from backend.services.trade_log_instruments import UNKNOWN_SYMBOL_MSG, resolve_instrument
+
     out = dict(parsed)
     warnings = list(parsed.get("parse_warnings") or [])
-    opt = parse_option_symbol(str(parsed.get("symbol") or ""))
-    if opt:
-        return _enrich_stock_option(db, out, opt, warnings)
-    master = lookup_master(db, str(parsed.get("symbol") or ""))
-    if not master:
-        warnings.append("symbol not found in arbitrage_master")
+    resolved, err = resolve_instrument(str(parsed.get("symbol") or ""))
+    if not resolved:
+        warnings.append(err or UNKNOWN_SYMBOL_MSG)
         out["parse_warnings"] = warnings
         out["master_ok"] = False
+        out.setdefault("instrument_key", None)
+        out.setdefault("underlying", None)
+        out.setdefault("sector", None)
+        out.setdefault("lot_size", None)
         return out
-    out["master_ok"] = True
-    out["instrument_type"] = "FUT"
-    out["symbol"] = str(master["stock"]).upper()
-    ikey = master.get("instrument_key") or ""
-    lot = get_futures_lot_size_by_instrument_key(ikey) if ikey else 0
-    compact = _trading_symbol_index().get(ikey) if ikey else None
-    out["contract"] = compact or master.get("future_symbol")
-    out["future_symbol"] = master.get("future_symbol")
-    return _finalize_trade_math(out, warnings, int(lot) if lot else None)
+    return _apply_resolved_instrument(out, resolved, warnings)
 
 
 def payload_from_enriched(enriched: Dict[str, Any], *, source: str) -> Dict[str, Any]:
@@ -504,7 +472,7 @@ def payload_from_enriched(enriched: Dict[str, Any], *, source: str) -> Dict[str,
         raise ValueError("missing required fields: " + ", ".join(missing))
     if not enriched.get("master_ok"):
         warns = [str(w) for w in (enriched.get("parse_warnings") or []) if not str(w).startswith("missing:")]
-        raise ValueError(warns[-1] if warns else "symbol not found in arbitrage_master")
+        raise ValueError(warns[-1] if warns else "symbol not found in instruments master")
     if enriched.get("qty") is None:
         raise ValueError("qty missing and lot size unavailable")
     notes = enriched.get("notes") or ""

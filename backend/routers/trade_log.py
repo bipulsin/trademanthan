@@ -83,6 +83,19 @@ def _row_after(db: Session, trade_id: int) -> Dict[str, Any]:
     return row
 
 
+@router.get("/instruments")
+def search_journal_instruments(
+    q: str = Query("", max_length=64),
+    limit: int = Query(20, ge=1, le=50),
+    user: User = Depends(_auth_user),
+) -> Dict[str, Any]:
+    """Symbol autocomplete for the manual/missed trade form (instruments master)."""
+    from backend.services.trade_log_instruments import search_instruments
+
+    rows = search_instruments(q, limit=limit)
+    return {"ok": True, "count": len(rows), "instruments": rows}
+
+
 @router.get("")
 def list_journal(
     start_date: Optional[str] = Query(None),
@@ -148,6 +161,38 @@ def create_journal(
     return {"ok": True, "id": trade_id, "trade": _row_after(db, trade_id), "enriched": enriched}
 
 
+@router.post("/validate")
+def validate_journal_symbol(
+    body: TradeBody,
+    user: User = Depends(_auth_user),
+    db: Session = Depends(get_db),
+) -> Dict[str, Any]:
+    """Resolve a manual/missed symbol against the instruments master without saving."""
+    seed = {
+        "session_date": body.session_date,
+        "symbol": body.symbol,
+        "direction": body.direction,
+        "entry_time": body.entry_time,
+        "entry_price": body.entry_price,
+        "exit_time": body.exit_time,
+        "exit_price": body.exit_price,
+        "qty": body.qty,
+        "parse_warnings": [],
+    }
+    enriched = enrich_from_master(db, seed)
+    if not enriched.get("master_ok"):
+        warns = [
+            str(w)
+            for w in (enriched.get("parse_warnings") or [])
+            if not str(w).startswith("missing:")
+        ]
+        raise HTTPException(
+            status_code=400,
+            detail=warns[-1] if warns else "symbol not found in instruments master",
+        )
+    return {"ok": True, "enriched": enriched}
+
+
 @router.patch("/{trade_id}")
 def patch_journal(
     trade_id: int,
@@ -158,31 +203,44 @@ def patch_journal(
     ensure_trade_log_table()
     patch = body.model_dump(exclude_unset=True)
     try:
+        existing = get_trade(db, trade_id)
+        if not existing:
+            raise ValueError("trade not found")
         if "symbol" in patch and patch["symbol"]:
-            enriched = enrich_from_master(
-                db,
-                {
-                    "symbol": patch["symbol"],
-                    "direction": patch.get("direction") or "LONG",
-                    "session_date": patch.get("session_date") or "2000-01-01",
-                    "entry_time": patch.get("entry_time") or "09:15:00",
-                    "entry_price": patch.get("entry_price") or 1.0,
-                    "qty": patch.get("qty"),
-                    "parse_warnings": [],
-                },
-            )
-            if not enriched.get("master_ok"):
-                warns = [
-                    str(w)
-                    for w in (enriched.get("parse_warnings") or [])
-                    if not str(w).startswith("missing:")
-                ]
-                raise ValueError(warns[-1] if warns else "symbol not found in arbitrage_master")
-            patch["symbol"] = enriched["symbol"]
-            if enriched.get("contract"):
-                patch["contract"] = enriched["contract"]
-            if patch.get("qty") is None and enriched.get("qty") is not None:
-                patch["qty"] = enriched["qty"]
+            new_sym = str(patch["symbol"]).strip()
+            old_sym = str(existing.get("symbol") or "").strip()
+            # Unchanged symbols keep the stored contract so cash rows are not remapped.
+            if new_sym.upper() != old_sym.upper() or not existing.get("contract"):
+                enriched = enrich_from_master(
+                    db,
+                    {
+                        "symbol": patch["symbol"],
+                        "direction": patch.get("direction") or existing.get("direction") or "LONG",
+                        "session_date": patch.get("session_date")
+                        or str(existing.get("session_date") or "")[:10]
+                        or "2000-01-01",
+                        "entry_time": patch.get("entry_time") or existing.get("entry_time") or "09:15:00",
+                        "entry_price": patch.get("entry_price")
+                        if patch.get("entry_price") is not None
+                        else (existing.get("entry_price") or 1.0),
+                        "qty": patch.get("qty") if patch.get("qty") is not None else existing.get("qty"),
+                        "parse_warnings": [],
+                    },
+                )
+                if not enriched.get("master_ok"):
+                    warns = [
+                        str(w)
+                        for w in (enriched.get("parse_warnings") or [])
+                        if not str(w).startswith("missing:")
+                    ]
+                    raise ValueError(
+                        warns[-1] if warns else "symbol not found in instruments master"
+                    )
+                patch["symbol"] = enriched["symbol"]
+                if enriched.get("contract"):
+                    patch["contract"] = enriched["contract"]
+                if patch.get("qty") is None and enriched.get("qty") is not None:
+                    patch["qty"] = enriched["qty"]
         update_trade_fields(db, trade_id, patch)
         row = get_trade(db, trade_id)
         if row:

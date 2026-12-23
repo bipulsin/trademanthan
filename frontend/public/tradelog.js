@@ -55,6 +55,124 @@
         return hh + ":" + mm + ":" + ss;
     }
 
+    function dash(v) {
+        if (v == null || v === "") return "—";
+        return String(v);
+    }
+
+    var suggestTimer = null;
+    var suggestItems = [];
+    var suggestIndex = -1;
+
+    function hideSuggest() {
+        var box = $("tlSymbolSuggest");
+        if (!box) return;
+        box.hidden = true;
+        box.innerHTML = "";
+        suggestItems = [];
+        suggestIndex = -1;
+    }
+
+    function renderSuggest(rows) {
+        var box = $("tlSymbolSuggest");
+        if (!box) return;
+        box.innerHTML = "";
+        suggestItems = rows || [];
+        suggestIndex = -1;
+        if (!suggestItems.length) {
+            box.hidden = true;
+            return;
+        }
+        suggestItems.forEach(function (row, idx) {
+            var li = document.createElement("li");
+            li.setAttribute("role", "option");
+            li.dataset.idx = String(idx);
+            li.innerHTML = esc(row.symbol || "") +
+                (row.kind ? ('<span class="tl-suggest-kind">' + esc(row.kind) + "</span>") : "");
+            li.onmousedown = function (ev) {
+                ev.preventDefault();
+                pickSuggest(idx);
+            };
+            box.appendChild(li);
+        });
+        box.hidden = false;
+    }
+
+    function pickSuggest(idx) {
+        var row = suggestItems[idx];
+        if (!row) return;
+        $("tlSymbol").value = row.symbol || "";
+        hideSuggest();
+    }
+
+    async function fetchSuggest(q) {
+        var query = String(q || "").trim();
+        if (query.length < 1) {
+            hideSuggest();
+            return;
+        }
+        try {
+            var res = await fetch(
+                apiBase() + "/api/trade-log/instruments?q=" + encodeURIComponent(query) + "&limit=20",
+                { headers: headers() }
+            );
+            var data = await res.json().catch(function () { return {}; });
+            if (!res.ok) {
+                hideSuggest();
+                return;
+            }
+            renderSuggest(data.instruments || []);
+        } catch (e) {
+            hideSuggest();
+        }
+    }
+
+    function bindSymbolSuggest() {
+        var input = $("tlSymbol");
+        if (!input) return;
+        input.addEventListener("input", function () {
+            if (suggestTimer) clearTimeout(suggestTimer);
+            suggestTimer = setTimeout(function () {
+                fetchSuggest(input.value).catch(function () { hideSuggest(); });
+            }, 180);
+        });
+        input.addEventListener("keydown", function (ev) {
+            var box = $("tlSymbolSuggest");
+            if (!box || box.hidden || !suggestItems.length) return;
+            if (ev.key === "ArrowDown") {
+                ev.preventDefault();
+                suggestIndex = Math.min(suggestItems.length - 1, suggestIndex + 1);
+            } else if (ev.key === "ArrowUp") {
+                ev.preventDefault();
+                suggestIndex = Math.max(0, suggestIndex - 1);
+            } else if (ev.key === "Enter" && suggestIndex >= 0) {
+                ev.preventDefault();
+                pickSuggest(suggestIndex);
+                return;
+            } else if (ev.key === "Escape") {
+                hideSuggest();
+                return;
+            } else {
+                return;
+            }
+            Array.prototype.forEach.call(box.querySelectorAll("li"), function (li, i) {
+                li.setAttribute("aria-selected", i === suggestIndex ? "true" : "false");
+            });
+        });
+        input.addEventListener("blur", function () {
+            setTimeout(hideSuggest, 120);
+        });
+    }
+
+    function fillResolvedMeta(row) {
+        var src = row || {};
+        if ($("tlMetaContract")) $("tlMetaContract").textContent = dash(src.contract);
+        if ($("tlMetaUnderlying")) $("tlMetaUnderlying").textContent = dash(src.underlying);
+        if ($("tlMetaSector")) $("tlMetaSector").textContent = dash(src.sector);
+        if ($("tlMetaLot")) $("tlMetaLot").textContent = dash(src.lot_size);
+        if ($("tlMetaKey")) $("tlMetaKey").textContent = dash(src.instrument_key);
+    }
+
     function fillForm(row) {
         $("tlEditId").value = row && row.id ? String(row.id) : "";
         $("tlDate").value = (row.session_date || "").slice(0, 10);
@@ -70,6 +188,8 @@
         $("tlExitType").value = row.exit_trigger_type || "rule_compliant";
         $("tlExitTrig").value = row.exit_trigger || "";
         $("tlNotes").value = row.notes || "";
+        fillResolvedMeta(row);
+        hideSuggest();
     }
 
     function formPayload() {
@@ -114,6 +234,7 @@
         $("tlPreview").textContent = JSON.stringify(p, null, 2);
         // Keep edit id empty for a new paste save.
         fillForm(Object.assign({ notes: text, id: null }, p));
+        fillResolvedMeta(p);
         if (p.parse_warnings && p.parse_warnings.length) {
             setStatus("Parsed with warnings: " + p.parse_warnings.join("; "), false);
         } else {
@@ -154,6 +275,7 @@
         );
         $("tlEditId").value = String(t.id || editId || "");
         if (t && t.id) fillForm(t);
+        if (data.enriched) fillResolvedMeta(data.enriched);
         loadList();
     }
 
@@ -260,6 +382,7 @@
                     Array.prototype.forEach.call(tb.querySelectorAll("tr"), function (x) { x.classList.remove("active"); });
                     tr.classList.add("active");
                     fillForm(row);
+                    fillResolvedMeta({ contract: row.contract });
                     showTab("form");
                     setStatus("Editing trade #" + row.id + ". Change fields, then Save.", true);
                     var focusEl = $("tlEntryTime");
@@ -425,7 +548,14 @@
             parsePaste().then(function (p) {
                 if (!p) return;
                 if (p.master_ok === false) {
-                    setStatus("Cannot save: symbol not found in arbitrage_master. Fix symbol then Parse again.", false);
+                    var miss = (p.parse_warnings || []).filter(function (w) {
+                        return String(w).indexOf("missing:") !== 0;
+                    });
+                    setStatus(
+                        "Cannot save: " + (miss[0] || "symbol not found in instruments master") +
+                        ". Fix symbol then Parse again.",
+                        false
+                    );
                     return;
                 }
                 if (p.parse_warnings && p.parse_warnings.length) {
@@ -441,6 +571,7 @@
             saveForm().catch(function (e) { setStatus(String(e), false); });
         };
         $("tlClearFormBtn").onclick = clearForm;
+        bindSymbolSuggest();
         $("tlLoadBtn").onclick = function () { loadList().catch(function (e) { setStatus(String(e), false); }); };
         if ($("tlSyncBrokerBtn")) $("tlSyncBrokerBtn").onclick = openSync;
         if ($("tlSyncCancel")) $("tlSyncCancel").onclick = closeSync;

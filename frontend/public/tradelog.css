@@ -224,6 +224,63 @@ body.tradelog-page .mobile-logo { height: 28px; width: auto; }
 .tl-span2 { grid-column: 1 / -1; }
 .tl-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
 
+.tl-symbol-wrap { position: relative; }
+.tl-suggest {
+    position: absolute;
+    z-index: 8;
+    left: 0;
+    right: 0;
+    top: calc(100% + 2px);
+    margin: 0;
+    padding: 4px 0;
+    list-style: none;
+    max-height: 220px;
+    overflow: auto;
+    border: 1px solid var(--line);
+    border-radius: 8px;
+    background: var(--card-inner);
+    box-shadow: 0 10px 24px rgba(0, 0, 0, 0.28);
+}
+.tl-suggest li {
+    padding: 7px 10px;
+    cursor: pointer;
+    color: var(--text);
+    font-size: 0.88rem;
+    font-weight: 500;
+    text-transform: none;
+    letter-spacing: 0;
+}
+.tl-suggest li:hover,
+.tl-suggest li[aria-selected="true"] { background: rgba(61, 186, 122, 0.16); }
+.tl-suggest .tl-suggest-kind { color: var(--muted); font-size: 0.78rem; margin-left: 6px; }
+
+.tl-meta {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 8px 14px;
+    margin: 12px 0 0;
+    padding: 10px 12px;
+    border: 1px solid var(--line);
+    border-radius: 10px;
+    background: var(--card-inner);
+}
+.tl-meta div { min-width: 0; }
+.tl-meta dt {
+    margin: 0;
+    font-size: 0.72rem;
+    font-weight: 600;
+    color: var(--muted);
+    text-transform: uppercase;
+    letter-spacing: 0.02em;
+}
+.tl-meta dd {
+    margin: 2px 0 0;
+    color: var(--text);
+    font-family: var(--font-mono);
+    font-size: 0.86rem;
+    overflow-wrap: anywhere;
+}
+
 .tl-btn {
     border: 1px solid var(--line);
     background: var(--bg2);
@@ -317,6 +374,7 @@ body.tradelog-page .mobile-logo { height: 28px; width: auto; }
 }
 @media (max-width: 720px) {
     .tl-form { grid-template-columns: 1fr; }
+    .tl-meta { grid-template-columns: 1fr; }
 }
 
 body.tradelog-page[data-theme="light"] {

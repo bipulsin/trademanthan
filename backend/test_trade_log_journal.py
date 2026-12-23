@@ -141,20 +141,94 @@ def test_parse_option_symbol_ignores_futures():
     assert pe["display"] == "HDFCBANK 1520.5 PE"
 
 
+def _ms(year, month, day):
+    from datetime import datetime
+    import pytz
+
+    ist = pytz.timezone("Asia/Kolkata")
+    return int(ist.localize(datetime(year, month, day, 15, 30)).timestamp() * 1000)
+
+
+def _sample_catalog():
+    from backend.services.trade_log_instruments import build_catalog
+
+    return build_catalog(
+        [
+            {
+                "instrument_key": "NSE_EQ|INE154A01025",
+                "trading_symbol": "ITC",
+                "instrument_type": "EQ",
+                "segment": "NSE_EQ",
+                "lot_size": 1,
+            },
+            {
+                "instrument_key": "NSE_EQ|INE053F01010",
+                "trading_symbol": "IRFC",
+                "instrument_type": "EQ",
+                "segment": "NSE_EQ",
+                "lot_size": 1,
+                "name": "INDIAN RAILWAY FIN CORP L",
+            },
+            {
+                "instrument_key": "NSE_FO|ITCFUTSEP",
+                "trading_symbol": "ITC FUT 29 SEP 26",
+                "instrument_type": "FUT",
+                "segment": "NSE_FO",
+                "underlying_symbol": "ITC",
+                "lot_size": 1600,
+                "expiry": _ms(2026, 9, 29),
+            },
+            {
+                "instrument_key": "NSE_FO|ITCFUTOCT",
+                "trading_symbol": "ITC FUT 29 OCT 26",
+                "instrument_type": "FUT",
+                "segment": "NSE_FO",
+                "underlying_symbol": "ITC",
+                "lot_size": 1600,
+                "expiry": _ms(2026, 10, 29),
+            },
+            {
+                "instrument_key": "NSE_FO|RELIANCE26SEP1200CE",
+                "trading_symbol": "RELIANCE 29 SEP 26 1200 CE",
+                "instrument_type": "CE",
+                "segment": "NSE_FO",
+                "underlying_symbol": "RELIANCE",
+                "lot_size": 500,
+                "expiry": _ms(2026, 9, 29),
+                "strike_price": 1200,
+            },
+            {
+                "instrument_key": "NSE_FO|RELIANCEFUTSEP",
+                "trading_symbol": "RELIANCE FUT 29 SEP 26",
+                "instrument_type": "FUT",
+                "segment": "NSE_FO",
+                "underlying_symbol": "RELIANCE",
+                "lot_size": 500,
+                "expiry": _ms(2026, 9, 29),
+            },
+            {
+                "instrument_key": "NSE_FO|RELIANCEFUTOCT",
+                "trading_symbol": "RELIANCE FUT 29 OCT 26",
+                "instrument_type": "FUT",
+                "segment": "NSE_FO",
+                "underlying_symbol": "RELIANCE",
+                "lot_size": 500,
+                "expiry": _ms(2026, 10, 29),
+            },
+        ]
+    )
+
+
 def test_enrich_option_uses_currmth_expiry_and_option_lot(monkeypatch):
+    from datetime import datetime
+    import pytz
     from backend.services import trade_log_journal as j
+    import backend.services.trade_log_instruments as inst
     import backend.services.stock_option_signals as sos
 
-    monkeypatch.setattr(
-        j,
-        "lookup_master",
-        lambda db, s: {
-            "stock": "RELIANCE",
-            "future_symbol": "RELIANCE FUT 29 SEP 26",
-            "instrument_key": "NSE_FO|RELIANCE26SEPFUT",
-        },
-    )
-    monkeypatch.setattr(sos, "contract_from_arbitrage_master", lambda db, s: "SEP-2026")
+    cat = _sample_catalog()
+    as_of = pytz.timezone("Asia/Kolkata").localize(datetime(2026, 9, 10, 10, 0))
+    monkeypatch.setattr(inst, "load_catalog", lambda: cat)
     monkeypatch.setattr(
         sos,
         "lookup_option_instrument_key",
@@ -167,8 +241,12 @@ def test_enrich_option_uses_currmth_expiry_and_option_lot(monkeypatch):
             "instrument_key": ik,
             "trading_symbol": "RELIANCE 29 SEP 26 1200 CE",
             "lot_size": 500,
+            "segment": "NSE_FO",
+            "instrument_type": "CE",
+            "underlying_symbol": "RELIANCE",
         },
     )
+    monkeypatch.setattr(inst, "_pick_current_future", lambda contracts, as_of=None: contracts[0])
     out = j.enrich_from_master(
         None,
         {
@@ -188,22 +266,16 @@ def test_enrich_option_uses_currmth_expiry_and_option_lot(monkeypatch):
     assert out["qty"] == 500
     assert out["points_captured"] == 2.05
     assert out["option_expiry"] == "SEP-2026"
+    assert as_of.day == 10
 
 
 def test_enrich_futures_path_still_uses_future_contract(monkeypatch):
     from backend.services import trade_log_journal as j
+    import backend.services.trade_log_instruments as inst
 
-    monkeypatch.setattr(
-        j,
-        "lookup_master",
-        lambda db, s: {
-            "stock": "ITC",
-            "future_symbol": "ITC FUT 29 SEP 26",
-            "instrument_key": "NSE_FO|ITCFUT",
-        },
-    )
-    monkeypatch.setattr(j, "get_futures_lot_size_by_instrument_key", lambda ik: 1600)
-    monkeypatch.setattr(j, "_trading_symbol_index", lambda: {"NSE_FO|ITCFUT": "ITC26SEPFUT"})
+    cat = _sample_catalog()
+    monkeypatch.setattr(inst, "load_catalog", lambda: cat)
+    monkeypatch.setattr(inst, "_pick_current_future", lambda contracts, as_of=None: contracts[0])
     out = j.enrich_from_master(
         None,
         {
@@ -218,8 +290,93 @@ def test_enrich_futures_path_still_uses_future_contract(monkeypatch):
     )
     assert out["instrument_type"] == "FUT"
     assert out["symbol"] == "ITC"
-    assert out["contract"] == "ITC26SEPFUT"
+    assert out["contract"] == "ITC FUT 29 SEP 26"
     assert out["qty"] == 1600
     assert out["points_captured"] == 2
+    assert out["instrument_key"] == "NSE_FO|ITCFUTSEP"
+
+
+def test_manual_cash_symbol_not_in_arbitrage_master_is_accepted(monkeypatch):
+    from backend.services import trade_log_journal as j
+    import backend.services.trade_log_instruments as inst
+
+    monkeypatch.setattr(inst, "load_catalog", lambda: _sample_catalog())
+    out = j.enrich_from_master(
+        None,
+        {
+            "symbol": "IRFC",
+            "direction": "LONG",
+            "entry_price": 131.2,
+            "exit_price": 133.0,
+            "session_date": "2026-11-09",
+            "entry_time": "09:40:00",
+            "qty": 500,
+            "parse_warnings": [],
+        },
+    )
+    assert out["master_ok"] is True
+    assert out["instrument_type"] == "EQ"
+    assert out["symbol"] == "IRFC"
+    assert out["underlying"] == "IRFC"
+    assert out["instrument_key"] == "NSE_EQ|INE053F01010"
+    payload = j.payload_from_enriched(out, source="tradelog_ui")
+    assert payload["symbol"] == "IRFC"
+    assert payload["qty"] == 500
+
+
+def test_unknown_manual_symbol_is_rejected(monkeypatch):
+    from backend.services import trade_log_journal as j
+    import backend.services.trade_log_instruments as inst
+
+    monkeypatch.setattr(inst, "load_catalog", lambda: _sample_catalog())
+    out = j.enrich_from_master(
+        None,
+        {
+            "symbol": "NOTAREALXYZ",
+            "direction": "LONG",
+            "entry_price": 10,
+            "session_date": "2026-11-09",
+            "entry_time": "09:40:00",
+            "qty": 1,
+            "parse_warnings": [],
+        },
+    )
+    assert out["master_ok"] is False
+    assert "instruments master" in " ".join(out["parse_warnings"])
+    try:
+        j.payload_from_enriched(out, source="tradelog_ui")
+    except ValueError as exc:
+        assert "instruments master" in str(exc)
+    else:
+        raise AssertionError("unknown symbol must be rejected")
+
+
+def test_edit_of_cash_symbol_not_in_arbitrage_master_is_accepted(monkeypatch):
+    from backend.services import trade_log_journal as j
+    import backend.services.trade_log_instruments as inst
+
+    monkeypatch.setattr(inst, "load_catalog", lambda: _sample_catalog())
+    enriched = j.enrich_from_master(
+        None,
+        {
+            "symbol": "IRFC",
+            "direction": "SHORT",
+            "session_date": "2026-11-09",
+            "entry_time": "10:00:00",
+            "entry_price": 130.0,
+            "qty": 200,
+            "parse_warnings": [],
+        },
+    )
+    assert enriched["master_ok"] is True
+    assert enriched["contract"] == "IRFC"
+
+
+def test_instrument_search_finds_cash_not_in_arbitrage_master(monkeypatch):
+    from backend.services.trade_log_instruments import search_instruments
+
+    hits = search_instruments("IRF", catalog=_sample_catalog())
+    symbols = [row["symbol"] for row in hits]
+    assert "IRFC" in symbols
 
 
