@@ -72,8 +72,9 @@ _MONTHS = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct",
 _HOLIDAY_LOCK = threading.Lock()
 _HOLIDAY_CACHE: Dict[int, Tuple[date, frozenset]] = {}
 _VIX_LOCK = threading.Lock()
-_VIX_CACHE: Dict[str, Any] = {"day": None, "closes": [], "tried_at": 0.0}
+_VIX_CACHE: Dict[str, Any] = {"day": None, "closes": [], "tried_at": 0.0, "through": None}
 _VIX_RETRY_SECONDS = 300.0
+_VIX_LTP_CLOSE: Dict[date, float] = {}
 
 
 # ---------------------------------------------------------------- formatting
@@ -367,6 +368,81 @@ def vix_closes_before(today: date, fetch: Optional[Callable[[date], List[Tuple[d
     return list(closes)
 
 
+def last_completed_trading_day(now: datetime) -> date:
+    """Last NSE session whose close should already be known."""
+    clock = mlo.ist_now(now)
+    today = clock.date()
+    if is_trading_day(today) and clock.time().replace(tzinfo=None) >= dtime(*SAFE_CALENDAR_CONFIG["session_close"]):
+        return today
+    return previous_trading_day(today)
+
+
+def _candle_day(stamp: Any) -> Optional[date]:
+    text = str(stamp or "")
+    # Upstox index candles are stamped in IST, e.g. 2026-12-23T15:00:00+05:30.
+    return mlo._parse_date(text[:10])
+
+
+def _vix_intraday_close(day: date) -> Optional[float]:
+    """Last intraday India VIX print on ``day``, when the daily candle is not published yet."""
+    ux = mlo._upstox()
+    rows = ux.get_historical_candles_by_instrument_key(INDIA_VIX_KEY, interval="minutes/30", days_back=5) or []
+    last_stamp = ""
+    last_close = None
+    for candle in rows:
+        if _candle_day((candle or {}).get("timestamp")) != day:
+            continue
+        close = mlo._as_float((candle or {}).get("close"))
+        stamp = str((candle or {}).get("timestamp") or "")
+        if close is None or close <= 0:
+            continue
+        if stamp >= last_stamp:
+            last_stamp = stamp
+            last_close = close
+    return last_close
+
+
+def completed_vix_closes(
+    now: datetime,
+    live: Optional[float] = None,
+    *,
+    daily: Optional[Sequence[Tuple[date, float]]] = None,
+    intraday_close: Optional[Callable[[date], Optional[float]]] = None,
+) -> List[Tuple[date, float]]:
+    """Daily closes through the last completed session. Never drops that day silently.
+
+    Upstox often publishes the daily India VIX candle hours after the close.
+    If that candle is missing, use the session's last intraday print, or the
+    last India VIX LTP while the next session has not opened.
+    """
+    clock = mlo.ist_now(now)
+    through = last_completed_trading_day(clock)
+    if daily is None:
+        # Historical fetch is keyed by calendar day and excludes ``today``.
+        # Ask for closes before the day after ``through`` so that session is included
+        # once its daily candle exists.
+        daily = vix_closes_before(through + timedelta(days=1))
+    by_day = {day: close for day, close in daily if day <= through}
+    if through not in by_day:
+        filled = None
+        try:
+            filled = (intraday_close or _vix_intraday_close)(through)
+        except Exception:
+            logger.info("safe calendar VIX intraday close fetch failed", exc_info=True)
+            filled = None
+        if filled is None and live is not None and not session_open(clock):
+            filled = float(live)
+        if filled is None:
+            filled = _VIX_LTP_CLOSE.get(through)
+        if filled is not None and filled > 0:
+            by_day[through] = float(filled)
+            if not session_open(clock):
+                _VIX_LTP_CLOSE[through] = float(filled)
+    elif not session_open(clock) and live is not None and through == clock.date():
+        _VIX_LTP_CLOSE[through] = float(by_day[through])
+    return sorted(by_day.items())
+
+
 def vix_series(live: Optional[float], closes: Sequence[Tuple[date, float]], *, session_started: bool) -> Dict[str, Any]:
     """Previous two closes then today's live value, oldest first.
 
@@ -476,9 +552,11 @@ def annotate(trades: Sequence[Dict[str, Any]], vix_live: Optional[float], now: d
         return
     clock = mlo.ist_now(now)
     today = clock.date()
-    started = _session_started(clock)
-    closes = vix_closes_before(today)
-    series = vix_series(vix_live, closes, session_started=started)
+    opened = session_open(clock)
+    closes = completed_vix_closes(clock, vix_live)
+    if opened:
+        closes = [(day, close) for day, close in closes if day < today]
+    series = vix_series(vix_live, closes, session_started=opened)
     for trade in safe:
         view = trade.setdefault("safe_calendar", {})
         if not view.get("expiry_text"):

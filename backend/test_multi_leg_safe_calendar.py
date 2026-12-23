@@ -682,6 +682,34 @@ def test_vix_history_display_live_and_pre_open():
     assert safe.vix_series(None, [], session_started=True)["text"] == "VIX —"
 
 
+def test_missing_daily_candle_keeps_the_last_trading_day(monkeypatch):
+    """After the close, a missing daily candle must not shift the series back a day."""
+    evening = IST.localize(datetime(2026, 12, 23, 18, 0))
+    daily = [(date(2026, 12, 18), 13.39), (date(2026, 12, 21), 13.62), (date(2026, 12, 22), 13.38)]
+    closes = safe.completed_vix_closes(
+        evening,
+        live=13.07,
+        daily=daily,
+        intraday_close=lambda day: 13.06 if day == date(2026, 12, 23) else None,
+    )
+    assert closes[-1] == (date(2026, 12, 23), 13.06)
+    series = safe.vix_series(13.07, closes, session_started=False)
+    assert [p["date"] for p in series["points"]] == ["2026-12-21", "2026-12-22", "2026-12-23"]
+    assert [p["value"] for p in series["points"]] == [13.62, 13.38, 13.06]
+
+    before_open = IST.localize(datetime(2026, 12, 24, 0, 5))
+    filled = safe.completed_vix_closes(
+        before_open,
+        live=13.07,
+        daily=daily,
+        intraday_close=lambda day: None,
+    )
+    assert filled[-1] == (date(2026, 12, 23), 13.07)
+    pre = safe.vix_series(13.07, filled, session_started=False)
+    assert [p["date"] for p in pre["points"]] == ["2026-12-21", "2026-12-22", "2026-12-23"]
+    assert pre["points"][-1]["value"] == 13.07
+
+
 def test_vix_history_is_fetched_once_per_day(monkeypatch):
     monkeypatch.undo()
     monkeypatch.setattr(safe, "_VIX_CACHE", {"day": None, "closes": [], "tried_at": 0.0})
@@ -789,7 +817,7 @@ def test_annotate_adds_vix_and_alerts_and_hides_green_zone_alert(monkeypatch):
     now = IST.localize(datetime(2026, 12, 18, 11, 0))
     mlo.annotate_adjustment_alerts(trades, {"NIFTY": 25868, "INDIA_VIX": 14.6}, now=now, persist=False)
     assert trade["adjustment_alert"] is False
-    assert trade["safe_calendar"]["vix"]["text"] == "VIX 15.8 → 15.1 → 14.6 (today)"
+    assert trade["safe_calendar"]["vix"]["text"] == "VIX 16.4 → 15.8 → 14.6 (today)"
     assert trade["safe_exit_alert"] is True
     assert "India VIX declining 3 days" in trade["safe_exit_message"]
     # Plain Calendar keeps its green-zone alert and gets no Safe Calendar fields.
