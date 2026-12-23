@@ -88,6 +88,9 @@ def _market(monkeypatch, *, spot=25868.0, vix=15.2, prices=None, rows=None):
         (25900, "PE", date(2027, 1, 5)): 110.0,
         (26200, "PE", date(2027, 1, 5)): 370.0,
         (25600, "PE", date(2027, 1, 5)): 28.0,
+        (25900, "PE", date(2027, 1, 12)): 125.0,
+        (26200, "PE", date(2027, 1, 12)): 380.0,
+        (25600, "PE", date(2027, 1, 12)): 34.0,
     }
     if prices:
         default.update(prices)
@@ -120,33 +123,44 @@ def test_users_example_spot_25868_on_monday_21_dec():
     assert got == [
         ("BUY", 4, "PE", 26000, date(2027, 1, 25)),
         ("BUY", 1, "CE", 26000, date(2027, 1, 25)),
-        ("SELL", 1, "PE", 25900, date(2026, 12, 22)),
-        ("SELL", 1, "PE", 26200, date(2026, 12, 22)),
-        ("SELL", 1, "PE", 25600, date(2026, 12, 22)),
+        ("SELL", 1, "PE", 25900, date(2026, 12, 29)),
+        ("SELL", 1, "PE", 26200, date(2026, 12, 29)),
+        ("SELL", 1, "PE", 25600, date(2026, 12, 29)),
     ]
 
 
-def test_click_on_weekly_expiry_day_uses_the_following_weekly():
+def test_today_23_dec_sells_the_weekly_after_the_coming_one():
+    _, legs, problems = safe.plan_legs(25868, date(2026, 12, 23), LISTED, MONTHLY)
+    assert problems == []
+    assert {l["expiry"] for l in legs if l["side"] == "SELL"} == {date(2027, 1, 5)}
+    assert {l["expiry"] for l in legs if l["side"] == "BUY"} == {date(2027, 1, 25)}
+
+
+def test_click_on_weekly_expiry_day_still_skips_one_listed_expiry():
+    # 22 Dec is an expiry day, so the nearest upcoming is 29 Dec and sells use 5 Jan.
     _, legs, _ = safe.plan_legs(25868, date(2026, 12, 22), LISTED, MONTHLY)
-    assert {l["expiry"] for l in legs if l["side"] == "SELL"} == {date(2026, 12, 29)}
+    assert {l["expiry"] for l in legs if l["side"] == "SELL"} == {date(2027, 1, 5)}
     assert {l["expiry"] for l in legs if l["side"] == "BUY"} == {date(2027, 1, 25)}
 
 
 def test_end_of_month_edges():
-    # Monthly expiry day: weekly skips to the next week, next month is still January.
-    assert safe.next_weekly_expiry(LISTED, date(2026, 12, 29)) == date(2027, 1, 5)
+    # Monthly expiry day: nearest upcoming is 5 Jan, sells use 12 Jan.
+    assert safe.next_weekly_expiry(LISTED, date(2026, 12, 29)) == date(2027, 1, 12)
     assert safe.next_month_expiry(MONTHLY, date(2026, 12, 29)) == date(2027, 1, 25)
     # After December's monthly has expired the front month is January, so next month rolls to February.
-    assert safe.next_weekly_expiry(LISTED, date(2026, 12, 30)) == date(2027, 1, 5)
+    assert safe.next_weekly_expiry(LISTED, date(2026, 12, 30)) == date(2027, 1, 12)
     assert safe.next_month_expiry(MONTHLY, date(2026, 12, 30)) == date(2027, 2, 23)
-    # The week before the monthly, the monthly contract is that week's expiry.
-    assert safe.next_weekly_expiry(LISTED, date(2026, 12, 23)) == date(2026, 12, 29)
+    # 23 Dec: nearest upcoming is the 29 Dec monthly, sells use 5 Jan.
+    assert safe.next_weekly_expiry(LISTED, date(2026, 12, 23)) == date(2027, 1, 5)
+    assert safe.SAFE_CALENDAR_CONFIG["weekly_expiry_skip"] == 1
 
 
 def test_missing_expiries_are_reported():
     _, legs, problems = safe.plan_legs(25868, date(2027, 3, 31), LISTED, MONTHLY)
     assert all(l["expiry"] is None for l in legs)
     assert len(problems) == 2
+    _, _, short = safe.plan_legs(25868, date(2027, 3, 20), LISTED, MONTHLY)
+    assert any("Need 2 listed NIFTY expiries" in p and "only 1 listed" in p for p in short)
 
 
 def test_atm_rounding_at_x50_rounds_up():
@@ -235,16 +249,16 @@ def test_preview_builds_legs_lots_and_passes(monkeypatch):
     assert plan["can_create"] is True, plan["problems"]
     assert plan["atm"] == 25900
     assert plan["next_month_expiry"] == "2027-01-25"
-    assert plan["weekly_expiry"] == "2026-12-22"
+    assert plan["weekly_expiry"] == "2026-12-29"
     legs = plan["legs"]
     assert [(l["side"], l["option_type"], l["strike"], l["expiry"], l["lots"], l["qty"]) for l in legs] == [
         ("BUY", "PE", 26000, "2027-01-25", 4, 260),
         ("BUY", "CE", 26000, "2027-01-25", 1, 65),
-        ("SELL", "PE", 25900, "2026-12-22", 1, 65),
-        ("SELL", "PE", 26200, "2026-12-22", 1, 65),
-        ("SELL", "PE", 25600, "2026-12-22", 1, 65),
+        ("SELL", "PE", 25900, "2026-12-29", 1, 65),
+        ("SELL", "PE", 26200, "2026-12-29", 1, 65),
+        ("SELL", "PE", 25600, "2026-12-29", 1, 65),
     ]
-    assert [l["expiry_label"] for l in legs] == ["25-Jan-27"] * 2 + ["22-Dec-26"] * 3
+    assert [l["expiry_label"] for l in legs] == ["25-Jan-27"] * 2 + ["29-Dec-26"] * 3
     assert all(l["instrument_key"].startswith("NSE_FO|") for l in legs)
     assert plan["premium"]["value"] == 870 and plan["premium"]["ok"]
     assert plan["vix"]["ok"]
@@ -276,10 +290,10 @@ def test_preview_missing_spot_vix_and_ltp(monkeypatch):
     assert plan["can_create"] is False
     assert any("India VIX unavailable" in p for p in plan["problems"])
 
-    _market(monkeypatch, prices={(25600, "PE", date(2026, 12, 22)): None})
+    _market(monkeypatch, prices={(25600, "PE", date(2026, 12, 29)): None})
     plan = safe.compute_plan(FRI_18_DEC)
     assert plan["can_create"] is False
-    assert "No LTP for SELL PE 25600 (22-Dec-26)." in plan["problems"]
+    assert "No LTP for SELL PE 25600 (29-Dec-26)." in plan["problems"]
 
     _market(monkeypatch, rows=[])
     plan = safe.compute_plan(FRI_18_DEC)
@@ -316,10 +330,10 @@ def test_day_20_recommends_late_month_and_prices_both_choices(monkeypatch):
     assert plan["normal_next_month_expiry"] == "2027-01-25"
     assert plan["late_month_expiry"] == "2027-02-23"
     assert plan["next_month_expiry"] == "2027-02-23"
-    # Sell legs stay on the next weekly (29 Dec, the monthly that week).
-    assert plan["weekly_expiry"] == "2026-12-29"
+    # Sell legs use the weekly after the nearest upcoming one: 5 Jan, not 29 Dec.
+    assert plan["weekly_expiry"] == "2027-01-05"
     assert {leg["expiry"] for leg in plan["legs"] if leg["side"] == "BUY"} == {"2027-02-23"}
-    assert {leg["expiry"] for leg in plan["legs"] if leg["side"] == "SELL"} == {"2026-12-29"}
+    assert {leg["expiry"] for leg in plan["legs"] if leg["side"] == "SELL"} == {"2027-01-05"}
     # Late-month premium: PE 520 + CE 490 = 1010.
     assert plan["premium"]["value"] == 1010 and plan["premium"]["ok"]
     by_choice = {row["choice"]: row for row in plan["expiry_options"]}
@@ -336,7 +350,7 @@ def test_day_20_recommends_late_month_and_prices_both_choices(monkeypatch):
     assert nxt["month_choice"] == safe.MONTH_CHOICE_NEXT
     assert nxt["next_month_expiry"] == "2027-01-25"
     assert nxt["premium"]["value"] == 870
-    assert {leg["expiry"] for leg in nxt["legs"] if leg["side"] == "SELL"} == {"2026-12-29"}
+    assert {leg["expiry"] for leg in nxt["legs"] if leg["side"] == "SELL"} == {"2027-01-05"}
 
 
 def test_premium_gate_follows_the_selected_expiry(monkeypatch):
@@ -358,7 +372,7 @@ def test_after_monthly_expiry_late_month_is_still_offered(monkeypatch):
     assert plan["normal_next_month_expiry"] == "2027-02-23"
     assert plan["late_month_expiry"] == "2027-03-30"
     assert plan["next_month_expiry"] == "2027-03-30"
-    assert plan["weekly_expiry"] == "2027-01-05"
+    assert plan["weekly_expiry"] == "2027-01-12"
     nxt = safe.compute_plan(WED_30_DEC, month_choice="NEXT_MONTH")
     assert nxt["next_month_expiry"] == "2027-02-23"
 
@@ -420,17 +434,17 @@ def test_create_records_tagged_calendar_with_lot_sizes(monkeypatch):
     assert header["strategy_tag"] == "SAFE_CALENDAR"
     assert header["instrument"] == "NIFTY"
     assert header["spot"] == 25868.0
-    assert header["expiry_date"] == date(2026, 12, 22)
+    assert header["expiry_date"] == date(2026, 12, 29)
     legs = _params(db, "INSERT INTO multi_leg_trade_legs")
     assert [(l["side"], l["option_type"], l["strike_price"], l["leg_expiry_date"], l["lot_size"]) for l in legs] == [
         ("BUY", "PE", 26000, date(2027, 1, 25), 260),
         ("BUY", "CE", 26000, date(2027, 1, 25), 65),
-        ("SELL", "PE", 25900, date(2026, 12, 22), 65),
-        ("SELL", "PE", 26200, date(2026, 12, 22), 65),
-        ("SELL", "PE", 25600, date(2026, 12, 22), 65),
+        ("SELL", "PE", 25900, date(2026, 12, 29), 65),
+        ("SELL", "PE", 26200, date(2026, 12, 29), 65),
+        ("SELL", "PE", 25600, date(2026, 12, 29), 65),
     ]
     assert [l["qualifier"] for l in legs] == ["MAIN"] * 5
-    assert [l["entry_price"] for l in legs] == [450.0, 420.0, 60.0, 340.0, 8.5]
+    assert [l["entry_price"] for l in legs] == [450.0, 420.0, 90.0, 360.0, 20.0]
     assert all(l["entry_time"] == FRI_18_DEC for l in legs)
     assert [l["leg_pnl"] for l in legs] == [0.0] * 5
 
@@ -464,7 +478,7 @@ def test_confirm_recheck_uses_the_selected_expiry(monkeypatch):
     out = safe.create_safe_calendar(late["signature"], WED_23_DEC, month_choice="LATE_MONTH")
     assert out["created"] is True
     assert created[0]["legs"][0]["leg_expiry_date"] == "2027-02-23"
-    assert created[0]["legs"][2]["leg_expiry_date"] == "2026-12-29"
+    assert created[0]["legs"][2]["leg_expiry_date"] == "2027-01-05"
     chosen = safe.create_safe_calendar(nxt["signature"], WED_23_DEC, month_choice="NEXT_MONTH")
     assert chosen["created"] is True
     assert created[1]["legs"][0]["leg_expiry_date"] == "2027-01-25"
@@ -664,6 +678,24 @@ def test_day_before_weekly_expiry_fires_exit_alert(monkeypatch):
     assert safe.exit_alerts(trade, flat, IST.localize(datetime(2026, 12, 18, 11, 0))) == []
     # Expiry day itself does not fire.
     assert safe.exit_alerts(trade, flat, IST.localize(datetime(2026, 12, 22, 11, 0))) == []
+
+
+def test_day_before_alert_uses_the_stored_sell_leg_weekly(monkeypatch):
+    rows = [
+        _row(1, "BUY", "PE", 26000, date(2027, 2, 23), lot=260),
+        _row(2, "BUY", "CE", 26000, date(2027, 2, 23)),
+        _row(3, "SELL", "PE", 25900, date(2027, 1, 5)),
+        _row(4, "SELL", "PE", 26200, date(2027, 1, 5)),
+        _row(5, "SELL", "PE", 25600, date(2027, 1, 5)),
+    ]
+    trade = _public(monkeypatch, _header(expiry_date=date(2027, 1, 5)), rows, today=date(2027, 1, 4))
+    assert trade["safe_calendar"]["expiry_text"] == "23-Feb-27 / 05-Jan-27"
+    flat = safe.vix_series(15.5, CLOSES, session_started=True)
+    alerts = safe.exit_alerts(trade, flat, IST.localize(datetime(2027, 1, 4, 11, 0)))
+    assert [a["code"] for a in alerts] == ["DAY_BEFORE_WEEKLY"]
+    assert "05-Jan-27" in alerts[0]["message"]
+    # The nearest upcoming weekly on the open day is not the alert date.
+    assert safe.exit_alerts(trade, flat, IST.localize(datetime(2026, 12, 28, 11, 0))) == []
 
 
 def test_day_before_weekly_respects_nse_holidays(monkeypatch):

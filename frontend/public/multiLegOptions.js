@@ -2331,7 +2331,7 @@
         '<span class="mlo-meta">' + esc(prem.replace(/^ · /, "")) + "</span></span></label>";
     }).join("");
     return '<div class="mlo-safe-months" role="radiogroup" aria-label="Buy-leg expiry">' +
-      "<p>From the " + esc(fromDay) + "th, choose the buy-leg expiry. Sell legs stay on the next weekly expiry. Nothing is created until you confirm.</p>" +
+      "<p>From the " + esc(fromDay) + "th, choose the buy-leg expiry. Sell legs use the weekly expiry after the nearest upcoming one. Nothing is created until you confirm.</p>" +
       rows + "</div>";
   }
 
@@ -2367,7 +2367,7 @@
       var weekLabel = (plan.legs || []).filter(function (l) { return l.expiry_kind === "NEXT_WEEKLY"; }).map(function (l) { return l.expiry_label; })[0] || "—";
       var expiries = plan.next_month_expiry || plan.weekly_expiry
         ? '<p class="mlo-meta">' + esc(plan.month_choice === "LATE_MONTH" ? "Late month " : "Next month ") +
-          esc(monthLabel) + " · Next weekly " + esc(weekLabel) + "</p>"
+          esc(monthLabel) + " · Weekly expiry " + esc(weekLabel) + "</p>"
         : "";
       body.innerHTML = head + safeMonthPicker(plan) + checks + expiries + table +
         '<p class="mlo-meta mlo-safe-note">Journal entry only. Entry price = current LTP, entry time = now. No broker order is placed.</p>';

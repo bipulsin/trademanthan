@@ -6,9 +6,10 @@ SAFE_CALENDAR). No broker order is placed.
 Expiries come from the Upstox instrument master, so holiday-shifted dates are
 the listed ones (26 Jan 2027 Republic Day → 25 Jan 2027 contract):
 
-- next weekly: the soonest listed NIFTY expiry after today. The monthly contract
-  counts as that week's expiry. On an expiry day the following one is used, so
-  no sell leg expires the day it is opened.
+- weekly sell expiry: the listed NIFTY expiry after the nearest upcoming one
+  (``weekly_expiry_skip`` = 1). The monthly contract counts as that week's
+  expiry. On 23 Dec 2026 the nearest upcoming expiry is 29 Dec, so the sell
+  legs use 5 Jan 2027. On a weekly expiry day the same skip applies.
 - next month: the monthly contract after the current front month. The front
   month is the first monthly expiry on or after today, so on 21 Dec 2026 this is
   25 Jan 2027. Once December's monthly has expired (30-31 Dec) the front month
@@ -57,6 +58,9 @@ SAFE_CALENDAR_CONFIG: Dict[str, Any] = {
     "session_close": (15, 30),
     # From this day of the month, the buy legs may use the late-month expiry.
     "late_month_from_day": 20,
+    # Sell legs use the listed expiry this many steps after the nearest upcoming one.
+    # 1 = the second listed expiry after today (about 15 days out).
+    "weekly_expiry_skip": 1,
 }
 
 MONTH_CHOICE_NEXT = "NEXT_MONTH"
@@ -172,9 +176,25 @@ def listed_expiries(instrument: str = "NIFTY") -> Tuple[List[date], List[date]]:
     return sorted(every), sorted(monthly)
 
 
-def next_weekly_expiry(listed: Sequence[date], today: date) -> Optional[date]:
-    upcoming = sorted(d for d in listed if d > today)
-    return upcoming[0] if upcoming else None
+def upcoming_listed_expiries(listed: Sequence[date], today: date) -> List[date]:
+    return sorted(d for d in listed if d > today)
+
+
+def next_weekly_expiry(
+    listed: Sequence[date],
+    today: date,
+    skip: Optional[int] = None,
+) -> Optional[date]:
+    """Listed expiry ``skip`` steps after the nearest upcoming one.
+
+    skip 0 is the nearest upcoming expiry. skip 1 is the one after that.
+    Dates come from the instrument master, so holiday shifts are already applied.
+    """
+    steps = int(SAFE_CALENDAR_CONFIG["weekly_expiry_skip"] if skip is None else skip)
+    upcoming = upcoming_listed_expiries(listed, today)
+    if steps < 0 or len(upcoming) <= steps:
+        return None
+    return upcoming[steps]
 
 
 def next_month_expiry(monthly: Sequence[date], today: date) -> Optional[date]:
@@ -227,13 +247,19 @@ def plan_legs(
 ) -> Tuple[int, List[Dict[str, Any]], List[str]]:
     """(ATM, legs, problems). Legs carry side, right, strike, expiry, and lots."""
     atm = atm_strike(spot, int(cfg["strike_step"]))
-    weekly = next_weekly_expiry(listed, today)
+    skip = int(cfg["weekly_expiry_skip"])
+    weekly = next_weekly_expiry(listed, today, skip)
     month = month_expiry if month_expiry is not None else next_month_expiry(monthly, today)
     problems: List[str] = []
     if month is None:
         problems.append("No next-month NIFTY monthly expiry is listed in the instrument master.")
     if weekly is None:
-        problems.append("No upcoming NIFTY weekly expiry is listed in the instrument master.")
+        upcoming = upcoming_listed_expiries(listed, today)
+        need = skip + 1
+        problems.append(
+            f"Need {need} listed NIFTY expiries after today for the weekly sell legs "
+            f"(skip {skip}); only {len(upcoming)} listed."
+        )
     legs = []
     for spec in cfg["legs"]:
         expiry = month if spec["expiry"] == "NEXT_MONTH" else weekly
