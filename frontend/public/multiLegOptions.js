@@ -2375,7 +2375,7 @@
       var head = '<p class="mlo-meta">NIFTY spot <strong>' + esc(fmtPlain(plan.spot)) + "</strong>" +
         " · ATM " + esc(fmtPlain(plan.atm, 0)) +
         (asOf ? " · " + esc(asOf) + " IST" : "") +
-        " · " + (plan.market_open ? "Market open" : "Market closed (last traded prices)") + "</p>";
+        " · " + (plan.market_open ? "Market open" : "Market closed — entries use last traded prices (LTP)") + "</p>";
       var cfg = plan.config || {};
       var checks = safeCheckRow("VIX", plan.vix) +
         safeCheckRow("Premium", plan.premium, cfg.premium_unit_note) +

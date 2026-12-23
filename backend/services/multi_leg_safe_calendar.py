@@ -566,7 +566,6 @@ def _choice_summary(
     legs: Sequence[Dict[str, Any]],
     premium: Optional[Dict[str, Any]],
     vix_ok: bool,
-    market_open: bool,
     data_problems: Sequence[str],
     recommended: bool,
 ) -> Dict[str, Any]:
@@ -578,8 +577,6 @@ def _choice_summary(
     if premium is not None and not premium.get("ok") and premium.get("value") is not None:
         problems.append(premium["message"])
     problems.extend(data_problems)
-    if not market_open:
-        problems.append("NSE market is closed")
     month = months[0] if months else None
     week = weeks[0] if weeks else None
     return {
@@ -722,11 +719,11 @@ def compute_plan(
             options = [
                 _choice_summary(
                     choice, selected_label, legs, plan["premium"], plan["vix"]["ok"],
-                    market_open, priced_problems, choice == plan["recommended_month_choice"],
+                    priced_problems, choice == plan["recommended_month_choice"],
                 ),
                 _choice_summary(
                     other_choice, other_label, alt_legs, alt_premium, plan["vix"]["ok"],
-                    market_open, alt_problems, other_choice == plan["recommended_month_choice"],
+                    alt_problems, other_choice == plan["recommended_month_choice"],
                 ),
             ]
             options.sort(key=lambda row: 0 if row["choice"] == MONTH_CHOICE_NEXT else 1)
@@ -739,10 +736,6 @@ def compute_plan(
         if plan["premium"]["value"] is not None:
             gate_problems.append(plan["premium"]["message"])
     problems = gate_problems + list(dict.fromkeys(data_problems))
-    if not market_open:
-        problems.append(
-            "NSE market is closed (trading days 09:15–15:30 IST). Prices shown are the last traded prices."
-        )
     plan["problems"] = problems
     plan["can_create"] = not problems
     plan["signature"] = _signature(legs) if legs else ""
@@ -761,7 +754,11 @@ def create_safe_calendar(
     cfg: Dict[str, Any] = SAFE_CALENDAR_CONFIG,
     month_choice: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Re-run the plan with fresh prices for the chosen expiry and record only when every check passes."""
+    """Re-run the plan with fresh LTPs for the chosen expiry and record only when every check passes.
+
+    Paper Safe Calendar trades can be created at any time. Entry price is each
+    leg's last traded price. Exit alerts still fire only in market hours.
+    """
     clock = mlo.ist_now(now)
     plan = compute_plan(clock, cfg, month_choice=month_choice)
     if not plan["can_create"]:

@@ -301,15 +301,20 @@ def test_preview_missing_spot_vix_and_ltp(monkeypatch):
     assert any("instrument master" in p for p in plan["problems"])
 
 
-def test_preview_when_market_is_closed(monkeypatch):
+def test_preview_when_market_is_closed_still_allows_paper_create(monkeypatch):
     _market(monkeypatch)
-    evening = IST.localize(datetime(2026, 12, 18, 18, 0))
+    evening = IST.localize(datetime(2026, 12, 18, 20, 0))
     plan = safe.compute_plan(evening)
-    assert plan["market_open"] is False and plan["can_create"] is False
-    assert plan["legs"] and plan["premium"]["ok"]
-    assert plan["problems"][-1].startswith("NSE market is closed")
+    assert plan["market_open"] is False and plan["can_create"] is True
+    assert plan["legs"] and plan["premium"]["ok"] and plan["vix"]["ok"]
+    assert all(leg["ltp"] is not None for leg in plan["legs"])
+    assert not any("market is closed" in p.lower() for p in plan["problems"])
+    sunday = IST.localize(datetime(2026, 12, 20, 20, 0))
+    weekend = safe.compute_plan(sunday)
+    assert weekend["market_open"] is False and weekend["can_create"] is True
     holiday = IST.localize(datetime(2026, 12, 25, 11, 0))
-    assert safe.compute_plan(holiday)["market_open"] is False
+    closed_holiday = safe.compute_plan(holiday)
+    assert closed_holiday["market_open"] is False and closed_holiday["can_create"] is True
 
 
 def test_day_19_has_no_late_month_option(monkeypatch):
@@ -450,6 +455,51 @@ def test_create_records_tagged_calendar_with_lot_sizes(monkeypatch):
     assert [l["leg_pnl"] for l in legs] == [0.0] * 5
 
 
+def test_paper_create_after_hours_uses_ltp_and_creation_time(monkeypatch):
+    _market(monkeypatch)
+    db = _bind_db(monkeypatch)
+    evening = IST.localize(datetime(2026, 12, 18, 20, 0))
+    monkeypatch.setattr(mlo, "ist_today", lambda now=None: evening.date())
+    preview = safe.compute_plan(evening)
+    assert preview["can_create"] is True
+    out = safe.create_safe_calendar(preview["signature"], evening)
+    assert out["created"] is True
+    header = _params(db, "INSERT INTO multi_leg_trades")[0]
+    assert header["is_paper"] is True
+    legs = _params(db, "INSERT INTO multi_leg_trade_legs")
+    assert [l["entry_price"] for l in legs] == [leg["ltp"] for leg in preview["legs"]]
+    assert all(l["entry_time"] == evening for l in legs)
+
+    sunday = IST.localize(datetime(2026, 12, 20, 20, 0))
+    monkeypatch.setattr(mlo, "ist_today", lambda now=None: sunday.date())
+    weekend = safe.compute_plan(sunday)
+    assert weekend["can_create"] is True
+    created = safe.create_safe_calendar(weekend["signature"], sunday)
+    assert created["created"] is True
+
+
+def test_after_hours_still_blocks_missing_ltp_and_failed_gates(monkeypatch):
+    evening = IST.localize(datetime(2026, 12, 18, 20, 0))
+    _market(monkeypatch, prices={(25600, "PE", date(2026, 12, 29)): None})
+    plan = safe.compute_plan(evening)
+    assert plan["can_create"] is False
+    assert "No LTP for SELL PE 25600 (29-Dec-26)." in plan["problems"]
+
+    _market(monkeypatch, vix=20.4)
+    plan = safe.compute_plan(evening)
+    assert plan["can_create"] is False
+    assert any("India VIX 20.4 is above 19" in p for p in plan["problems"])
+
+    _market(monkeypatch, prices={
+        (26000, "PE", date(2027, 1, 25)): 200.0,
+        (26000, "CE", date(2027, 1, 25)): 200.0,
+    })
+    plan = safe.compute_plan(evening)
+    assert plan["can_create"] is False
+    assert plan["premium"]["ok"] is False
+    assert any("Premium" in p or "premium" in p.lower() for p in plan["problems"])
+
+
 def test_create_is_blocked_when_a_gate_fails_or_the_plan_moved(monkeypatch):
     created = []
     monkeypatch.setattr(mlo, "create_trade", lambda body: created.append(body) or {"trade_no": 1})
@@ -459,9 +509,6 @@ def test_create_is_blocked_when_a_gate_fails_or_the_plan_moved(monkeypatch):
     assert out["message"].startswith("Not created: India VIX 20.4 is above 19")
 
     _market(monkeypatch)
-    evening = IST.localize(datetime(2026, 12, 18, 18, 0))
-    assert safe.create_safe_calendar(None, evening)["message"].startswith("Not created: NSE market is closed")
-
     out = safe.create_safe_calendar("BUY:PE:25900:2027-01-25:4|stale", FRI_18_DEC)
     assert out["created"] is False and "changed since the preview" in out["message"]
     assert created == []
