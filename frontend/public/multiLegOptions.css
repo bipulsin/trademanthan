@@ -220,10 +220,40 @@ body.mlo-page .right-panel {
     vertical-align: middle;
 }
 
+.mlo-report-id .mlo-badge-paper {
+    margin-left: 6px;
+}
+
 .mlo-badge-paper {
-    border-color: rgba(232, 164, 74, 0.9);
-    background: rgba(232, 140, 48, 0.18);
-    color: #f3c56a;
+    margin-left: 0;
+    margin-right: 2px;
+    border-color: #d4922a;
+    background: #d4922a;
+    color: #fff;
+    padding: 2px 7px;
+    line-height: 1.2;
+    align-self: center;
+}
+
+.mlo-report-group td {
+    padding: 8px 6px 4px;
+    color: #d7c49a;
+    font-family: var(--font-display);
+    letter-spacing: 0.02em;
+}
+
+.mlo-report-day td {
+    padding-top: 4px;
+    font-family: "IBM Plex Mono", ui-monospace, monospace;
+    font-size: 0.82rem;
+    color: #cbb98a;
+}
+
+.mlo-report-group-meta {
+    color: var(--muted);
+    font-family: var(--font-body);
+    font-size: 0.75rem;
+    font-weight: 400;
 }
 
 .mlo-trade.is-paper {
@@ -353,6 +383,7 @@ body.mlo-page .right-panel {
 
 .mlo-row-actions {
     display: flex;
+    align-items: center;
     gap: 6px;
     margin-left: auto;
 }

@@ -283,9 +283,29 @@
     return isSafeCalendar(t) ? "Safe Calendar" : typeLabel(t && t.trade_type);
   }
 
+  function vixOneDecimal(value) {
+    if (value == null || value === "" || Number.isNaN(Number(value))) return "—";
+    return Number(value).toFixed(1);
+  }
+
+  /** Active-card VIX: close two sessions back, previous close, current or last close. */
   function safeVixText(t) {
-    var vix = t && t.safe_calendar && t.safe_calendar.vix;
-    return (vix && vix.text) || "VIX —";
+    var points = t && t.safe_calendar && t.safe_calendar.vix && t.safe_calendar.vix.points;
+    if (!points || !points.length) return "—";
+    var vals = points.slice(-3).map(function (p) { return vixOneDecimal(p && p.value); });
+    while (vals.length < 3) vals.unshift("—");
+    if (vals.every(function (v) { return v === "—"; })) return "—";
+    return vals.join(" - ");
+  }
+
+  function liveThenPaper(trades) {
+    var live = [];
+    var paper = [];
+    (trades || []).forEach(function (t) {
+      if (t && t.is_paper) paper.push(t);
+      else live.push(t);
+    });
+    return live.concat(paper);
   }
 
   /** "27 Jan", plus "'27" when it is not the current IST year. */
@@ -1511,7 +1531,7 @@
   }
 
   function paperBadge(t) {
-    return t && t.is_paper ? '<span class="mlo-badge mlo-badge-paper">PAPER · Forward test</span>' : "";
+    return t && t.is_paper ? '<span class="mlo-badge mlo-badge-paper">PAPER</span>' : "";
   }
 
   function pnlSplitHtml(trades) {
@@ -1752,7 +1772,6 @@
         '<div class="mlo-row-summary">' +
           '<span class="mlo-row-hold">' +
             rowField("Trade No", t.trade_no == null ? "—" : t.trade_no, "", "mlo-row-no") +
-            paperBadge(t) +
           "</span>" +
           rowField("Instrument and Type", t.instrument + " · " + tradeTypeText(t), "", "mlo-row-identity") +
           '<span class="mlo-row-meta">' +
@@ -1768,6 +1787,7 @@
           "</span>" +
           rowField("P&L", money(t.total_pnl, inst), pnlClass(t.total_pnl), "mlo-row-pnl") +
           '<span class="mlo-row-actions">' +
+            paperBadge(t) +
             iconButton("edit", "Edit", "fa-pen") +
             iconButton("delete", "Delete", "fa-trash") +
             (String(t.status || "ACTIVE").toUpperCase() === "CLOSED"
@@ -1780,7 +1800,7 @@
   }
 
   function renderActive(trades, orphans) {
-    activeTrades = trades || [];
+    activeTrades = liveThenPaper(trades || []);
     if (orphans) orphanLegs = orphans;
     if (assignFieldFocused()) return;
     var host = $("mloActive");
@@ -1810,6 +1830,55 @@
     return 0;
   }
 
+  var REPORT_MONTHS = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
+
+  function exitDayKey(iso) {
+    var d = new Date(iso);
+    if (isNaN(d.getTime())) {
+      var raw = String(iso || "").slice(0, 10);
+      return /^\d{4}-\d{2}-\d{2}$/.test(raw) ? raw : "";
+    }
+    try {
+      var parts = new Intl.DateTimeFormat("en-CA", {
+        timeZone: "Asia/Kolkata",
+        year: "numeric",
+        month: "2-digit",
+        day: "2-digit",
+      }).format(d);
+      if (/^\d{4}-\d{2}-\d{2}$/.test(parts)) return parts;
+    } catch (e) { /* fall through */ }
+    return String(iso).slice(0, 10);
+  }
+
+  function reportDayLabel(day) {
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(day)) return day || "—";
+    var mo = Number(day.slice(5, 7)) - 1;
+    return day.slice(8, 10) + "-" + (MONTHS_SHORT[mo] || day.slice(5, 7)) + "-" + day.slice(0, 4);
+  }
+
+  function reportMonthLabel(day) {
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(day)) return "—";
+    var mo = Number(day.slice(5, 7)) - 1;
+    return (REPORT_MONTHS[mo] || day.slice(5, 7)) + " " + day.slice(0, 4);
+  }
+
+  function groupMoney(rows) {
+    var total = 0;
+    var n = 0;
+    (rows || []).forEach(function (t) {
+      if (!t || t.total_pnl == null || t.total_pnl === "" || Number.isNaN(Number(t.total_pnl))) return;
+      total += Number(t.total_pnl);
+      n += 1;
+    });
+    return n ? inr(total) : "—";
+  }
+
+  function reportGroupHead(kind, label, rows) {
+    return '<tr class="mlo-report-group mlo-report-' + kind + '"><td colspan="5">' +
+      esc(label) + ' <span class="mlo-report-group-meta">' + rows.length +
+      " · " + esc(groupMoney(rows)) + "</span></td></tr>";
+  }
+
   function renderReport() {
     var rows = reportRows.filter(function (t) {
       return !!(t && t.exit_date);
@@ -1821,7 +1890,49 @@
       body.innerHTML = '<tr><td colspan="5" class="mlo-empty">No exited trades for these filters.</td></tr>';
       return;
     }
-    body.innerHTML = rows.map(function (t, idx) {
+    var months = [];
+    var monthIndex = {};
+    rows.forEach(function (t) {
+      var day = exitDayKey(t.exit_date) || "unknown";
+      var month = day.slice(0, 7);
+      if (!monthIndex[month]) {
+        monthIndex[month] = { key: month, days: [], dayIndex: {}, rows: [] };
+        months.push(monthIndex[month]);
+      }
+      var bucket = monthIndex[month];
+      bucket.rows.push(t);
+      if (!bucket.dayIndex[day]) {
+        bucket.dayIndex[day] = { key: day, rows: [] };
+        bucket.days.push(bucket.dayIndex[day]);
+      }
+      bucket.dayIndex[day].rows.push(t);
+    });
+    months.sort(function (a, b) { return a.key < b.key ? 1 : a.key > b.key ? -1 : 0; });
+    var ordered = [];
+    months.forEach(function (month) {
+      month.days.sort(function (a, b) { return a.key < b.key ? 1 : a.key > b.key ? -1 : 0; });
+      month.days.forEach(function (day) {
+        day.rows = liveThenPaper(day.rows);
+        day.rows.forEach(function (t) { ordered.push(t); });
+      });
+    });
+    rows = ordered;
+    var html = [];
+    var idx = 0;
+    months.forEach(function (month) {
+      html.push(reportGroupHead("month", reportMonthLabel(month.days[0] && month.days[0].key), month.rows));
+      month.days.forEach(function (day) {
+        html.push(reportGroupHead("day", reportDayLabel(day.key), day.rows));
+        day.rows.forEach(function (t) {
+          html.push(reportTradeRows(t, idx));
+          idx += 1;
+        });
+      });
+    });
+    body.innerHTML = html.join("");
+  }
+
+  function reportTradeRows(t, idx) {
       var inst = t.instrument;
       var calendar = isCalendarType(t);
       var legs = (t.legs || []).map(function (leg) {
@@ -1853,7 +1964,6 @@
         '<table class="mlo-table mlo-report-leg-table"><thead><tr>' +
         "<th>Side</th><th>CE/PE</th><th>Strike</th><th>Entry</th><th>Exit or LTP</th><th>Leg P&L</th></tr></thead><tbody>" +
         legs + "</tbody></table></td></tr>";
-    }).join("");
   }
 
   async function loadActive(refreshQuotes) {
