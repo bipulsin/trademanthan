@@ -44,6 +44,47 @@ body.mlo-page .right-panel {
 
 .mlo-safe-card { width: min(640px, 100%); }
 
+.mlo-safe-months {
+    margin: 8px 0 12px;
+    padding: 10px 12px;
+    border: 1px solid var(--line);
+    border-radius: 10px;
+}
+
+.mlo-safe-months > p {
+    margin: 0 0 8px;
+    color: var(--muted);
+    font-size: 0.86rem;
+}
+
+.mlo-safe-month {
+    display: flex;
+    align-items: flex-start;
+    gap: 8px;
+    margin: 6px 0;
+    cursor: pointer;
+}
+
+.mlo-safe-month span .mlo-meta {
+    display: block;
+    margin-top: 2px;
+}
+
+.mlo-safe-month.is-on { color: #fff; }
+
+.mlo-safe-rec {
+    display: inline-block;
+    margin-left: 6px;
+    font-family: "IBM Plex Mono", ui-monospace, monospace;
+    font-size: 0.68rem;
+    letter-spacing: 0.04em;
+    text-transform: uppercase;
+    color: #f0d48a;
+    border: 1px solid rgba(232, 184, 74, 0.7);
+    border-radius: 999px;
+    padding: 1px 7px;
+}
+
 .mlo-safe-check {
     display: flex;
     align-items: flex-start;

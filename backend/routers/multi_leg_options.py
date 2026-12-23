@@ -115,6 +115,8 @@ class SyncBody(BaseModel):
 class SafeCalendarBody(BaseModel):
     # Legs signature from the preview the user confirmed. A different plan is not created.
     signature: Optional[str] = None
+    # NEXT_MONTH or LATE_MONTH. From the 20th the default is LATE_MONTH.
+    month_choice: Optional[str] = None
 
 
 def _call(fn, *args, **kwargs):
@@ -183,9 +185,12 @@ def active(_user: User = Depends(_auth_user)) -> Dict[str, Any]:
 
 
 @router.get("/safe-calendar/preview")
-def safe_calendar_preview(_user: User = Depends(_auth_user)) -> Dict[str, Any]:
+def safe_calendar_preview(
+    month_choice: Optional[str] = Query(None),
+    _user: User = Depends(_auth_user),
+) -> Dict[str, Any]:
     """Dry run of Safe Calendar-NIFTY: legs, LTPs, VIX and premium checks. Nothing is saved."""
-    return compute_plan()
+    return compute_plan(month_choice=month_choice)
 
 
 @router.post("/safe-calendar")
@@ -194,7 +199,9 @@ def safe_calendar_create(
     _user: User = Depends(_auth_user),
 ) -> Dict[str, Any]:
     """Record a Safe Calendar-NIFTY journal trade when every check passes. No broker order."""
-    return _call(create_safe_calendar, body.signature if body is not None else None)
+    signature = body.signature if body is not None else None
+    choice = body.month_choice if body is not None else None
+    return _call(create_safe_calendar, signature, month_choice=choice)
 
 
 @router.post("/sync/upstox")

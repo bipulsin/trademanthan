@@ -13,6 +13,10 @@ the listed ones (26 Jan 2027 Republic Day → 25 Jan 2027 contract):
   month is the first monthly expiry on or after today, so on 21 Dec 2026 this is
   25 Jan 2027. Once December's monthly has expired (30-31 Dec) the front month
   is January and next month rolls to February.
+- late month: from ``late_month_from_day`` (the 20th) onward, the monthly after
+  that next-month contract (23 Dec 2026 → 23 Feb 2027). The preview recommends
+  late month and the user confirms next month or late month. Weekly sell legs
+  stay on the next weekly expiry either way.
 """
 from __future__ import annotations
 
@@ -51,7 +55,12 @@ SAFE_CALENDAR_CONFIG: Dict[str, Any] = {
     "premium_legs": (1, 2),
     "session_open": (9, 15),
     "session_close": (15, 30),
+    # From this day of the month, the buy legs may use the late-month expiry.
+    "late_month_from_day": 20,
 }
+
+MONTH_CHOICE_NEXT = "NEXT_MONTH"
+MONTH_CHOICE_LATE = "LATE_MONTH"
 
 PREMIUM_UNIT_NOTE = "Premium is in option points per unit (PE LTP + CE LTP), not rupees per lot."
 
@@ -173,17 +182,53 @@ def next_month_expiry(monthly: Sequence[date], today: date) -> Optional[date]:
     return upcoming[1] if len(upcoming) >= 2 else None
 
 
+def late_month_expiry(monthly: Sequence[date], today: date) -> Optional[date]:
+    """Monthly after the normal next-month expiry. 23 Dec 2026 → 23 Feb 2027."""
+    normal = next_month_expiry(monthly, today)
+    if normal is None:
+        return None
+    after = sorted(d for d in monthly if d > normal)
+    return after[0] if after else None
+
+
+def late_month_available(today: date, cfg: Dict[str, Any] = SAFE_CALENDAR_CONFIG) -> bool:
+    return today.day >= int(cfg["late_month_from_day"])
+
+
+def resolve_month_choice(
+    choice: Optional[str],
+    today: date,
+    cfg: Dict[str, Any] = SAFE_CALENDAR_CONFIG,
+) -> str:
+    """Late month is the default from the configured day. Before that day, always next month."""
+    if not late_month_available(today, cfg):
+        return MONTH_CHOICE_NEXT
+    token = str(choice or "").strip().upper().replace("-", "_").replace(" ", "_")
+    if token in ("", "LATE", "LATE_MONTH", "LATEMONTH"):
+        return MONTH_CHOICE_LATE
+    if token in ("NEXT", "NEXT_MONTH", "NEXTMONTH", "NORMAL"):
+        return MONTH_CHOICE_NEXT
+    return MONTH_CHOICE_LATE
+
+
+def month_expiry_for(choice: str, monthly: Sequence[date], today: date) -> Optional[date]:
+    if choice == MONTH_CHOICE_LATE:
+        return late_month_expiry(monthly, today)
+    return next_month_expiry(monthly, today)
+
+
 def plan_legs(
     spot: float,
     today: date,
     listed: Sequence[date],
     monthly: Sequence[date],
     cfg: Dict[str, Any] = SAFE_CALENDAR_CONFIG,
+    month_expiry: Optional[date] = None,
 ) -> Tuple[int, List[Dict[str, Any]], List[str]]:
     """(ATM, legs, problems). Legs carry side, right, strike, expiry, and lots."""
     atm = atm_strike(spot, int(cfg["strike_step"]))
     weekly = next_weekly_expiry(listed, today)
-    month = next_month_expiry(monthly, today)
+    month = month_expiry if month_expiry is not None else next_month_expiry(monthly, today)
     problems: List[str] = []
     if month is None:
         problems.append("No next-month NIFTY monthly expiry is listed in the instrument master.")
@@ -432,8 +477,109 @@ def _signature(legs: Sequence[Dict[str, Any]]) -> str:
     )
 
 
-def compute_plan(now: Optional[datetime] = None, cfg: Dict[str, Any] = SAFE_CALENDAR_CONFIG) -> Dict[str, Any]:
-    """Dry run: legs, prices, VIX and premium checks. Nothing is written."""
+def _public_legs(legs: Sequence[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    return [
+        {
+            **{k: v for k, v in leg.items() if k != "expiry"},
+            "expiry": leg["expiry"].isoformat() if leg.get("expiry") else None,
+            "expiry_label": fmt_day(leg.get("expiry")),
+        }
+        for leg in legs
+    ]
+
+
+def _resolve_and_price(
+    instrument: str,
+    legs: List[Dict[str, Any]],
+    cfg: Dict[str, Any],
+    ltps: Optional[Dict[str, Optional[float]]] = None,
+) -> Tuple[List[str], Optional[Dict[str, Any]], List[str]]:
+    """Attach contract keys, fetch LTPs when not supplied, and score the premium gate."""
+    data_problems: List[str] = []
+    for leg in legs:
+        if leg["expiry"] is None:
+            continue
+        try:
+            contract = mlo.resolve_option_contract(instrument, leg["strike"], leg["option_type"], leg["expiry"])
+        except mlo.MultiLegValidationError as exc:
+            data_problems.append(
+                f"Contract not found for {leg['option_type']} {leg['strike']} {fmt_day(leg['expiry'])}: {exc}"
+            )
+            continue
+        leg["instrument_key"] = contract["instrument_key"]
+        leg["contract_lot_size"] = int(contract["lot_size"])
+        leg["qty"] = leg["lots"] * int(contract["lot_size"])
+        listed_exp = contract.get("expiry")
+        if isinstance(listed_exp, date) and not isinstance(listed_exp, datetime):
+            leg["expiry"] = listed_exp
+    keys = [leg["instrument_key"] for leg in legs if leg.get("instrument_key")]
+    if ltps is None:
+        try:
+            ltps = mlo._fetch_ltps(keys) if keys else {}
+        except Exception as exc:
+            logger.info("safe calendar leg quotes failed: %s", exc)
+            ltps = {}
+    for leg in legs:
+        leg["ltp"] = ltps.get(leg.get("instrument_key")) if leg.get("instrument_key") else None
+        if leg.get("instrument_key") and leg["ltp"] is None:
+            data_problems.append(
+                f"No LTP for {leg['side']} {leg['option_type']} {leg['strike']} ({fmt_day(leg['expiry'])})."
+            )
+    premium = None
+    by_no = {leg["leg"]: leg for leg in legs}
+    first, second = (by_no.get(n) for n in cfg["premium_legs"])
+    if first and second:
+        premium = premium_gate(first, second, cfg)
+    return keys, premium, data_problems
+
+
+def _choice_summary(
+    choice: str,
+    label: str,
+    legs: Sequence[Dict[str, Any]],
+    premium: Optional[Dict[str, Any]],
+    vix_ok: bool,
+    market_open: bool,
+    data_problems: Sequence[str],
+    recommended: bool,
+) -> Dict[str, Any]:
+    months = [leg["expiry"] for leg in legs if leg.get("expiry_kind") == "NEXT_MONTH" and leg.get("expiry")]
+    weeks = [leg["expiry"] for leg in legs if leg.get("expiry_kind") == "NEXT_WEEKLY" and leg.get("expiry")]
+    problems: List[str] = []
+    if not vix_ok:
+        problems.append("VIX check failed")
+    if premium is not None and not premium.get("ok") and premium.get("value") is not None:
+        problems.append(premium["message"])
+    problems.extend(data_problems)
+    if not market_open:
+        problems.append("NSE market is closed")
+    month = months[0] if months else None
+    week = weeks[0] if weeks else None
+    return {
+        "choice": choice,
+        "label": label,
+        "recommended": recommended,
+        "expiry": month.isoformat() if isinstance(month, date) else None,
+        "expiry_label": fmt_day(month if isinstance(month, date) else None),
+        "weekly_expiry": week.isoformat() if isinstance(week, date) else None,
+        "weekly_label": fmt_day(week if isinstance(week, date) else None),
+        "premium": premium,
+        "legs": _public_legs(legs),
+        "can_create": not problems and bool(legs),
+        "signature": _signature(legs) if legs else "",
+    }
+
+
+def compute_plan(
+    now: Optional[datetime] = None,
+    cfg: Dict[str, Any] = SAFE_CALENDAR_CONFIG,
+    month_choice: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Dry run: legs, prices, VIX and premium checks. Nothing is written.
+
+    From ``late_month_from_day`` the buy-leg expiry defaults to late month.
+    ``month_choice`` NEXT_MONTH or LATE_MONTH selects which one is scored.
+    """
     clock = mlo.ist_now(now)
     today = clock.date()
     instrument = cfg["instrument"]
@@ -444,6 +590,8 @@ def compute_plan(now: Optional[datetime] = None, cfg: Dict[str, Any] = SAFE_CALE
     except Exception as exc:
         logger.info("safe calendar spot/VIX quote failed: %s", exc)
         spot, vix = None, None
+    late_ok = late_month_available(today, cfg)
+    choice = resolve_month_choice(month_choice, today, cfg)
     plan: Dict[str, Any] = {
         "ok": True,
         "can_create": False,
@@ -454,6 +602,13 @@ def compute_plan(now: Optional[datetime] = None, cfg: Dict[str, Any] = SAFE_CALE
         "atm": None,
         "next_month_expiry": None,
         "weekly_expiry": None,
+        "month_choice": choice,
+        "late_month_available": False,
+        "recommended_month_choice": MONTH_CHOICE_LATE if late_ok else MONTH_CHOICE_NEXT,
+        "late_month_from_day": int(cfg["late_month_from_day"]),
+        "normal_next_month_expiry": None,
+        "late_month_expiry": None,
+        "expiry_options": [],
         "legs": [],
         "vix": vix_gate(vix, cfg),
         "premium": None,
@@ -463,6 +618,7 @@ def compute_plan(now: Optional[datetime] = None, cfg: Dict[str, Any] = SAFE_CALE
             "premium_min": cfg["premium_min"],
             "premium_max": cfg["premium_max"],
             "premium_unit_note": PREMIUM_UNIT_NOTE,
+            "late_month_from_day": int(cfg["late_month_from_day"]),
         },
         "signature": "",
     }
@@ -473,44 +629,82 @@ def compute_plan(now: Optional[datetime] = None, cfg: Dict[str, Any] = SAFE_CALE
         listed, monthly = listed_expiries(instrument)
         if not listed:
             data_problems.append("NIFTY option contracts are not loaded from the instrument master.")
-        atm, legs, expiry_problems = plan_legs(spot, today, listed, monthly, cfg)
+        normal = next_month_expiry(monthly, today)
+        late = late_month_expiry(monthly, today) if late_ok else None
+        plan["normal_next_month_expiry"] = normal.isoformat() if normal else None
+        plan["late_month_expiry"] = late.isoformat() if late else None
+        plan["late_month_available"] = bool(late_ok and late is not None and normal is not None and late != normal)
+        if choice == MONTH_CHOICE_LATE and not plan["late_month_available"]:
+            choice = MONTH_CHOICE_NEXT
+            plan["month_choice"] = choice
+        selected_month = late if choice == MONTH_CHOICE_LATE else normal
+        atm, legs, expiry_problems = plan_legs(
+            spot, today, listed, monthly, cfg, month_expiry=selected_month
+        )
         plan["atm"] = atm
         if listed:
             data_problems.extend(expiry_problems)
-        for leg in legs:
-            if leg["expiry"] is None:
-                continue
+
+        alt_legs: List[Dict[str, Any]] = []
+        if plan["late_month_available"]:
+            other = normal if choice == MONTH_CHOICE_LATE else late
+            _, alt_legs, _ = plan_legs(spot, today, listed, monthly, cfg, month_expiry=other)
+            # Resolve both books before one quote batch.
+            for book in (legs, alt_legs):
+                for leg in book:
+                    if leg["expiry"] is None or leg.get("instrument_key"):
+                        continue
+                    try:
+                        contract = mlo.resolve_option_contract(
+                            instrument, leg["strike"], leg["option_type"], leg["expiry"]
+                        )
+                    except mlo.MultiLegValidationError:
+                        continue
+                    leg["instrument_key"] = contract["instrument_key"]
+                    leg["contract_lot_size"] = int(contract["lot_size"])
+                    leg["qty"] = leg["lots"] * int(contract["lot_size"])
+                    listed_exp = contract.get("expiry")
+                    if isinstance(listed_exp, date) and not isinstance(listed_exp, datetime):
+                        leg["expiry"] = listed_exp
+            keys = list(dict.fromkeys(
+                [leg["instrument_key"] for leg in legs + alt_legs if leg.get("instrument_key")]
+            ))
             try:
-                contract = mlo.resolve_option_contract(instrument, leg["strike"], leg["option_type"], leg["expiry"])
-            except mlo.MultiLegValidationError as exc:
-                data_problems.append(f"Contract not found for {leg['option_type']} {leg['strike']} {fmt_day(leg['expiry'])}: {exc}")
-                continue
-            leg["instrument_key"] = contract["instrument_key"]
-            leg["contract_lot_size"] = int(contract["lot_size"])
-            leg["qty"] = leg["lots"] * int(contract["lot_size"])
-            listed_exp = contract.get("expiry")
-            if isinstance(listed_exp, date) and not isinstance(listed_exp, datetime):
-                leg["expiry"] = listed_exp
-        keys = [leg["instrument_key"] for leg in legs if leg.get("instrument_key")]
-        try:
-            ltps = mlo._fetch_ltps(keys) if keys else {}
-        except Exception as exc:
-            logger.info("safe calendar leg quotes failed: %s", exc)
-            ltps = {}
-        for leg in legs:
-            leg["ltp"] = ltps.get(leg.get("instrument_key")) if leg.get("instrument_key") else None
-            if leg.get("instrument_key") and leg["ltp"] is None:
-                data_problems.append(
-                    f"No LTP for {leg['side']} {leg['option_type']} {leg['strike']} ({fmt_day(leg['expiry'])})."
-                )
-        by_no = {leg["leg"]: leg for leg in legs}
-        first, second = (by_no.get(n) for n in cfg["premium_legs"])
-        if first and second:
-            plan["premium"] = premium_gate(first, second, cfg)
+                ltps = mlo._fetch_ltps(keys) if keys else {}
+            except Exception as exc:
+                logger.info("safe calendar leg quotes failed: %s", exc)
+                ltps = {}
+            _, plan["premium"], priced_problems = _resolve_and_price(instrument, legs, cfg, ltps)
+            data_problems.extend(priced_problems)
+            _, alt_premium, alt_problems = _resolve_and_price(instrument, alt_legs, cfg, ltps)
+        else:
+            _, plan["premium"], priced_problems = _resolve_and_price(instrument, legs, cfg)
+            data_problems.extend(priced_problems)
+            alt_premium = None
+            alt_problems = []
+
         months = [leg["expiry"] for leg in legs if leg["expiry_kind"] == "NEXT_MONTH" and leg["expiry"]]
         weeks = [leg["expiry"] for leg in legs if leg["expiry_kind"] == "NEXT_WEEKLY" and leg["expiry"]]
         plan["next_month_expiry"] = months[0].isoformat() if months else None
         plan["weekly_expiry"] = weeks[0].isoformat() if weeks else None
+
+        if plan["late_month_available"]:
+            selected_label = "Late month" if choice == MONTH_CHOICE_LATE else "Next month"
+            other_choice = MONTH_CHOICE_NEXT if choice == MONTH_CHOICE_LATE else MONTH_CHOICE_LATE
+            other_label = "Next month" if other_choice == MONTH_CHOICE_NEXT else "Late month"
+            options = [
+                _choice_summary(
+                    choice, selected_label, legs, plan["premium"], plan["vix"]["ok"],
+                    market_open, priced_problems, choice == plan["recommended_month_choice"],
+                ),
+                _choice_summary(
+                    other_choice, other_label, alt_legs, alt_premium, plan["vix"]["ok"],
+                    market_open, alt_problems, other_choice == plan["recommended_month_choice"],
+                ),
+            ]
+            options.sort(key=lambda row: 0 if row["choice"] == MONTH_CHOICE_NEXT else 1)
+            plan["expiry_options"] = options
+
     gate_problems = []
     if not plan["vix"]["ok"]:
         gate_problems.append(plan["vix"]["message"])
@@ -525,14 +719,7 @@ def compute_plan(now: Optional[datetime] = None, cfg: Dict[str, Any] = SAFE_CALE
     plan["problems"] = problems
     plan["can_create"] = not problems
     plan["signature"] = _signature(legs) if legs else ""
-    plan["legs"] = [
-        {
-            **{k: v for k, v in leg.items() if k != "expiry"},
-            "expiry": leg["expiry"].isoformat() if leg.get("expiry") else None,
-            "expiry_label": fmt_day(leg.get("expiry")),
-        }
-        for leg in legs
-    ]
+    plan["legs"] = _public_legs(legs)
     plan["message"] = (
         "All checks passed. Confirm to record the trade (journal only, no broker order)."
         if plan["can_create"]
@@ -545,10 +732,11 @@ def create_safe_calendar(
     expected_signature: Optional[str] = None,
     now: Optional[datetime] = None,
     cfg: Dict[str, Any] = SAFE_CALENDAR_CONFIG,
+    month_choice: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Re-run the plan with fresh prices and record the trade only when every check passes."""
+    """Re-run the plan with fresh prices for the chosen expiry and record only when every check passes."""
     clock = mlo.ist_now(now)
-    plan = compute_plan(clock, cfg)
+    plan = compute_plan(clock, cfg, month_choice=month_choice)
     if not plan["can_create"]:
         return {
             "ok": False,

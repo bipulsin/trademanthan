@@ -2301,6 +2301,7 @@
 
   var safePlan = null;
   var safeBusy = false;
+  var safeMonthChoice = null;
 
   function fmtPlain(n, digits) {
     if (n == null || n === "" || Number.isNaN(Number(n))) return "—";
@@ -2315,8 +2316,28 @@
       (note ? '<div class="mlo-meta">' + esc(note) + "</div>" : "") + "</div></div>";
   }
 
+  function safeMonthPicker(plan) {
+    if (!plan || !plan.late_month_available || !(plan.expiry_options || []).length) return "";
+    var fromDay = plan.late_month_from_day || (plan.config && plan.config.late_month_from_day) || 20;
+    var rows = plan.expiry_options.map(function (opt) {
+      var checked = opt.choice === plan.month_choice ? " checked" : "";
+      var rec = opt.recommended ? ' <span class="mlo-safe-rec">Recommended</span>' : "";
+      var prem = opt.premium && opt.premium.value != null
+        ? " · premium " + fmtPlain(opt.premium.value) + (opt.premium.ok ? " (in range)" : " (outside 800–1,200)")
+        : "";
+      return '<label class="mlo-safe-month' + (opt.choice === plan.month_choice ? " is-on" : "") + '">' +
+        '<input type="radio" name="mloSafeMonth" value="' + esc(opt.choice) + '"' + checked + ">" +
+        "<span><strong>" + esc(opt.label) + ":</strong> " + esc(opt.expiry_label || "—") + rec +
+        '<span class="mlo-meta">' + esc(prem.replace(/^ · /, "")) + "</span></span></label>";
+    }).join("");
+    return '<div class="mlo-safe-months" role="radiogroup" aria-label="Buy-leg expiry">' +
+      "<p>From the " + esc(fromDay) + "th, choose the buy-leg expiry. Sell legs stay on the next weekly expiry. Nothing is created until you confirm.</p>" +
+      rows + "</div>";
+  }
+
   function renderSafePlan(plan, errorText) {
     safePlan = plan || null;
+    if (plan && plan.month_choice) safeMonthChoice = plan.month_choice;
     var body = $("mloSafeBody");
     var err = $("mloSafeErr");
     if (!plan) {
@@ -2342,12 +2363,21 @@
           "<th>Leg</th><th>Side</th><th>Lots (qty)</th><th>CE/PE</th><th>Strike</th><th>Expiry</th><th>LTP</th></tr></thead><tbody>" +
           rows + "</tbody></table></div>"
         : "";
+      var monthLabel = (plan.legs || []).filter(function (l) { return l.expiry_kind === "NEXT_MONTH"; }).map(function (l) { return l.expiry_label; })[0] || "—";
+      var weekLabel = (plan.legs || []).filter(function (l) { return l.expiry_kind === "NEXT_WEEKLY"; }).map(function (l) { return l.expiry_label; })[0] || "—";
       var expiries = plan.next_month_expiry || plan.weekly_expiry
-        ? '<p class="mlo-meta">Next month ' + esc((plan.legs || []).filter(function (l) { return l.expiry_kind === "NEXT_MONTH"; }).map(function (l) { return l.expiry_label; })[0] || "—") +
-          " · Next weekly " + esc((plan.legs || []).filter(function (l) { return l.expiry_kind === "NEXT_WEEKLY"; }).map(function (l) { return l.expiry_label; })[0] || "—") + "</p>"
+        ? '<p class="mlo-meta">' + esc(plan.month_choice === "LATE_MONTH" ? "Late month " : "Next month ") +
+          esc(monthLabel) + " · Next weekly " + esc(weekLabel) + "</p>"
         : "";
-      body.innerHTML = head + checks + expiries + table +
+      body.innerHTML = head + safeMonthPicker(plan) + checks + expiries + table +
         '<p class="mlo-meta mlo-safe-note">Journal entry only. Entry price = current LTP, entry time = now. No broker order is placed.</p>';
+      body.querySelectorAll('input[name="mloSafeMonth"]').forEach(function (input) {
+        input.addEventListener("change", function () {
+          if (!input.checked || input.value === safeMonthChoice) return;
+          safeMonthChoice = input.value;
+          loadSafePlan();
+        });
+      });
     }
     var message = errorText || (plan && !plan.can_create ? plan.message : "");
     err.hidden = !message;
@@ -2355,12 +2385,18 @@
     $("mloSafeConfirm").disabled = safeBusy || !(plan && plan.can_create);
   }
 
+  function safePreviewPath() {
+    return safeMonthChoice
+      ? "/safe-calendar/preview?month_choice=" + encodeURIComponent(safeMonthChoice)
+      : "/safe-calendar/preview";
+  }
+
   async function loadSafePlan() {
     $("mloSafeConfirm").disabled = true;
     $("mloSafeBody").innerHTML = '<p class="mlo-meta">Checking NIFTY spot, India VIX, and option prices…</p>';
     $("mloSafeErr").hidden = true;
     try {
-      renderSafePlan(await api("/safe-calendar/preview"));
+      renderSafePlan(await api(safePreviewPath()));
     } catch (e) {
       renderSafePlan(null, (e && e.message) || "Could not compute the Safe Calendar legs");
     }
@@ -2368,6 +2404,7 @@
 
   function openSafeModal() {
     safePlan = null;
+    safeMonthChoice = null;
     $("mloSafeModal").hidden = false;
     loadSafePlan();
   }
@@ -2383,7 +2420,7 @@
     try {
       var data = await api("/safe-calendar", {
         method: "POST",
-        body: JSON.stringify({ signature: safePlan.signature }),
+        body: JSON.stringify({ signature: safePlan.signature, month_choice: safePlan.month_choice || safeMonthChoice }),
       });
       if (data && data.created) {
         closeSafeModal();
