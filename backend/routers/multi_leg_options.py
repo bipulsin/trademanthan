@@ -27,6 +27,7 @@ from backend.services.multi_leg_options import (
     list_instruments,
     list_ladder_report,
     list_report,
+    pnl_split,
     refresh_active_quotes,
     suggested_expiry,
     update_trade,
@@ -174,6 +175,7 @@ def quote_one(
 def quotes_active(_user: User = Depends(_auth_user)) -> Dict[str, Any]:
     payload = refresh_active_quotes()
     payload.update(journal_orphan_state())
+    payload["pnl_split"] = pnl_split(payload.get("trades") or [])
     return payload
 
 
@@ -181,7 +183,13 @@ def quotes_active(_user: User = Depends(_auth_user)) -> Dict[str, Any]:
 def active(_user: User = Depends(_auth_user)) -> Dict[str, Any]:
     trades = list_active()
     annotate_adjustment_alerts(trades)
-    return {"ok": True, "count": len(trades), "trades": trades, **journal_orphan_state()}
+    return {
+        "ok": True,
+        "count": len(trades),
+        "trades": trades,
+        "pnl_split": pnl_split(trades),
+        **journal_orphan_state(),
+    }
 
 
 @router.get("/safe-calendar/preview")
@@ -263,6 +271,7 @@ def report(
     trade_type: Optional[str] = Query(None),
     date_from: Optional[str] = Query(None),
     date_to: Optional[str] = Query(None),
+    paper: Optional[str] = Query(None),
     _user: User = Depends(_auth_user),
 ) -> Dict[str, Any]:
     trades = _call(
@@ -272,6 +281,7 @@ def report(
         trade_type=trade_type,
         date_from=date_from,
         date_to=date_to,
+        paper=paper,
     )
     return {"ok": True, "count": len(trades), "trades": trades}
 

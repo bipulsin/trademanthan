@@ -17,7 +17,7 @@
     <link rel="stylesheet" href="left-menu.css?v=3.48" />
     <link rel="stylesheet" href="theme.css?v=1.4" />
     <link rel="stylesheet" href="stockOptions.css?v=28" />
-    <link rel="stylesheet" href="multiLegOptions.css?v=24" />
+    <link rel="stylesheet" href="multiLegOptions.css?v=25" />
 </head>
 <body class="stock-options-page theme-page left-menu-web-hamburger stock-options-body mlo-page" data-theme="dark">
     <div class="mobile-title-bar">
@@ -83,6 +83,13 @@
                                 <option value="">Any</option>
                                 <option value="CLOSED" selected>Closed</option>
                                 <option value="ACTIVE">Active</option>
+                            </select>
+                        </label>
+                        <label>Mode
+                            <select id="mloFPaper">
+                                <option value="">All</option>
+                                <option value="LIVE">Live</option>
+                                <option value="PAPER">Paper</option>
                             </select>
                         </label>
                         <label>From <input id="mloFFrom" type="date" /></label>
@@ -222,6 +229,6 @@
     <script src="left-menu.js?v=3.92"></script>
     <script src="multiLegPayoff.js?v=6"></script>
     <script src="ladderReportGroups.js?v=1"></script>
-    <script src="multiLegOptions.js?v=33"></script>
+    <script src="multiLegOptions.js?v=34"></script>
 </body>
 </html>

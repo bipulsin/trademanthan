@@ -656,7 +656,10 @@ def _multi_leg_trades() -> List[Dict[str, Any]]:
         pnl = trade.get("total_pnl")
         if pnl is None or not _symbol_ok(sym):
             continue
-        row = _row("multi_leg_options", sym, pnl=pnl, label="ACTIVE")
+        paper = bool(trade.get("is_paper"))
+        if paper:
+            sym = f"PAPER {sym}"
+        row = _row("multi_leg_options", sym, pnl=pnl, label="PAPER" if paper else "ACTIVE")
         if trade.get("id"):
             row["id"] = str(trade["id"])
         ratio = trade.get("ltp_ratio")

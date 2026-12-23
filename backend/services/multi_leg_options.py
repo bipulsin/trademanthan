@@ -72,6 +72,8 @@ ACCEPTED_TRADE_TYPES = TRADE_TYPES + ("UNCLASSIFIED",)
 MULTI_EXPIRY_TRADE_TYPES = ("CALENDAR",)
 # multi_leg_trades.strategy_tag: a named recipe on top of trade_type. Set only by
 # its own create endpoint; Edit never changes it.
+# multi_leg_trades.is_paper: True only for Safe Calendar-NIFTY forward tests.
+# Edit and close leave the flag alone. Existing rows default to LIVE (false).
 SAFE_CALENDAR_TAG = "SAFE_CALENDAR"
 STRATEGY_TAGS = (SAFE_CALENDAR_TAG,)
 INDIA_VIX_KEY = "NSE_INDEX|India VIX"
@@ -1933,6 +1935,10 @@ def _ensure_trade_numbers(conn) -> None:
     conn.execute(text(
         "ALTER TABLE multi_leg_trades ADD COLUMN IF NOT EXISTS strategy_tag TEXT"
     ))
+    conn.execute(text(
+        "ALTER TABLE multi_leg_trades ADD COLUMN IF NOT EXISTS "
+        "is_paper BOOLEAN NOT NULL DEFAULT FALSE"
+    ))
 
 
 def ensure_multi_leg_tables() -> None:
@@ -2176,7 +2182,7 @@ def _load_trade_rows(db, trade_id: Optional[str] = None, where_sql: str = "", pa
                    t.trade_no, t.max_profit, t.green_zone_ce, t.green_zone_pe,
                    t.adj_alert_first_date, t.exit_adj_alert_first_date,
                    t.adj_alert_first_triggered_at, t.exit_adj_alert_first_triggered_at,
-                   t.strategy_tag, t.created_at, t.updated_at,
+                   t.strategy_tag, t.is_paper, t.created_at, t.updated_at,
                    l.id AS leg_id, l.qualifier, l.side, l.option_type, l.strike_price, l.leg_expiry_date,
                    l.entry_price, l.entry_time, l.exit_price, l.exit_time, l.ltp, l.delta,
                    l.lot_size, l.instrument_key, l.leg_pnl, l.upstox_order_id, l.sort_order
@@ -2329,7 +2335,45 @@ def _public_trade(header: Dict[str, Any], legs: Sequence[Dict[str, Any]]) -> Dic
         from backend.services.multi_leg_safe_calendar import trade_expiries
 
         out["safe_calendar"] = trade_expiries(public_legs)
+    out["is_paper"] = _as_flag(header.get("is_paper"))
     return out
+
+
+def _as_flag(raw: Any) -> bool:
+    """Postgres booleans, plus the text forms a driver might return."""
+    if isinstance(raw, bool):
+        return raw
+    if raw in (1, 0):
+        return bool(raw)
+    return str(raw or "").strip().lower() in ("t", "true", "1", "yes")
+
+
+def is_paper_trade(trade: Dict[str, Any]) -> bool:
+    return _as_flag((trade or {}).get("is_paper"))
+
+
+def pnl_split(trades: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
+    """Live and paper P&L kept apart so a forward test is not mixed into live totals."""
+    live = 0.0
+    paper = 0.0
+    live_n = 0
+    paper_n = 0
+    for trade in trades or []:
+        pnl = _as_float(trade.get("total_pnl"))
+        if pnl is None:
+            continue
+        if is_paper_trade(trade):
+            paper += pnl
+            paper_n += 1
+        else:
+            live += pnl
+            live_n += 1
+    return {
+        "live_pnl": round(live, 4),
+        "paper_pnl": round(paper, 4),
+        "live_count": live_n,
+        "paper_count": paper_n,
+    }
 
 
 def _calendar_header_expiry(trade_type: Any, legs: Sequence[Dict[str, Any]], fallback: date) -> date:
@@ -2434,11 +2478,11 @@ def create_trade(body: Dict[str, Any]) -> Dict[str, Any]:
                 INSERT INTO multi_leg_trades (
                     id, trade_type, instrument, spot_price_entry, entry_date, expiry_date,
                     status, total_pnl, trade_no, max_profit, green_zone_ce, green_zone_pe,
-                    strategy_tag
+                    strategy_tag, is_paper
                 ) VALUES (
                     CAST(:id AS uuid), :trade_type, :instrument, :spot, :entry_date, :expiry_date,
                     :status, :pnl, :trade_no, :max_profit, :green_zone_ce, :green_zone_pe,
-                    :strategy_tag
+                    :strategy_tag, :is_paper
                 )
                 """
             ),
@@ -2456,6 +2500,7 @@ def create_trade(body: Dict[str, Any]) -> Dict[str, Any]:
                 "green_zone_ce": green_ce,
                 "green_zone_pe": green_pe,
                 "strategy_tag": strategy_tag,
+                "is_paper": bool(body.get("is_paper")) and strategy_tag == SAFE_CALENDAR_TAG,
             },
         )
         for i, leg in enumerate(legs):
@@ -2509,6 +2554,7 @@ def list_report(
     trade_type: Optional[str] = None,
     date_from: Optional[str] = None,
     date_to: Optional[str] = None,
+    paper: Optional[str] = None,
 ) -> List[Dict[str, Any]]:
     clauses: List[str] = ["t.trade_type <> 'LADDER'"]
     params: Dict[str, Any] = {}
@@ -2536,6 +2582,13 @@ def list_report(
     if end:
         clauses.append("t.entry_date <= :date_to")
         params["date_to"] = end
+    mode = str(paper or "").strip().upper()
+    if mode in ("PAPER", "1", "TRUE"):
+        clauses.append("COALESCE(t.is_paper, FALSE) = TRUE")
+    elif mode in ("LIVE", "0", "FALSE"):
+        clauses.append("COALESCE(t.is_paper, FALSE) = FALSE")
+    elif mode and mode != "ALL":
+        raise MultiLegValidationError("paper filter must be ALL, LIVE, or PAPER")
     where = " AND ".join(clauses)
     return _query_trades(where, params)
 

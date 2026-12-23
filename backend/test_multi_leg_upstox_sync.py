@@ -381,6 +381,12 @@ def test_assign_sets_trade_id(monkeypatch):
         def fetchone(self):
             return (1,)
 
+        def mappings(self):
+            return self
+
+        def first(self):
+            return {"is_paper": False}
+
     class DB:
         def execute(self, stmt, params=None):
             captured.append((str(stmt), params or {}))

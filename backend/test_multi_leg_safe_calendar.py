@@ -428,10 +428,11 @@ def test_create_records_tagged_calendar_with_lot_sizes(monkeypatch):
     preview = safe.compute_plan(FRI_18_DEC)
     out = safe.create_safe_calendar(preview["signature"], FRI_18_DEC)
     assert out["created"] is True
-    assert out["message"].startswith("Created Safe Calendar-NIFTY #42")
+    assert out["message"].startswith("Created PAPER Safe Calendar-NIFTY #42")
     header = _params(db, "INSERT INTO multi_leg_trades")[0]
     assert header["trade_type"] == "CALENDAR"
     assert header["strategy_tag"] == "SAFE_CALENDAR"
+    assert header["is_paper"] is True
     assert header["instrument"] == "NIFTY"
     assert header["spot"] == 25868.0
     assert header["expiry_date"] == date(2026, 12, 29)
@@ -610,8 +611,10 @@ def test_rolled_weekly_sell_legs_show_the_open_weekly(monkeypatch):
 def test_plain_calendar_and_other_types_have_no_safe_fields(monkeypatch):
     calendar = _public(monkeypatch, _header(strategy_tag=None), _safe_rows())
     assert "strategy_tag" not in calendar and "safe_calendar" not in calendar
+    assert calendar["is_paper"] is False
     straddle = _public(monkeypatch, _header(trade_type="STRADDLE", strategy_tag=None), _safe_rows()[2:4])
     assert "strategy_tag" not in straddle and "safe_calendar" not in straddle
+    assert straddle["is_paper"] is False
     # A tag on a trade later edited to another type no longer counts as Safe Calendar.
     retyped = _public(monkeypatch, _header(trade_type="IRON_FLY"), _safe_rows()[:4])
     assert "safe_calendar" not in retyped
@@ -803,3 +806,154 @@ def test_schema_adds_strategy_tag_column():
 
     mlo._ensure_trade_numbers(_Conn())
     assert any("ADD COLUMN IF NOT EXISTS strategy_tag TEXT" in s for s in statements)
+    assert any("ADD COLUMN IF NOT EXISTS is_paper BOOLEAN NOT NULL DEFAULT FALSE" in s for s in statements)
+
+
+def test_existing_trades_stay_live_when_is_paper_is_absent(monkeypatch):
+    trade = _public(monkeypatch, _header(), _safe_rows())
+    assert trade["is_paper"] is False
+    live = _public(monkeypatch, _header(is_paper=False), _safe_rows())
+    assert live["is_paper"] is False
+    paper = _public(monkeypatch, _header(is_paper=True), _safe_rows())
+    assert paper["is_paper"] is True
+
+
+def test_manual_create_cannot_flag_a_non_safe_trade_as_paper(monkeypatch):
+    db = _bind_db(monkeypatch)
+    monkeypatch.setattr(mlo, "resolve_option_contract", lambda *a: {"lot_size": 65, "instrument_key": "NSE_FO|1"})
+    mlo.create_trade({
+        "trade_type": "CALENDAR",
+        "instrument": "NIFTY",
+        "spot_price_entry": 26000,
+        "is_paper": True,
+        "legs": [
+            {"qualifier": "MAIN", "side": "BUY", "option_type": "CE", "strike_price": 26000,
+             "entry_price": 100, "entry_time": "2026-12-21T11:00:00+05:30", "leg_expiry_date": "2027-01-25"},
+            {"qualifier": "MAIN", "side": "SELL", "option_type": "CE", "strike_price": 26000,
+             "entry_price": 80, "entry_time": "2026-12-21T11:00:00+05:30", "leg_expiry_date": "2026-12-29"},
+        ],
+    })
+    header = _params(db, "INSERT INTO multi_leg_trades")[0]
+    assert header["is_paper"] is False
+
+
+def test_paper_exit_pnl_uses_the_same_formula(monkeypatch):
+    rows = _safe_rows()
+    rows[0].update(exit_price=110.0, exit_time=IST.localize(datetime(2026, 12, 22, 15, 0)))
+    rows[2].update(exit_price=80.0, exit_time=IST.localize(datetime(2026, 12, 22, 15, 0)))
+    trade = _public(monkeypatch, _header(is_paper=True), rows)
+    assert trade["is_paper"] is True
+    # Long put: (110 - 100) × 260. Short put: (100 - 80) × 65. Open legs stay at entry, so 0.
+    assert trade["legs"][0]["leg_pnl"] == 2600
+    assert trade["legs"][2]["leg_pnl"] == 1300
+    assert trade["total_pnl"] == 3900
+
+
+def test_pnl_split_keeps_paper_out_of_the_live_total():
+    split = mlo.pnl_split([
+        {"is_paper": False, "total_pnl": 100},
+        {"is_paper": True, "total_pnl": -40},
+        {"is_paper": False, "total_pnl": 25},
+    ])
+    assert split == {"live_pnl": 125.0, "paper_pnl": -40.0, "live_count": 2, "paper_count": 1}
+
+
+def test_paper_exit_alerts_carry_paper(monkeypatch):
+    trade = _safe_trade(monkeypatch, is_paper=True)
+    series = safe.vix_series(14.6, CLOSES, session_started=True)
+    alerts = safe.exit_alerts(trade, series, IST.localize(datetime(2026, 12, 18, 11, 0)))
+    assert alerts[0]["message"].startswith("Exit PAPER Safe Calendar-NIFTY #123:")
+    flat = safe.vix_series(15.5, CLOSES, session_started=True)
+    weekly = safe.exit_alerts(trade, flat, MON_21_DEC)
+    assert weekly[0]["message"].startswith("Exit PAPER Safe Calendar-NIFTY #123:")
+
+
+def test_ticker_labels_a_paper_trade(monkeypatch):
+    from backend.services import ticker_live
+
+    trade = _safe_trade(monkeypatch, is_paper=True)
+    trade["total_pnl"] = 500.0
+    monkeypatch.setattr(mlo, "list_active", lambda: [trade])
+    monkeypatch.setattr(mlo, "annotate_adjustment_alerts", lambda trades: trades)
+    rows = ticker_live._multi_leg_trades()
+    assert rows[0]["label"] == "PAPER"
+    assert str(rows[0].get("symbol") or rows[0].get("sym") or "").startswith("PAPER")
+
+
+def test_report_paper_filter(monkeypatch):
+    seen = {}
+
+    def capture(where, params=None):
+        seen["where"] = where
+        return []
+
+    monkeypatch.setattr(mlo, "_query_trades", capture)
+    mlo.list_report(paper="PAPER")
+    assert "COALESCE(t.is_paper, FALSE) = TRUE" in seen["where"]
+    mlo.list_report(paper="LIVE")
+    assert "COALESCE(t.is_paper, FALSE) = FALSE" in seen["where"]
+    mlo.list_report()
+    assert "is_paper" not in seen["where"]
+
+
+def test_broker_sync_ignores_paper_trades():
+    from backend.services.multi_leg_upstox_sync import _load_existing
+
+    sqls = []
+
+    class _Rows:
+        def __init__(self, rows):
+            self._rows = rows
+
+        def fetchall(self):
+            return []
+
+        def mappings(self):
+            return self
+
+        def all(self):
+            return []
+
+    class _DB:
+        def execute(self, stmt, params=None):
+            sqls.append(" ".join(str(stmt).split()))
+            return _Rows([])
+
+    _load_existing(_DB())
+    trade_sql = [s for s in sqls if "FROM multi_leg_trades" in s]
+    assert trade_sql
+    assert all("COALESCE" in s and "is_paper" in s and "FALSE" in s for s in trade_sql)
+
+
+def test_assign_orphan_rejects_a_paper_trade(monkeypatch):
+    from backend.services.multi_leg_upstox_sync import assign_orphan
+
+    class Result:
+        rowcount = 1
+
+        def mappings(self):
+            return self
+
+        def first(self):
+            return {"is_paper": True}
+
+    class DB:
+        def execute(self, stmt, params=None):
+            return Result()
+
+        def commit(self):
+            return None
+
+        def rollback(self):
+            return None
+
+        def close(self):
+            return None
+
+    monkeypatch.setattr("backend.services.multi_leg_upstox_sync.ensure_multi_leg_tables", lambda: None)
+    monkeypatch.setattr("backend.services.multi_leg_upstox_sync.SessionLocal", lambda: DB())
+    with pytest.raises(MultiLegValidationError, match="paper trade"):
+        assign_orphan(
+            "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa",
+            "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb",
+        )

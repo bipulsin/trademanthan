@@ -1506,7 +1506,33 @@
   function tradeChoiceLabel(t) {
     var num = t.trade_no != null ? String(t.trade_no) : "—";
     var label = num + " · " + t.instrument + " · " + tradeChoiceExpiry(t);
-    return isCalendarType(t) ? label + " · " + tradeTypeText(t) : label;
+    if (isCalendarType(t)) label += " · " + tradeTypeText(t);
+    return t && t.is_paper ? "PAPER · " + label : label;
+  }
+
+  function paperBadge(t) {
+    return t && t.is_paper ? '<span class="mlo-badge mlo-badge-paper">PAPER · Forward test</span>' : "";
+  }
+
+  function pnlSplitHtml(trades) {
+    var live = 0;
+    var paper = 0;
+    var liveN = 0;
+    var paperN = 0;
+    (trades || []).forEach(function (t) {
+      if (!t || t.total_pnl == null || t.total_pnl === "" || Number.isNaN(Number(t.total_pnl))) return;
+      if (t.is_paper) {
+        paper += Number(t.total_pnl);
+        paperN += 1;
+      } else {
+        live += Number(t.total_pnl);
+        liveN += 1;
+      }
+    });
+    if (!paperN) return "";
+    return '<p class="mlo-pnl-split">Live P&amp;L <strong class="' + pnlClass(live) + '">' + esc(inr(live)) +
+      "</strong> (" + liveN + ") · Paper P&amp;L <strong class=\"" + pnlClass(paper) + "\">" + esc(inr(paper)) +
+      "</strong> (" + paperN + ") · forward test, kept out of the live total</p>";
   }
 
   function rowField(label, value, extraClass, fieldClass) {
@@ -1722,10 +1748,11 @@
           "mlo-row-ratio"
         );
       }
-      return '<article class="mlo-trade so-card' + (open ? " is-open" : "") + '" data-id="' + esc(t.id) + '">' +
+      return '<article class="mlo-trade so-card' + (open ? " is-open" : "") + (t.is_paper ? " is-paper" : "") + '" data-id="' + esc(t.id) + '">' +
         '<div class="mlo-row-summary">' +
           '<span class="mlo-row-hold">' +
             rowField("Trade No", t.trade_no == null ? "—" : t.trade_no, "", "mlo-row-no") +
+            paperBadge(t) +
           "</span>" +
           rowField("Instrument and Type", t.instrument + " · " + tradeTypeText(t), "", "mlo-row-identity") +
           '<span class="mlo-row-meta">' +
@@ -1759,7 +1786,7 @@
     var host = $("mloActive");
     var empty = '<p class="mlo-empty">No active trades. Use + New Trade to record a straddle, iron fly, or iron condor.</p>';
     var cards = activeTrades.length ? activeTrades.map(tradeCard).join("") : empty;
-    host.innerHTML = renderOrphans(orphanLegs) + cards;
+    host.innerHTML = pnlSplitHtml(activeTrades) + renderOrphans(orphanLegs) + cards;
     activeTrades.forEach(function (t) {
       if (t.spot_ltp != null && !isNaN(Number(t.spot_ltp))) {
         lastInstrumentSpot[String(t.instrument || "").toUpperCase()] = Number(t.spot_ltp);
@@ -1815,7 +1842,7 @@
         '<td><span class="mlo-report-id"><button type="button" class="mlo-btn mlo-expand" data-idx="' + idx + '" aria-expanded="false">' +
         '<i class="fas fa-chevron-down mlo-report-chevron" aria-hidden="true"></i>' +
         esc(t.instrument) + "</button> " +
-        '<span class="mlo-meta">' + esc(tradeTypeText(t)) + "</span></span>" +
+        '<span class="mlo-meta">' + esc(tradeTypeText(t)) + "</span>" + paperBadge(t) + "</span>" +
         '<span class="mlo-report-sub">' + esc(tradeExpiryText(t)) + whenHtml + "</span></td>" +
         '<td data-label="Contract expiry">' + esc(calendar ? tradeExpiryText(t) : t.expiry_date) + "</td>" +
         '<td data-label="Entry date">' + esc(entryLabel) + "</td>" +
@@ -1852,6 +1879,7 @@
     add("status", "mloFStatus");
     add("date_from", "mloFFrom");
     add("date_to", "mloFTo");
+    add("paper", "mloFPaper");
     try {
       var data = await api("/trades/report" + (q.length ? "?" + q.join("&") : ""));
       reportRows = data.trades || [];
@@ -2370,7 +2398,7 @@
           esc(monthLabel) + " · Weekly expiry " + esc(weekLabel) + "</p>"
         : "";
       body.innerHTML = head + safeMonthPicker(plan) + checks + expiries + table +
-        '<p class="mlo-meta mlo-safe-note">Journal entry only. Entry price = current LTP, entry time = now. No broker order is placed.</p>';
+        '<p class="mlo-meta mlo-safe-note">Paper trade for forward testing. Journal entry only. Entry price = current LTP, entry time = now. No broker order is placed.</p>';
       body.querySelectorAll('input[name="mloSafeMonth"]').forEach(function (input) {
         input.addEventListener("change", function () {
           if (!input.checked || input.value === safeMonthChoice) return;

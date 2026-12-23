@@ -594,6 +594,7 @@ def _load_existing(db) -> Tuple[set, set]:
         """
         SELECT UPPER(TRIM(instrument)) AS instrument, expiry_date
         FROM multi_leg_trades
+        WHERE COALESCE(is_paper, FALSE) = FALSE
         """
     )).mappings().all()
     # A Calendar spans several expiries. Each leg expiry is claimed so a fill on
@@ -604,6 +605,7 @@ def _load_existing(db) -> Tuple[set, set]:
         FROM multi_leg_trades t
         JOIN multi_leg_trade_legs l ON l.trade_id = t.id
         WHERE t.trade_type = 'CALENDAR'
+          AND COALESCE(t.is_paper, FALSE) = FALSE
         """
     )).mappings().all()
     ids = {str(row[0]).strip() for row in id_rows if row and row[0]}
@@ -981,7 +983,7 @@ def list_orphans() -> List[Dict[str, Any]]:
 
 
 def list_assignable_trades() -> List[Dict[str, Any]]:
-    """Every journal trade, so an orphan can be attached by id or underlying+expiry."""
+    """Live journal trades only. Paper forward tests are not assignable."""
     ensure_multi_leg_tables()
     db = SessionLocal()
     try:
@@ -990,6 +992,7 @@ def list_assignable_trades() -> List[Dict[str, Any]]:
             SELECT CAST(id AS text) AS id, trade_no, trade_type, instrument,
                    expiry_date, status, entry_date
             FROM multi_leg_trades
+            WHERE COALESCE(is_paper, FALSE) = FALSE
             ORDER BY entry_date DESC, created_at DESC
             """
         )).mappings().all()
@@ -999,6 +1002,7 @@ def list_assignable_trades() -> List[Dict[str, Any]]:
             FROM multi_leg_trades t
             JOIN multi_leg_trade_legs l ON l.trade_id = t.id
             WHERE t.trade_type = 'CALENDAR'
+              AND COALESCE(t.is_paper, FALSE) = FALSE
             """
         )).mappings().all()
     finally:
@@ -1108,11 +1112,16 @@ def assign_orphan(leg_id: str, trade_id: str) -> Dict[str, Any]:
     db = SessionLocal()
     try:
         found = db.execute(
-            text("SELECT 1 FROM multi_leg_trades WHERE id = CAST(:id AS uuid)"),
+            text(
+                "SELECT COALESCE(is_paper, FALSE) AS is_paper "
+                "FROM multi_leg_trades WHERE id = CAST(:id AS uuid)"
+            ),
             {"id": trade},
-        ).fetchone()
+        ).mappings().first()
         if not found:
             raise MultiLegNotFound("trade not found")
+        if found.get("is_paper"):
+            raise MultiLegValidationError("broker fills cannot be assigned to a paper trade")
         result = db.execute(
             text(
                 """

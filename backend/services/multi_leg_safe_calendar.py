@@ -443,7 +443,8 @@ def exit_alerts(
     if not session_open(clock):
         return []
     today = clock.date()
-    name = f"Exit Safe Calendar-NIFTY #{trade.get('trade_no') if trade.get('trade_no') is not None else '?'}"
+    paper = "PAPER " if mlo.is_paper_trade(trade) else ""
+    name = f"Exit {paper}Safe Calendar-NIFTY #{trade.get('trade_no') if trade.get('trade_no') is not None else '?'}"
     out: List[Dict[str, Any]] = []
     tid = str(trade.get("id") or "")
     if series.get("declining"):
@@ -788,6 +789,7 @@ def create_safe_calendar(
         "entry_date": clock.date().isoformat(),
         "expiry_date": plan["weekly_expiry"],
         "strategy_tag": SAFE_CALENDAR_TAG,
+        "is_paper": True,
         "legs": [
             {
                 "qualifier": "MAIN",
@@ -808,7 +810,10 @@ def create_safe_calendar(
     return {
         "ok": True,
         "created": True,
-        "message": f"Created Safe Calendar-NIFTY #{no if no is not None else ''} (journal only, no broker order).",
+        "message": (
+            f"Created PAPER Safe Calendar-NIFTY #{no if no is not None else ''} "
+            "for forward testing (journal only, no broker order)."
+        ),
         "trade": trade,
         "preview": plan,
     }
