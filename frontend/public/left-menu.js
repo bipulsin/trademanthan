@@ -16,6 +16,7 @@ let isAuthenticated = false;
 const MENU_HTML_PATH = 'left-menu.html?v=3.60';
 const DISCLAIMER_SCRIPT_PATH = 'disclaimer.js?v=1.1';
 const NOTIFY_TRADE_CHANNEL_SCRIPT = 'notify-trade-channel.js?v=3';
+const SITE_FOOTER_SCRIPT_PATH = 'site-footer.js?v=1';
 const LEFT_MENU_VISIBILITY_STORAGE_KEY = 'tradentical_left_menu_visibility';
 const LEFT_MENU_ORDER_STORAGE_KEY = 'tradentical_left_menu_order';
 
@@ -84,7 +85,21 @@ class LeftMenu {
         return 'desktop';
     }
 
+    loadSiteFooterScript() {
+        if (window.__tmSiteFooterBooted || window.__tmSiteFooterLoading) return;
+        window.__tmSiteFooterLoading = true;
+        const script = document.createElement('script');
+        script.src = SITE_FOOTER_SCRIPT_PATH;
+        script.onload = () => { window.__tmSiteFooterLoading = false; };
+        script.onerror = () => {
+            window.__tmSiteFooterLoading = false;
+            console.warn('LeftMenu: failed to load site-footer.js');
+        };
+        document.head.appendChild(script);
+    }
+
     async init() {
+        this.loadSiteFooterScript();
         if (isAuthenticating) return;
         isAuthenticating = true;
 

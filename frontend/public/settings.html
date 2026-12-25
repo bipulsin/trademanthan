@@ -676,6 +676,24 @@
                     </div>
                 </div>
 
+                <!-- Desktop footer messages (admin) -->
+                <div class="settings-section" id="footerMessagesSettings">
+                    <div class="section-header">
+                        <h2><i class="fas fa-shoe-prints"></i> Desktop footer messages</h2>
+                        <p>Administrator only. Up to 4 messages scroll right to left on the desktop website footer. Leave a slot empty to hide it.</p>
+                    </div>
+                    <div class="setting-config" style="max-width:48rem;">
+                        <div class="form-group"><label for="footerMsg1">Message 1</label><textarea id="footerMsg1" rows="2" maxlength="400" style="width:100%;"></textarea></div>
+                        <div class="form-group"><label for="footerMsg2">Message 2</label><textarea id="footerMsg2" rows="2" maxlength="400" style="width:100%;"></textarea></div>
+                        <div class="form-group"><label for="footerMsg3">Message 3</label><textarea id="footerMsg3" rows="2" maxlength="400" style="width:100%;"></textarea></div>
+                        <div class="form-group"><label for="footerMsg4">Message 4</label><textarea id="footerMsg4" rows="2" maxlength="400" style="width:100%;"></textarea></div>
+                        <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
+                            <button type="button" class="btn btn-primary" id="footerMsgSave"><i class="fas fa-save"></i> Save footer messages</button>
+                            <span id="footerMsgStatus" class="settings-subtitle"></span>
+                        </div>
+                    </div>
+                </div>
+
                 <!-- Application Settings Section -->
                 <div class="settings-section">
                     <div class="section-header">
@@ -787,9 +805,10 @@
     <div id="notification" class="notification"></div>
 
     <!-- Scripts -->
-    <script src="left-menu.js?v=3.92"></script>
+    <script src="left-menu.js?v=3.94"></script>
     <script src="settings.js?v=1.4"></script>
     <script src="settings-ticker.js?v=4"></script>
+    <script src="settings-footer.js?v=1"></script>
     <script src="version.js?v=1.0"></script>
     <script src="cache-manager.js?v=1.1"></script>
 </body>

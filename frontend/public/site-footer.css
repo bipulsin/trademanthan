@@ -1,0 +1,93 @@
+/* Desktop-only TradeWithCTO footer band: 80% ticker + 20% copyright */
+.tm-site-footer {
+    display: none;
+}
+
+@media (min-width: 1025px) {
+    .tm-site-footer {
+        display: flex;
+        position: fixed;
+        left: 0;
+        right: 0;
+        bottom: 0;
+        z-index: 1200;
+        height: 38px;
+        align-items: stretch;
+        background: linear-gradient(180deg, #163528 0%, #0c1d16 100%);
+        border-top: 1px solid rgba(180, 210, 190, 0.18);
+        box-shadow: 0 -6px 18px rgba(0, 0, 0, 0.28);
+        color: #e8f5ee;
+        font-family: "DM Sans", "Segoe UI", sans-serif;
+        box-sizing: border-box;
+    }
+
+    body.tm-site-footer-on {
+        padding-bottom: 38px;
+    }
+
+    .tm-site-footer-ticker {
+        flex: 0 0 80%;
+        width: 80%;
+        overflow: hidden;
+        position: relative;
+        display: flex;
+        align-items: center;
+        mask-image: linear-gradient(90deg, transparent 0, #000 18px, #000 calc(100% - 18px), transparent 100%);
+        -webkit-mask-image: linear-gradient(90deg, transparent 0, #000 18px, #000 calc(100% - 18px), transparent 100%);
+    }
+
+    .tm-site-footer-track {
+        display: inline-flex;
+        align-items: center;
+        white-space: nowrap;
+        will-change: transform;
+        animation: tm-footer-scroll 42s linear infinite;
+    }
+
+    .tm-site-footer-ticker:hover .tm-site-footer-track {
+        animation-play-state: paused;
+    }
+
+    .tm-site-footer-item {
+        display: inline-block;
+        padding: 0 2.4rem;
+        font-size: 13px;
+        letter-spacing: 0.01em;
+        color: #e8f5ee;
+    }
+
+    .tm-site-footer-sep {
+        display: inline-block;
+        color: #3dba7a;
+        font-size: 11px;
+        padding: 0 0.2rem;
+    }
+
+    .tm-site-footer-copy {
+        flex: 0 0 20%;
+        width: 20%;
+        display: flex;
+        align-items: center;
+        justify-content: flex-end;
+        padding: 0 14px 0 10px;
+        border-left: 1px solid rgba(180, 210, 190, 0.18);
+        font-size: 11px;
+        line-height: 1.25;
+        text-align: right;
+        color: #c5ddd0;
+        box-sizing: border-box;
+    }
+}
+
+@keyframes tm-footer-scroll {
+    from { transform: translateX(0); }
+    to { transform: translateX(-50%); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+    .tm-site-footer-track {
+        animation: none;
+        padding-left: 16px;
+        white-space: normal;
+    }
+}

@@ -68,6 +68,7 @@ import backend.routers.kavach_bt_checkpoint as kavach_bt_checkpoint
 import backend.routers.ticker as ticker
 import backend.routers.analysis as analysis_page_router
 import backend.routers.left_menu_visibility as left_menu_visibility
+import backend.routers.footer_messages as footer_messages
 import backend.routers.active_futures as active_futures
 # OLD SCHEDULERS - DISABLED - Migrated to smart_future_algo
 # from backend.services.master_stock_scheduler import start_scheduler, stop_scheduler
@@ -709,6 +710,7 @@ app.include_router(ticker.router)
 app.include_router(analysis_page_router.router)
 app.include_router(left_menu_visibility.router, prefix="/api/left-menu")
 app.include_router(left_menu_visibility.router, prefix="/left-menu")
+app.include_router(footer_messages.router)
 
 # Create/migrate tables in a daemon thread so import + uvicorn bind is not blocked by long DB locks
 # (idle-in-transaction + migrations used to delay port 8000 for minutes → nginx 502).
