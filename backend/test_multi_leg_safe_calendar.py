@@ -576,7 +576,7 @@ def _header(**extra):
         "trade_type": "CALENDAR",
         "instrument": "NIFTY",
         "spot_price_entry": 25868,
-        "entry_date": date(2026, 12, 21),
+        "entry_date": date(2026, 12, 16),
         "expiry_date": date(2026, 12, 22),
         "status": "ACTIVE",
         "trade_no": 123,
@@ -671,8 +671,8 @@ CLOSES = [(date(2026, 12, 16), 16.4), (date(2026, 12, 17), 15.8), (date(2026, 12
 
 
 def test_vix_history_display_live_and_pre_open():
-    live = safe.vix_series(14.6, CLOSES, session_started=True)
-    assert live["text"] == "VIX 15.8 → 15.1 → 14.6 (today)"
+    live = safe.vix_series(14.6, CLOSES, session_started=True, today=date(2026, 12, 18))
+    assert live["text"] == "VIX 16.4 → 15.8 → 14.6 (today)"
     assert live["declining"] is True
     flat = safe.vix_series(15.1, CLOSES, session_started=True)
     assert flat["declining"] is False
@@ -680,6 +680,26 @@ def test_vix_history_display_live_and_pre_open():
     assert pre_open["text"] == "VIX 16.4 → 15.8 → 15.1 (last close 18-Dec-26)"
     assert pre_open["declining"] is None
     assert safe.vix_series(None, [], session_started=True)["text"] == "VIX —"
+
+
+def test_vix_chain_starts_on_the_trade_entry_day():
+    entered_today = safe.vix_series(
+        14.6, CLOSES, session_started=True, entry_date=date(2026, 12, 18), today=date(2026, 12, 18)
+    )
+    assert [p["value"] for p in entered_today["points"]] == [14.6]
+    assert entered_today["declining"] is None
+
+    one_day_old = safe.vix_series(
+        14.6, CLOSES, session_started=True, entry_date=date(2026, 12, 17), today=date(2026, 12, 18)
+    )
+    assert [p["value"] for p in one_day_old["points"]] == [15.8, 14.6]
+    assert one_day_old["declining"] is None
+
+    two_days_old = safe.vix_series(
+        14.6, CLOSES, session_started=True, entry_date=date(2026, 12, 16), today=date(2026, 12, 18)
+    )
+    assert [p["value"] for p in two_days_old["points"]] == [16.4, 15.8, 14.6]
+    assert two_days_old["declining"] is True
 
 
 def test_missing_daily_candle_keeps_the_last_trading_day(monkeypatch):
@@ -818,6 +838,10 @@ def test_annotate_adds_vix_and_alerts_and_hides_green_zone_alert(monkeypatch):
     mlo.annotate_adjustment_alerts(trades, {"NIFTY": 25868, "INDIA_VIX": 14.6}, now=now, persist=False)
     assert trade["adjustment_alert"] is False
     assert trade["safe_calendar"]["vix"]["text"] == "VIX 16.4 → 15.8 → 14.6 (today)"
+    young = _safe_trade(monkeypatch, entry_date=date(2026, 12, 18), trade_id="ffffffff-ffff-ffff-ffff-ffffffffffff")
+    mlo.annotate_adjustment_alerts([young], {"NIFTY": 25868, "INDIA_VIX": 14.6}, now=now, persist=False)
+    assert [p["value"] for p in young["safe_calendar"]["vix"]["points"]] == [14.6]
+    assert young["safe_exit_alert"] is False
     assert trade["safe_exit_alert"] is True
     assert "India VIX declining 3 days" in trade["safe_exit_message"]
     # Plain Calendar keeps its green-zone alert and gets no Safe Calendar fields.

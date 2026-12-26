@@ -443,22 +443,43 @@ def completed_vix_closes(
     return sorted(by_day.items())
 
 
-def vix_series(live: Optional[float], closes: Sequence[Tuple[date, float]], *, session_started: bool) -> Dict[str, Any]:
-    """Previous two closes then today's live value, oldest first.
+def vix_series(
+    live: Optional[float],
+    closes: Sequence[Tuple[date, float]],
+    *,
+    session_started: bool,
+    entry_date: Optional[date] = None,
+    today: Optional[date] = None,
+) -> Dict[str, Any]:
+    """VIX chain from the trade entry day, oldest first, at most three points.
 
-    Before the open (or on a holiday) today has no value yet, so the last three
-    closes are shown and the newest is labelled as the last close.
+    Days before ``entry_date`` are omitted. A trade entered today shows only
+    today's value; a one-day-old trade shows two values. Once three sessions
+    since entry exist, the latest three are shown.
     """
     closes = sorted(closes)
+    if entry_date is not None:
+        closes = [(day, close) for day, close in closes if day >= entry_date]
+    if today is not None:
+        closes = [(day, close) for day, close in closes if day <= today]
     points: List[Dict[str, Any]] = []
+    live_ok = live is not None and (entry_date is None or today is None or today >= entry_date)
     if session_started:
-        for day, close in closes[-2:]:
+        if today is not None:
+            closes = [(day, close) for day, close in closes if day < today]
+        keep = 2 if live_ok else 3
+        for day, close in closes[-keep:]:
             points.append({"date": day.isoformat(), "value": close, "kind": "close"})
-        if live is not None:
-            points.append({"date": None, "value": float(live), "kind": "live"})
+        if live_ok:
+            points.append({
+                "date": today.isoformat() if today is not None else None,
+                "value": float(live),
+                "kind": "live",
+            })
     else:
         for day, close in closes[-3:]:
             points.append({"date": day.isoformat(), "value": close, "kind": "close"})
+    points = points[-3:]
     values = [p["value"] for p in points]
     text = "VIX " + " → ".join(fmt_num(v) for v in values) if values else "VIX —"
     if values:
@@ -556,11 +577,18 @@ def annotate(trades: Sequence[Dict[str, Any]], vix_live: Optional[float], now: d
     closes = completed_vix_closes(clock, vix_live)
     if opened:
         closes = [(day, close) for day, close in closes if day < today]
-    series = vix_series(vix_live, closes, session_started=opened)
     for trade in safe:
         view = trade.setdefault("safe_calendar", {})
         if not view.get("expiry_text"):
             view.update(trade_expiries(trade.get("legs") or [], today))
+        entry = mlo._parse_date(trade.get("entry_date"))
+        series = vix_series(
+            vix_live,
+            closes,
+            session_started=opened,
+            entry_date=entry,
+            today=today,
+        )
         view["vix"] = series
         alerts = exit_alerts(trade, series, clock)
         view["exit_alerts"] = alerts

@@ -288,13 +288,19 @@
     return Number(value).toFixed(1);
   }
 
-  /** Active-card VIX: close two sessions back, previous close, current or last close. */
+  /** Active-card VIX: from the trade entry day, up to three sessions. No pre-entry days. */
   function safeVixText(t) {
     var points = t && t.safe_calendar && t.safe_calendar.vix && t.safe_calendar.vix.points;
     if (!points || !points.length) return "—";
-    var vals = points.slice(-3).map(function (p) { return vixOneDecimal(p && p.value); });
-    while (vals.length < 3) vals.unshift("—");
-    if (vals.every(function (v) { return v === "—"; })) return "—";
+    var entry = String((t && t.entry_date) || "").slice(0, 10);
+    var kept = [];
+    points.forEach(function (p) {
+      var day = p && p.date ? String(p.date).slice(0, 10) : "";
+      if (entry && day && day < entry) return;
+      kept.push(p);
+    });
+    var vals = kept.slice(-3).map(function (p) { return vixOneDecimal(p && p.value); });
+    if (!vals.length || vals.every(function (v) { return v === "—"; })) return "—";
     return vals.join(" - ");
   }
 
