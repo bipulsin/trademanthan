@@ -32,6 +32,8 @@ IST = pytz.timezone("Asia/Kolkata")
 SESSION_DISPLAY_CUTOVER = dt_time(9, 0)
 _job_lock = threading.Lock()
 _mem_snapshot: Optional[Dict[str, Any]] = None
+_ema_fill_lock = threading.Lock()
+_ema_fill_running = False
 
 
 def _now_ist(now: Optional[datetime] = None) -> datetime:
@@ -193,9 +195,86 @@ def _kick_sector_fill(now: Optional[datetime] = None) -> None:
         logger.debug("active_futures sector fill kick skipped", exc_info=True)
 
 
+def _rows_need_ema(payload: Optional[Dict[str, Any]]) -> bool:
+    rows = (payload or {}).get("rows") or []
+    return any(isinstance(row, dict) and "ema_bars" not in row for row in rows)
+
+
+def _apply_ema_fields(payload: Dict[str, Any], trends: Dict[str, Dict[str, Any]]) -> None:
+    for name in ("rows", "gainers", "losers"):
+        for row in payload.get(name) or []:
+            if not isinstance(row, dict):
+                continue
+            details = trends.get(str(row.get("symbol") or "")) or {}
+            row["ema20"] = details.get("ema20")
+            row["ema50"] = details.get("ema50")
+            row["ema_close"] = details.get("ema_close")
+            row["ema_bars"] = int(details.get("ema_bars") or 0)
+
+
+def _run_ema_fill() -> None:
+    """Patch EMA20/EMA50 onto a snapshot saved before those fields existed."""
+    global _ema_fill_running, _mem_snapshot
+    try:
+        payload = _mem_snapshot or dbp.load_snapshot()
+        if not payload or not _rows_need_ema(payload):
+            return
+        t = _now_ist()
+        as_of = session_date_for(t)
+        universe = load_stock_futures_universe()
+        if not universe:
+            return
+        trends = ensure_trends(
+            universe,
+            as_of=as_of,
+            include_today=include_today_candle(t) and shows_today_session(t),
+        )
+        if not _job_lock.acquire(timeout=60):
+            return
+        try:
+            live = _mem_snapshot or payload
+            if not _rows_need_ema(live):
+                return
+            patched = dict(live)
+            for name in ("rows", "gainers", "losers"):
+                patched[name] = [dict(row) if isinstance(row, dict) else row for row in (live.get(name) or [])]
+            _apply_ema_fields(patched, trends)
+            session = date.fromisoformat(str(patched.get("session_date") or as_of.isoformat())[:10])
+            dbp.save_snapshot(
+                patched,
+                session_date=session,
+                stale=bool(patched.get("stale")),
+                last_error=patched.get("last_error"),
+            )
+            _mem_snapshot = patched
+        finally:
+            _job_lock.release()
+    except Exception:
+        logger.warning("active_futures ema fill skipped", exc_info=True)
+    finally:
+        with _ema_fill_lock:
+            _ema_fill_running = False
+
+
+def _kick_ema_fill() -> None:
+    """Fill EMA fields on the cached snapshot when the daily trend cache predates them."""
+    global _ema_fill_running
+    try:
+        if not _rows_need_ema(_mem_snapshot):
+            return
+        with _ema_fill_lock:
+            if _ema_fill_running:
+                return
+            _ema_fill_running = True
+        threading.Thread(target=_run_ema_fill, daemon=True, name="active_futures_ema").start()
+    except Exception:
+        logger.debug("active_futures ema fill kick skipped", exc_info=True)
+
+
 def get_snapshot(*, refresh_if_empty: bool = True, now: Optional[datetime] = None) -> Dict[str, Any]:
     out = _get_snapshot(refresh_if_empty=refresh_if_empty, now=now)
     _kick_sector_fill(now)
+    _kick_ema_fill()
     return out
 
 

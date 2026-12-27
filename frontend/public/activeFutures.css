@@ -125,6 +125,33 @@ body.af-page .right-panel {
 
 .af-refresh:hover { border-color: var(--accent); color: var(--accent); }
 
+.af-trend-filter {
+    font-family: var(--font-body);
+    font-size: 12px;
+    font-weight: 600;
+    line-height: 1;
+    padding: 8px 11px;
+    border-radius: 999px;
+    border: 1px solid var(--line);
+    background: var(--bg2);
+    color: var(--muted);
+    cursor: pointer;
+    white-space: nowrap;
+}
+
+.af-trend-filter.is-active {
+    border-color: var(--accent);
+    background: rgba(61, 186, 122, 0.16);
+    color: #b8f5d0;
+}
+
+.af-trend-filter:hover { border-color: var(--accent); color: var(--text); }
+
+.af-trend-filter:focus-visible {
+    outline: 2px solid var(--glow);
+    outline-offset: 2px;
+}
+
 .af-stale, .af-error {
     margin: 0 0 12px;
     padding: 8px 12px;
@@ -565,6 +592,8 @@ body.af-page .right-panel {
     .af-heatmap-title { flex-wrap: wrap; row-gap: 6px; }
     .af-heatmap-aside { gap: 6px; }
     .af-hm-all { font-size: 11px; padding: 5px 9px; }
+    .af-trend-filter { font-size: 11px; padding: 6px 9px; }
+    .af-header-aside { flex-wrap: wrap; justify-content: flex-end; }
     .af-filter-bar { margin-top: -4px; font-size: 12.5px; padding: 6px 10px; }
 
     .af-col { padding: 10px 8px 6px; }

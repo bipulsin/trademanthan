@@ -15,6 +15,8 @@ SECTOR_STAR_N = 3
 TREND_UP = "up"
 TREND_DOWN = "down"
 TREND_FLAT = "flat"
+EMA_FAST = 20
+EMA_SLOW = 50
 
 STATE_UP = "UP"
 STATE_DOWN = "DOWN"
@@ -256,6 +258,86 @@ def compute_daily_trend(
         "candle_count": n,
         "insufficient": insufficient or n == 0,
     }
+
+
+def _closes(candles: Sequence[Dict[str, Any]]) -> List[float]:
+    closes: List[float] = []
+    for c in candles or []:
+        try:
+            px = float(c.get("close"))
+        except (TypeError, ValueError, AttributeError):
+            continue
+        if px == px and px > 0:
+            closes.append(px)
+    return closes
+
+
+def ema_last(closes: Sequence[float], period: int) -> Optional[float]:
+    """Last EMA value. Seeded with the SMA of the first `period` closes."""
+    if period <= 0 or len(closes) < period:
+        return None
+    ema = sum(float(x) for x in closes[:period]) / float(period)
+    k = 2.0 / (period + 1.0)
+    for px in closes[period:]:
+        ema = float(px) * k + ema * (1.0 - k)
+    return ema
+
+
+def attach_ema_fields(
+    details: Dict[str, Any],
+    candles: Sequence[Dict[str, Any]],
+) -> Dict[str, Any]:
+    """Daily EMA20 / EMA50 from the same completed closes used for the trend."""
+    closes = _closes(candles)
+    details["ema20"] = ema_last(closes, EMA_FAST)
+    details["ema50"] = ema_last(closes, EMA_SLOW)
+    details["ema_close"] = closes[-1] if closes else None
+    details["ema_bars"] = len(closes)
+    return details
+
+
+def _finite(value: Any) -> Optional[float]:
+    try:
+        n = float(value)
+    except (TypeError, ValueError):
+        return None
+    if n != n:
+        return None
+    return n
+
+
+def aligned_trend(row: Dict[str, Any]) -> str:
+    """
+    Daily trend used by the Trend aligned filter.
+
+    Up and down stay as the current pivot classification. Sideways names only
+    are rechecked: EMA20 above EMA50 and price above EMA20 → up; the reverse → down.
+    """
+    trend = str((row or {}).get("trend") or TREND_FLAT)
+    if trend == TREND_UP or trend == TREND_DOWN:
+        return trend
+    ema20 = _finite((row or {}).get("ema20"))
+    ema50 = _finite((row or {}).get("ema50"))
+    price = _finite((row or {}).get("ltp"))
+    if price is None:
+        price = _finite((row or {}).get("ema_close"))
+    if ema20 is None or ema50 is None or price is None:
+        return TREND_FLAT
+    if ema20 > ema50 and price > ema20:
+        return TREND_UP
+    if ema20 < ema50 and price < ema20:
+        return TREND_DOWN
+    return TREND_FLAT
+
+
+def trend_aligned_for_panel(row: Dict[str, Any], panel: str) -> bool:
+    """Gainers keep up or sideways. Losers keep down or sideways."""
+    bias = aligned_trend(row)
+    if panel == "gain":
+        return bias != TREND_DOWN
+    if panel == "lose":
+        return bias != TREND_UP
+    return True
 
 
 COLOR_GREEN = "green"
@@ -587,6 +669,10 @@ def build_row(
         "pct_display": format_pct_change(pct),
         "trend": t.get("trend") or TREND_FLAT,
         "trend_state": t.get("state"),
+        "ema20": t.get("ema20"),
+        "ema50": t.get("ema50"),
+        "ema_close": t.get("ema_close"),
+        "ema_bars": int(t.get("ema_bars") or 0),
         "future_symbol": future_symbol,
         "instrument_key": instrument_key,
         "sector_star": None,

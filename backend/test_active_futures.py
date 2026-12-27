@@ -10,8 +10,11 @@ from backend.services.active_futures.compute import (
     TREND_DOWN,
     TREND_FLAT,
     TREND_UP,
+    aligned_trend,
+    attach_ema_fields,
     attach_gainers_losers,
     build_row,
+    ema_last,
     build_tod_volume_averages,
     candle_color,
     compute_daily_trend,
@@ -32,6 +35,7 @@ from backend.services.active_futures.compute import (
     sort_gainers,
     sort_losers,
     split_gainers_losers,
+    trend_aligned_for_panel,
     weighted_sort_score,
 )
 from backend.services.active_futures.job import (
@@ -260,6 +264,57 @@ def _series_with_structure():
     ]
     bars.extend(swing)
     return _flat_then(bars)
+
+
+def test_ema_last_seeds_with_sma_then_smooths():
+    closes = [float(i) for i in range(1, 6)]
+    assert ema_last(closes, 5) == 3.0
+    assert ema_last(closes, 6) is None
+    stepped = ema_last([10.0, 10.0, 10.0, 16.0], 3)
+    # SMA seed 10, then 16 * 0.5 + 10 * 0.5
+    assert stepped is not None and abs(stepped - 13.0) < 1e-9
+
+
+def test_sideways_ema_recheck_only_when_pivot_trend_is_flat():
+    up = {
+        "trend": "flat",
+        "ltp": 110,
+        "ema20": 105,
+        "ema50": 100,
+    }
+    down = {
+        "trend": "flat",
+        "ltp": 90,
+        "ema20": 95,
+        "ema50": 100,
+    }
+    mixed = {
+        "trend": "flat",
+        "ltp": 102,
+        "ema20": 105,
+        "ema50": 100,
+    }
+    already_down = {"trend": "down", "ltp": 110, "ema20": 105, "ema50": 100}
+    assert aligned_trend(up) == TREND_UP
+    assert aligned_trend(down) == TREND_DOWN
+    assert aligned_trend(mixed) == TREND_FLAT
+    assert aligned_trend(already_down) == TREND_DOWN
+    assert trend_aligned_for_panel(up, "gain") is True
+    assert trend_aligned_for_panel(down, "gain") is False
+    assert trend_aligned_for_panel(mixed, "gain") is True
+    assert trend_aligned_for_panel(down, "lose") is True
+    assert trend_aligned_for_panel(up, "lose") is False
+    assert trend_aligned_for_panel({"trend": "up"}, "lose") is False
+    assert trend_aligned_for_panel({"trend": "down"}, "gain") is False
+
+
+def test_attach_ema_fields_uses_completed_closes():
+    candles = [{"close": float(100 + i)} for i in range(60)]
+    details = attach_ema_fields({}, candles)
+    assert details["ema_bars"] == 60
+    assert details["ema_close"] == 159.0
+    assert details["ema20"] is not None and details["ema50"] is not None
+    assert details["ema20"] > details["ema50"]
 
 
 def test_trend_insufficient_data_is_flat():

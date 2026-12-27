@@ -410,6 +410,63 @@ test("top-N applies to the filtered list", () => {
   assert.equal(els.afGainControls.hidden, false);
 });
 
+test("trend aligned filter keeps sideways and matching trends, and drops the opposite trend", () => {
+  const { t } = loadAfDom();
+  assert.equal(t.alignedTrend({ trend: "up", ltp: 90, ema20: 95, ema50: 100 }), "up");
+  assert.equal(t.alignedTrend({ trend: "flat", ltp: 110, ema20: 105, ema50: 100 }), "up");
+  assert.equal(t.alignedTrend({ trend: "flat", ltp: 90, ema20: 95, ema50: 100 }), "down");
+  assert.equal(t.alignedTrend({ trend: "flat", ltp: 102, ema20: 105, ema50: 100 }), "flat");
+  assert.equal(t.alignedTrend({ trend: "flat" }), "flat");
+
+  const data = snapshot([
+    { symbol: "UPG", sector_key: IT, pct_change: 2.2, sector: "x", trend: "up", rvol: 100 },
+    { symbol: "DNG", sector_key: IT, pct_change: 2.4, sector: "x", trend: "down", rvol: 100 },
+    {
+      symbol: "EMAUP",
+      sector_key: IT,
+      pct_change: 2.1,
+      ltp: 110,
+      sector: "x",
+      trend: "flat",
+      ema20: 105,
+      ema50: 100,
+      rvol: 100,
+    },
+    {
+      symbol: "EMADN",
+      sector_key: IT,
+      pct_change: 2.3,
+      ltp: 90,
+      sector: "x",
+      trend: "flat",
+      ema20: 95,
+      ema50: 100,
+      rvol: 100,
+    },
+    { symbol: "UPL", sector_key: IT, pct_change: -2.4, sector: "x", trend: "up", rvol: 100 },
+    { symbol: "DNL", sector_key: IT, pct_change: -2.2, sector: "x", trend: "down", rvol: 100 },
+  ]);
+  t.render(data);
+  const allGain = t.state().gain.slice().sort();
+  assert.ok(allGain.includes("DNG"));
+  assert.ok(allGain.includes("EMADN"));
+  t.setTrendAligned(true);
+  const gain = t.state().gain;
+  const lose = t.state().lose;
+  assert.equal(t.state().trendAligned, true);
+  assert.ok(gain.includes("UPG"));
+  assert.ok(gain.includes("EMAUP"));
+  assert.ok(gain.includes("INFY")); // sideways, EMA unavailable stays visible
+  assert.equal(gain.includes("DNG"), false);
+  assert.equal(gain.includes("EMADN"), false);
+  assert.ok(lose.includes("DNL"));
+  assert.ok(lose.includes("WIPRO"));
+  assert.equal(lose.includes("UPL"), false);
+  t.setTrendAligned(false);
+  assert.ok(t.state().gain.includes("DNG"));
+  assert.ok(t.state().lose.includes("UPL"));
+});
+
 test("heatmap cards are buttons carrying the sector key", () => {
   const t = loadAf().__afTest;
   const html = t.sectorCellHtml({ key: PSU, name: "PSU Bank", pct_change: 1 }, t.sectorScale([{ pct_change: 1 }]), null);

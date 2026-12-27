@@ -11,6 +11,7 @@ import pytz
 
 from backend.services.active_futures.compute import (
     MIN_DAILY_CANDLES,
+    attach_ema_fields,
     completed_daily_candles,
     compute_daily_trend,
 )
@@ -98,10 +99,10 @@ def resolve_trend_for_symbol(
     cache_key = (symbol, as_of.isoformat())
     if not force:
         hit = _mem.get(cache_key)
-        if hit:
+        if hit and "ema_bars" in hit:
             return hit
         cached = dbp.load_trend_cache(symbol, as_of)
-        if cached:
+        if cached and "ema_bars" in cached:
             _mem[cache_key] = cached
             return cached
 
@@ -135,6 +136,7 @@ def resolve_trend_for_symbol(
         time.sleep(_SLEEP_SEC)
 
     details = compute_daily_trend(completed)
+    attach_ema_fields(details, completed)
     details["source"] = source
     last_bar = None
     if completed:
@@ -165,5 +167,7 @@ def ensure_trends(
             )
         except Exception:
             logger.exception("active_futures trend failed %s", row.get("symbol"))
-            out[row["symbol"]] = compute_daily_trend([])
+            failed = compute_daily_trend([])
+            attach_ema_fields(failed, [])
+            out[row["symbol"]] = failed
     return out

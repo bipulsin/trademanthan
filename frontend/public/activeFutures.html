@@ -17,7 +17,7 @@
     <link rel="stylesheet" href="left-menu.css?v=3.48" />
     <link rel="stylesheet" href="theme.css?v=1.4" />
     <link rel="stylesheet" href="stockOptions.css?v=28" />
-    <link rel="stylesheet" href="activeFutures.css?v=10" />
+    <link rel="stylesheet" href="activeFutures.css?v=11" />
 </head>
 <body class="af-page stock-options-page theme-page left-menu-web-hamburger stock-options-body" data-theme="dark">
     <div class="mobile-title-bar">
@@ -38,6 +38,7 @@
             </div>
             <div class="af-header-aside">
                 <span class="af-updated" id="afUpdated">Last updated —</span>
+                <button type="button" class="af-trend-filter" id="afTrendAligned" aria-pressed="false" title="Gainers: upward or sideways daily trend. Losers: downward or sideways. Sideways names are rechecked with EMA20 and EMA50.">Trend aligned</button>
                 <button type="button" class="af-refresh" id="afRefresh" title="Reload data" aria-label="Reload data">
                     <i class="fas fa-sync-alt"></i>
                 </button>
@@ -130,6 +131,6 @@
     </main>
     </div>
     <script src="left-menu.js?v=3.94"></script>
-    <script src="activeFutures.js?v=10"></script>
+    <script src="activeFutures.js?v=11"></script>
 </body>
 </html>

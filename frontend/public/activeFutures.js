@@ -63,6 +63,7 @@
   var cachedLists = { gain: [], lose: [] };
   /** Selected heatmap card key (row.sector_key), null = All sectors. Mirrored to #sector=… */
   var sectorFilter = null;
+  var trendAligned = false;
   var sectorNames = {};
   var lastRendered = null;
   var _openAlgoModalPromise = null;
@@ -310,6 +311,53 @@
     });
   }
 
+  function finiteOrNull(v) {
+    if (v == null || v === "") return null;
+    var n = Number(v);
+    return isFinite(n) ? n : null;
+  }
+
+  /**
+   * Pivot trend stays up/down. Sideways names only: EMA20 above EMA50 and
+   * price above EMA20 count as up; the reverse counts as down.
+   */
+  function alignedTrend(row) {
+    var trend = (row && row.trend) || "flat";
+    if (trend === "up" || trend === "down") return trend;
+    var ema20 = finiteOrNull(row && row.ema20);
+    var ema50 = finiteOrNull(row && row.ema50);
+    var price = finiteOrNull(row && row.ltp);
+    if (price == null) price = finiteOrNull(row && row.ema_close);
+    if (ema20 == null || ema50 == null || price == null) return "flat";
+    if (ema20 > ema50 && price > ema20) return "up";
+    if (ema20 < ema50 && price < ema20) return "down";
+    return "flat";
+  }
+
+  function filterTrendAligned(list, panel, on) {
+    if (!on) return (list || []).slice();
+    return (list || []).filter(function (r) {
+      var bias = alignedTrend(r);
+      return panel === "gain" ? bias !== "down" : bias !== "up";
+    });
+  }
+
+  function readTrendAligned() {
+    try {
+      return localStorage.getItem("af_trend_aligned") === "1";
+    } catch (e) {
+      return false;
+    }
+  }
+
+  function writeTrendAligned(on) {
+    try {
+      localStorage.setItem("af_trend_aligned", on ? "1" : "0");
+    } catch (e) {
+      /* private mode */
+    }
+  }
+
   /** Keep *key* only while a heatmap card still carries it; otherwise fall back to All (null). */
   function resolveSectorFilter(key, items) {
     if (!key) return null;
@@ -347,13 +395,18 @@
     return filtered ? shown + " of " + total : String(total);
   }
 
-  function emptyText(panel, sectorName) {
+  function emptyText(panel, sectorName, aligned) {
     var gain = panel === "gain";
     var bound = gain
       ? "above +" + AF_CONFIG.GAINER_MIN + "%"
       : "below −" + Math.abs(AF_CONFIG.LOSER_MAX) + "%";
-    if (sectorName) return "No " + sectorName + " futures " + bound + ".";
-    return "No stock futures with % change " + bound + ".";
+    var trendBit = aligned
+      ? gain
+        ? " with an upward or sideways daily trend"
+        : " with a downward or sideways daily trend"
+      : "";
+    if (sectorName) return "No " + sectorName + " futures " + bound + trendBit + ".";
+    return "No stock futures with % change " + bound + trendBit + ".";
   }
 
   function sectorNameFor(key) {
@@ -421,6 +474,11 @@
     }
     var section = $("afHeatmap");
     if (section) section.classList.toggle("is-filtered", !!sectorFilter);
+    var trendBtn = $("afTrendAligned");
+    if (trendBtn) {
+      trendBtn.setAttribute("aria-pressed", trendAligned ? "true" : "false");
+      trendBtn.classList.toggle("is-active", !!trendAligned);
+    }
     var bar = $("afFilterBar");
     if (bar) bar.hidden = !sectorFilter;
     var nameEl = $("afFilterName");
@@ -645,9 +703,16 @@
     var empty = $(isGain ? "afGainEmpty" : "afLoseEmpty");
     var countEl = $(isGain ? "afGainCount" : "afLoseCount");
     var total = (allLists[panel] || []).length;
-    countEl.textContent = countLabel(list.length, total, !!sectorFilter);
-    countEl.title = sectorFilter
-      ? list.length + " of " + total + " " + (isGain ? "gainers" : "losers") + " in " + sectorNameFor(sectorFilter)
+    var narrowed = !!sectorFilter || trendAligned;
+    countEl.textContent = countLabel(list.length, total, narrowed);
+    countEl.title = narrowed
+      ? list.length +
+        " of " +
+        total +
+        " " +
+        (isGain ? "gainers" : "losers") +
+        (sectorFilter ? " in " + sectorNameFor(sectorFilter) : "") +
+        (trendAligned ? " · trend aligned" : "")
       : "";
     var slice = visibleSlice(list, expanded[panel]);
     body.innerHTML = slice
@@ -655,7 +720,7 @@
         return rowHtml(r, panel);
       })
       .join("");
-    empty.textContent = emptyText(panel, sectorFilter ? sectorNameFor(sectorFilter) : "");
+    empty.textContent = emptyText(panel, sectorFilter ? sectorNameFor(sectorFilter) : "", trendAligned);
     empty.hidden = list.length > 0;
     syncPanelControls(panel, list.length);
   }
@@ -669,8 +734,23 @@
   }
 
   function applySectorFilter() {
-    cachedLists.gain = filterBySector(allLists.gain, sectorFilter);
-    cachedLists.lose = filterBySector(allLists.lose, sectorFilter);
+    cachedLists.gain = filterTrendAligned(filterBySector(allLists.gain, sectorFilter), "gain", trendAligned);
+    cachedLists.lose = filterTrendAligned(filterBySector(allLists.lose, sectorFilter), "lose", trendAligned);
+  }
+
+  function setTrendAligned(on) {
+    var next = !!on;
+    if (next === trendAligned) {
+      renderFilterState();
+      return;
+    }
+    trendAligned = next;
+    writeTrendAligned(trendAligned);
+    expanded.gain = false;
+    expanded.lose = false;
+    applySectorFilter();
+    renderFilterState();
+    renderBothPanels();
   }
 
   function writeSectorHash() {
@@ -870,6 +950,9 @@
     sectorCellHtml: sectorCellHtml,
     relLuminance: relLuminance,
     filterBySector: filterBySector,
+    alignedTrend: alignedTrend,
+    filterTrendAligned: filterTrendAligned,
+    setTrendAligned: setTrendAligned,
     resolveSectorFilter: resolveSectorFilter,
     sectorHash: sectorHash,
     parseSectorHash: parseSectorHash,
@@ -880,6 +963,7 @@
     state: function () {
       return {
         sectorFilter: sectorFilter,
+        trendAligned: trendAligned,
         expanded: { gain: expanded.gain, lose: expanded.lose },
         gain: cachedLists.gain.map(function (r) {
           return r.symbol;
@@ -937,6 +1021,13 @@
     };
     $("afSectorAll").addEventListener("click", clearFilter);
     $("afFilterClear").addEventListener("click", clearFilter);
+    var trendBtn = $("afTrendAligned");
+    if (trendBtn) {
+      trendBtn.addEventListener("click", function () {
+        setTrendAligned(!trendAligned);
+      });
+    }
+    trendAligned = readTrendAligned();
     sectorFilter = parseSectorHash(window.location.hash);
     renderFilterState();
     window.addEventListener("hashchange", function () {
