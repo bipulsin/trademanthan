@@ -314,6 +314,17 @@
     return live.concat(paper);
   }
 
+  /** Active tab: live trades first in server order, then paper trades by Trade No, lowest first. */
+  function activeOrder(trades) {
+    function no(t) {
+      return t.trade_no == null ? Infinity : Number(t.trade_no);
+    }
+    return liveThenPaper(trades).sort(function (a, b) {
+      if (!a.is_paper || !b.is_paper) return Number(!!a.is_paper) - Number(!!b.is_paper);
+      return no(a) === no(b) ? 0 : no(a) - no(b);
+    });
+  }
+
   /** "27 Jan", plus "'27" when it is not the current IST year. */
   function shortExpiry(iso) {
     var day = String(iso || "").slice(0, 10);
@@ -1806,7 +1817,7 @@
   }
 
   function renderActive(trades, orphans) {
-    activeTrades = liveThenPaper(trades || []);
+    activeTrades = activeOrder(trades || []);
     if (orphans) orphanLegs = orphans;
     if (assignFieldFocused()) return;
     var host = $("mloActive");
