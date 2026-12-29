@@ -13,6 +13,7 @@ its upstox_order_id so a later sync does not insert that fill again.
 from __future__ import annotations
 
 import logging
+import time
 import uuid
 from datetime import date, datetime, timedelta
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
@@ -330,11 +331,28 @@ def lookup_contract(index: ContractIndex, token: Any) -> Optional[Dict[str, Any]
     return None
 
 
+_CONTRACT_INDEX_CACHE: Dict[str, Any] = {"at": 0.0, "index_id": None, "value": None}
+_CONTRACT_INDEX_TTL = 600.0
+
+
 def journal_contract_index() -> ContractIndex:
+    index = _option_index() or {}
+    now = time.monotonic()
+    cached = _CONTRACT_INDEX_CACHE.get("value")
+    if (
+        cached is not None
+        and _CONTRACT_INDEX_CACHE.get("index_id") == id(index)
+        and (now - float(_CONTRACT_INDEX_CACHE.get("at") or 0)) < _CONTRACT_INDEX_TTL
+    ):
+        return cached
     rows: List[Dict[str, Any]] = []
-    for items in (_option_index() or {}).values():
+    for items in index.values():
         rows.extend(items)
-    return build_contract_index(rows)
+    built = build_contract_index(rows)
+    _CONTRACT_INDEX_CACHE["value"] = built
+    _CONTRACT_INDEX_CACHE["index_id"] = id(index)
+    _CONTRACT_INDEX_CACHE["at"] = now
+    return built
 
 
 def _order_id(order: Dict[str, Any]) -> str:

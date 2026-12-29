@@ -163,9 +163,24 @@ def test_master_key_for_quote_maps_encoded_monthly_key(monkeypatch):
     from backend.services import multi_leg_options as mlo
 
     monkeypatch.setattr(mlo, "_option_index", lambda: {"NIFTY": _jan2027_master_rows()})
+    mlo._ENCODED_QUOTE_MAP["index_id"] = None
+    mlo._ENCODED_QUOTE_MAP["map"] = {}
     assert master_key_for_quote("NSE_FO|NIFTY27JAN26000CE") == "NSE_FO|60322"
     assert master_key_for_quote("NSE_FO|NIFTY27JAN26000PE") == "NSE_FO|60323"
     assert master_key_for_quote("NSE_FO|60322") == "NSE_FO|60322"
+
+
+def test_master_key_for_quote_leaves_index_keys_unchanged(monkeypatch):
+    from backend.services import multi_leg_options as mlo
+
+    def boom():
+        raise AssertionError("index keys must not scan the option master")
+
+    monkeypatch.setattr(mlo, "_option_index", boom)
+    assert master_key_for_quote("NSE_INDEX|Nifty 50") == "NSE_INDEX|Nifty 50"
+    assert master_key_for_quote("NSE_INDEX|Nifty Bank") == "NSE_INDEX|Nifty Bank"
+    assert master_key_for_quote("BSE_INDEX|SENSEX") == "BSE_INDEX|SENSEX"
+    assert master_key_for_quote("NSE_INDEX|India VIX") == "NSE_INDEX|India VIX"
 
 
 def test_suggested_expiry_skips_two_months_under_40_dte():

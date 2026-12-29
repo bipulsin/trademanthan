@@ -22,6 +22,8 @@
   var expiryTouched = false;
   var pollTimer = null;
   var payoffTimer = null;
+  var activeLoadInFlight = false;
+  var ladderLoadInFlight = false;
   var alertLatch = {};
   var NIFTY_ADJ_AUDIO_MS = 60 * 60 * 1000;
   var PAYOFF_REFRESH_MS = 10 * 60 * 1000;
@@ -1983,15 +1985,32 @@
         legs + "</tbody></table></td></tr>";
   }
 
+  function applyActivePayload(data) {
+    setBanner(data.quote_error ? "Live quotes unavailable. Showing last saved LTP. " + data.quote_error : "");
+    assignableTrades = data.assignable_trades || [];
+    renderActive(data.trades || [], data.orphans || []);
+    handleAlerts(data.trades || []);
+  }
+
   async function loadActive(refreshQuotes) {
+    if (activeLoadInFlight) return;
+    activeLoadInFlight = true;
     try {
+      if (refreshQuotes && !(activeTrades && activeTrades.length)) {
+        try {
+          applyActivePayload(await api("/trades/active"));
+        } catch (e) { /* live quotes still load below */ }
+      }
       var data = refreshQuotes ? await api("/quotes") : await api("/trades/active");
-      setBanner(data.quote_error ? "Live quotes unavailable. Showing last saved LTP. " + data.quote_error : "");
-      assignableTrades = data.assignable_trades || [];
-      renderActive(data.trades || [], data.orphans || []);
-      handleAlerts(data.trades || []);
+      applyActivePayload(data);
     } catch (e) {
-      setBanner(e.message || "Could not load active trades");
+      if (activeTrades && activeTrades.length) {
+        setBanner("Live quotes unavailable. Showing last saved LTP. " + (e.message || ""));
+      } else {
+        setBanner(e.message || "Could not load active trades");
+      }
+    } finally {
+      activeLoadInFlight = false;
     }
   }
 
@@ -2017,6 +2036,8 @@
   }
 
   async function loadLadder(refreshQuotes) {
+    if (ladderLoadInFlight) return;
+    ladderLoadInFlight = true;
     try {
       if (refreshQuotes) {
         try { await api("/quotes"); } catch (e) { /* stored marks still render */ }
@@ -2025,6 +2046,8 @@
       renderLadder(data.trades || []);
     } catch (e) {
       setBanner(e.message || "Could not load ladder report");
+    } finally {
+      ladderLoadInFlight = false;
     }
   }
 
@@ -3282,7 +3305,7 @@
     apply();
   }
 
-  loadInstruments().then(function () { return loadActive(true); });
+  Promise.all([loadInstruments(), loadActive(true)]);
   $("mloActive").addEventListener("click", onTradeListClick);
   var ladderHost = $("mloLadder");
   if (ladderHost) ladderHost.addEventListener("click", onTradeListClick);

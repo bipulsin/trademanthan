@@ -38,6 +38,7 @@ import re
 import threading
 import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
@@ -128,6 +129,10 @@ _ENSURED = False
 _MASTER_LOCK = threading.Lock()
 _MASTER_CACHE: Dict[str, Any] = {"rows_by_und": {}, "loaded_at": 0.0}
 _MASTER_TTL = 600.0
+_ENCODED_QUOTE_MAP: Dict[str, Any] = {"index_id": None, "map": {}}
+_QUOTE_REFRESH_LOCK = threading.Lock()
+_QUOTE_REFRESH_CACHE: Dict[str, Any] = {"at": 0.0, "payload": None}
+_QUOTE_REFRESH_TTL = 3.0
 
 
 class MultiLegValidationError(ValueError):
@@ -1022,24 +1027,19 @@ def instrument_key_is_numeric_token(raw: Any) -> bool:
     return bool(suffix) and suffix.isdigit()
 
 
-def master_key_for_quote(raw_key: Any) -> str:
-    """Map an encoded option key onto the unique monthly master token.
+def _encoded_option_key(raw_key: Any) -> bool:
+    suffix = str(raw_key or "").strip().replace(":", "|").split("|")[-1].replace(" ", "").upper()
+    return suffix.endswith("CE") or suffix.endswith("PE")
 
-    Upstox quotes accept numeric tokens such as NSE_FO|60322. Encoded keys
-    such as NSE_FO|NIFTY27JAN26000CE are ignored unless that same batch also
-    requested the numeric token. Weeklies share the year-month encoding, so
-    the monthly (non-weekly) row is used only when it is unique.
-    """
-    key = str(raw_key or "").strip()
-    if not key or instrument_key_is_numeric_token(key):
-        return key
+
+def _build_encoded_quote_map(index: Dict[str, List[Dict[str, Any]]]) -> Dict[str, str]:
+    """constructed encoded key → unique numeric master token."""
     from backend.services.stock_option_signals import expiry_date_from_instrument
 
-    want = key.replace(":", "|").replace(" ", "").upper()
-    monthly: List[str] = []
-    any_match: List[str] = []
-    for und, rows in (_option_index() or {}).items():
-        for row in rows:
+    monthly: Dict[str, List[str]] = {}
+    any_match: Dict[str, List[str]] = {}
+    for und, rows in (index or {}).items():
+        for row in rows or []:
             exp = expiry_date_from_instrument(row)
             strike = _as_float(row.get("strike_price") if row.get("strike_price") is not None else row.get("strike"))
             right = str(row.get("instrument_type") or "").strip().upper()
@@ -1047,17 +1047,55 @@ def master_key_for_quote(raw_key: Any) -> str:
             if exp is None or strike is None or right not in OPTION_TYPES or not ik:
                 continue
             built = constructed_option_key(und, exp, strike, right).replace(":", "|").upper()
-            if built != want:
-                continue
-            if ik not in any_match:
-                any_match.append(ik)
-            if not row.get("weekly") and ik not in monthly:
-                monthly.append(ik)
-    if len(monthly) == 1:
-        return monthly[0]
-    if len(any_match) == 1:
-        return any_match[0]
-    return key
+            bucket = any_match.setdefault(built, [])
+            if ik not in bucket:
+                bucket.append(ik)
+            if not row.get("weekly"):
+                month_bucket = monthly.setdefault(built, [])
+                if ik not in month_bucket:
+                    month_bucket.append(ik)
+    out: Dict[str, str] = {}
+    for built, matches in any_match.items():
+        month_hits = monthly.get(built) or []
+        if len(month_hits) == 1:
+            out[built] = month_hits[0]
+        elif len(matches) == 1:
+            out[built] = matches[0]
+    return out
+
+
+def _encoded_quote_map() -> Dict[str, str]:
+    index = _option_index() or {}
+    index_id = id(index)
+    with _MASTER_LOCK:
+        if _ENCODED_QUOTE_MAP.get("index_id") == index_id and _ENCODED_QUOTE_MAP.get("map") is not None:
+            return _ENCODED_QUOTE_MAP["map"]
+    built = _build_encoded_quote_map(index)
+    with _MASTER_LOCK:
+        _ENCODED_QUOTE_MAP["index_id"] = index_id
+        _ENCODED_QUOTE_MAP["map"] = built
+    return built
+
+
+def master_key_for_quote(raw_key: Any) -> str:
+    """Map an encoded option key onto the unique monthly master token.
+
+    Upstox quotes accept numeric tokens such as NSE_FO|60322. Encoded keys
+    such as NSE_FO|NIFTY27JAN26000CE are ignored unless that same batch also
+    requested the numeric token. Weeklies share the year-month encoding, so
+    the monthly (non-weekly) row is used only when it is unique.
+
+    Index, future, and other non-option keys are returned unchanged. Scanning
+    the full option master for those keys used to stall /quotes for seconds.
+    """
+    key = str(raw_key or "").strip()
+    if not key or instrument_key_is_numeric_token(key):
+        return key
+    if not _encoded_option_key(key):
+        return key
+    want = key.replace(":", "|").replace(" ", "").upper()
+    mapped = _encoded_quote_map().get(want)
+    return mapped or key
 
 
 def quote_instrument_key(
@@ -1113,9 +1151,12 @@ def _option_index() -> Dict[str, List[Dict[str, Any]]]:
         if expiry_date_from_instrument(row) is None:
             continue
         out.setdefault(und, []).append(row)
+    built_map = _build_encoded_quote_map(out)
     with _MASTER_LOCK:
         _MASTER_CACHE["rows_by_und"] = out
         _MASTER_CACHE["loaded_at"] = time.monotonic()
+        _ENCODED_QUOTE_MAP["index_id"] = id(out)
+        _ENCODED_QUOTE_MAP["map"] = built_map
     return out
 
 
@@ -1494,6 +1535,31 @@ def _fetch_upstox_deltas(keys: Sequence[str]) -> Dict[str, Optional[float]]:
     return out
 
 
+def _ws_ltp(key: str) -> Optional[float]:
+    """Fresh websocket LTP when the shared Upstox feed already has this key."""
+    token = str(key or "").strip()
+    if not token:
+        return None
+    try:
+        from backend.services.upstox_market_feed import get_ws_quote_for_instrument
+    except Exception:
+        return None
+    for candidate in (token, token.replace("|", ":"), token.replace(":", "|")):
+        try:
+            row = get_ws_quote_for_instrument(candidate)
+        except Exception:
+            row = None
+        if not isinstance(row, dict):
+            continue
+        try:
+            px = float(row.get("ltp"))
+        except (TypeError, ValueError):
+            continue
+        if px > 0:
+            return px
+    return None
+
+
 def _fetch_ltps(keys: Sequence[str]) -> Dict[str, Optional[float]]:
     clean = [k for k in keys if (k or "").strip()]
     out: Dict[str, Optional[float]] = {k: None for k in clean}
@@ -1502,14 +1568,24 @@ def _fetch_ltps(keys: Sequence[str]) -> Dict[str, Optional[float]]:
     upstox_keys, delta_keys = split_upstox_and_delta_keys(clean)
     if upstox_keys:
         canon = {ik: master_key_for_quote(ik) or ik for ik in upstox_keys}
-        request_keys = list(dict.fromkeys(canon.values()))
-        try:
-            ux = _upstox()
-            batch = ux.get_market_quotes_batch_by_keys(request_keys) or {}
-        except Exception as exc:
-            logger.info("multi_leg quote batch failed: %s", exc)
-            batch = {}
+        missing: List[str] = []
         for ik in upstox_keys:
+            mapped = canon.get(ik) or ik
+            px = _ws_ltp(mapped) or _ws_ltp(ik)
+            if px is not None:
+                out[ik] = px
+            else:
+                missing.append(ik)
+        request_keys = list(dict.fromkeys((canon.get(ik) or ik) for ik in missing))
+        batch: Dict[str, Any] = {}
+        if request_keys:
+            try:
+                ux = _upstox()
+                batch = ux.get_market_quotes_batch_by_keys(request_keys) or {}
+            except Exception as exc:
+                logger.info("multi_leg quote batch failed: %s", exc)
+                batch = {}
+        for ik in missing:
             mapped = canon.get(ik) or ik
             px = batch.get(mapped)
             if px is None:
@@ -1848,7 +1924,7 @@ def _ensure_upstox_sync_schema(conn) -> None:
     ))
     names = conn.execute(text(
         """
-        SELECT con.conname AS name
+        SELECT con.conname AS name, pg_get_constraintdef(con.oid) AS definition
         FROM pg_constraint con
         JOIN pg_class rel ON rel.oid = con.conrelid
         WHERE rel.relname = 'multi_leg_trades'
@@ -1856,20 +1932,27 @@ def _ensure_upstox_sync_schema(conn) -> None:
           AND pg_get_constraintdef(con.oid) ILIKE '%trade_type%'
         """
     )).mappings().all()
+    already_current = False
     for row in names:
-        name = str(row.get("name") or "")
-        if not name.replace("_", "").isalnum():
-            continue
-        conn.execute(text(f'ALTER TABLE multi_leg_trades DROP CONSTRAINT "{name}"'))
-    conn.execute(text(
-        """
-        ALTER TABLE multi_leg_trades
-        ADD CONSTRAINT multi_leg_trades_trade_type_check
-        CHECK (trade_type IN (
-            'STRADDLE', 'SHORT_STRANGLE', 'IRON_FLY', 'IRON_CONDOR', 'LADDER', 'CALENDAR', 'UNCLASSIFIED'
+        definition = str(row.get("definition") or "").upper()
+        if "UNCLASSIFIED" in definition and "CALENDAR" in definition and "SHORT_STRANGLE" in definition:
+            already_current = True
+            break
+    if not already_current:
+        for row in names:
+            name = str(row.get("name") or "")
+            if not name.replace("_", "").isalnum():
+                continue
+            conn.execute(text(f'ALTER TABLE multi_leg_trades DROP CONSTRAINT "{name}"'))
+        conn.execute(text(
+            """
+            ALTER TABLE multi_leg_trades
+            ADD CONSTRAINT multi_leg_trades_trade_type_check
+            CHECK (trade_type IN (
+                'STRADDLE', 'SHORT_STRANGLE', 'IRON_FLY', 'IRON_CONDOR', 'LADDER', 'CALENDAR', 'UNCLASSIFIED'
+            ))
+            """
         ))
-        """
-    ))
 
 
 def _ensure_trade_numbers(conn) -> None:
@@ -2846,8 +2929,39 @@ def delete_trade(trade_id: str) -> None:
         logger.info("multi_leg ws sync after delete failed")
 
 
+def _spot_names_for_trades(trades: Sequence[Dict[str, Any]]) -> List[str]:
+    need: List[str] = []
+    for trade in trades or []:
+        if not _trade_needs_spot(trade):
+            continue
+        name = str(trade.get("instrument") or "").strip().upper()
+        if name and name not in need:
+            need.append(name)
+        if is_safe_calendar(trade) and VIX_SPOT_NAME not in need:
+            need.append(VIX_SPOT_NAME)
+    return need
+
+
 def refresh_active_quotes() -> Dict[str, Any]:
     """Batch LTP + option-greek for open legs, future LTP for the collapsed row, persist, and refresh WS subscriptions."""
+    now = time.monotonic()
+    cached = _QUOTE_REFRESH_CACHE.get("payload")
+    if cached is not None and (now - float(_QUOTE_REFRESH_CACHE.get("at") or 0)) < _QUOTE_REFRESH_TTL:
+        return cached
+    with _QUOTE_REFRESH_LOCK:
+        now = time.monotonic()
+        cached = _QUOTE_REFRESH_CACHE.get("payload")
+        if cached is not None and (now - float(_QUOTE_REFRESH_CACHE.get("at") or 0)) < _QUOTE_REFRESH_TTL:
+            return cached
+        payload = _refresh_active_quotes_uncached()
+        _QUOTE_REFRESH_CACHE["payload"] = payload
+        _QUOTE_REFRESH_CACHE["at"] = time.monotonic()
+        return payload
+
+
+def _refresh_active_quotes_uncached() -> Dict[str, Any]:
+    """Batch LTP + option-greek for open legs, future LTP for the collapsed row, persist, and refresh WS subscriptions."""
+    started = time.perf_counter()
     ensure_multi_leg_tables()
     # Marks include open ladders so Ladder Report can show the saved LTP.
     # The payload returned below is still the non-ladder Active tab.
@@ -2917,9 +3031,17 @@ def refresh_active_quotes() -> Dict[str, Any]:
     quote_error = None
     ltps: Dict[str, Optional[float]] = {}
     deltas: Dict[str, Optional[float]] = {}
+    spots: Optional[Dict[str, Optional[float]]] = None
     try:
-        ltps = _fetch_ltps(batch_keys)
-        deltas = _fetch_deltas(keys)
+        spot_names = _spot_names_for_trades(trades)
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            fut_ltp = pool.submit(_fetch_ltps, batch_keys)
+            fut_delta = pool.submit(_fetch_deltas, keys)
+            fut_spot = pool.submit(underlying_spot_ltps, spot_names) if spot_names else None
+            ltps = fut_ltp.result()
+            deltas = fut_delta.result()
+            if fut_spot is not None:
+                spots = fut_spot.result()
     except Exception as exc:
         quote_error = str(exc)[:200]
         logger.info("multi_leg quote refresh failed: %s", exc)
@@ -3038,10 +3160,16 @@ def refresh_active_quotes() -> Dict[str, Any]:
     except Exception as exc:
         logger.info("multi_leg ws sync during quote refresh failed: %s", exc)
     trades = list_active()
-    annotate_adjustment_alerts(trades)
+    annotate_adjustment_alerts(trades, spots=spots)
     for trade in trades:
         fik = future_by_trade.get(str(trade.get("id") or ""))
         trade["future_ltp"] = ltps.get(fik) if fik else None
+    logger.info(
+        "multi_leg quote refresh %.3fs keys=%s trades=%s",
+        time.perf_counter() - started,
+        len(keys),
+        len(trades),
+    )
     return {
         "ok": quote_error is None,
         "quote_error": quote_error,
