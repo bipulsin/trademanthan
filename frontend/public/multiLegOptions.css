@@ -371,11 +371,16 @@ body.mlo-page .right-panel {
 .mlo-row-hold,
 .mlo-row-meta { display: contents; }
 
+.mlo-row-entry { order: 0; }
 .mlo-row-future { order: 1; }
 .mlo-row-green { order: 2; }
 .mlo-row-ratio { order: 3; }
 .mlo-row-pnl { order: 4; }
 .mlo-row-actions { order: 5; }
+
+.mlo-row-entry > span:last-child {
+    white-space: nowrap;
+}
 
 .mlo-leg-phone,
 .mlo-report-sub,
@@ -882,7 +887,7 @@ body.mlo-page .right-panel {
 .mlo-ladder-head,
 .mlo-ladder-row {
     display: grid;
-    grid-template-columns: 4.4rem 6.6rem minmax(7.5rem, 1.35fr) 6.5rem 2.8rem 4.4rem 3.2rem minmax(6.4rem, 0.9fr) 10.5rem;
+    grid-template-columns: 4.4rem minmax(7.5rem, 1.35fr) 7.6rem 6.5rem 2.8rem 4.4rem 3.2rem minmax(6.4rem, 0.9fr) 10.5rem;
     column-gap: 10px;
     align-items: center;
     padding: 8px 12px;

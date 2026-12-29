@@ -196,13 +196,14 @@
     return label + " " + formatClock(parts.hour, parts.minute);
   }
 
-  /** Prefer earliest leg entry_time so Entry shows a real clock when available. */
-  function tradeEntryStamp(t) {
-    var day = t && t.entry_date ? String(t.entry_date).slice(0, 10) : "";
-    if (!day) return "";
+  function legRole(leg) {
+    return String((leg && leg.qualifier) || "").trim().toUpperCase();
+  }
+
+  function earliestLegStamp(legs) {
     var bestTime = "";
     var best = null;
-    (t.legs || []).forEach(function (leg) {
+    (legs || []).forEach(function (leg) {
       if (!leg || !leg.entry_time) return;
       var parts = clockParts(leg.entry_time);
       if (!parts) return;
@@ -213,7 +214,32 @@
         bestTime = leg.entry_time;
       }
     });
-    return bestTime || day;
+    return bestTime;
+  }
+
+  /** First entry of the original main leg. Later adjustment fills do not move this date. */
+  function tradeEntryStamp(t) {
+    var legs = (t && t.legs) || [];
+    var mains = legs.filter(function (leg) { return legRole(leg) === "MAIN"; });
+    var stamp = earliestLegStamp(mains);
+    if (!stamp) {
+      stamp = earliestLegStamp(legs.filter(function (leg) {
+        var role = legRole(leg);
+        return role !== "ADJ" && role !== "EXIT";
+      }));
+    }
+    if (!stamp) stamp = earliestLegStamp(legs);
+    if (stamp) return stamp;
+    return t && t.entry_date ? String(t.entry_date).slice(0, 10) : "";
+  }
+
+  function tradeEntryDateText(t) {
+    var stamp = tradeEntryStamp(t);
+    if (!stamp) return "—";
+    var parts = clockParts(stamp);
+    if (parts) return formatHumanDateTime(parts.date);
+    var day = String(stamp).slice(0, 10);
+    return /^\d{4}-\d{2}-\d{2}$/.test(day) ? formatHumanDateTime(day) : formatHumanDateTime(stamp);
   }
 
   function parseClock(text) {
@@ -1794,6 +1820,7 @@
           "</span>" +
           rowField("Instrument and Type", t.instrument + " · " + tradeTypeText(t), "", "mlo-row-identity") +
           '<span class="mlo-row-meta">' +
+            rowField("Entry date", tradeEntryDateText(t), "", "mlo-row-entry") +
             rowField(calendar ? "Expiries" : "Expiry date", tradeExpiryText(t), "", "mlo-row-expiry") +
             rowField("DTE", t.dte == null ? "—" : t.dte, "", "mlo-row-dte") +
             ratioField +
@@ -2076,18 +2103,16 @@
     var main = ladderMainLeg(t);
     var strike = main && main.strike_price != null && main.strike_price !== "" ? zoneNum(main.strike_price) : "—";
     var opt = main && main.option_type ? String(main.option_type).toUpperCase() : "—";
-    var dateText = window.ladderReportGroups
-      ? ladderReportGroups.formatLadderDay(ladderReportGroups.ladderTradeDate(t))
-      : (t.entry_date || "—");
+    var dateText = tradeEntryDateText(t);
     var closed = String(t.status || "ACTIVE").toUpperCase() === "CLOSED";
     return '<article class="mlo-trade mlo-ladder-trade' + (open ? " is-open" : "") + '" data-id="' + esc(t.id) + '">' +
       '<div class="mlo-ladder-row">' +
         '<span class="mlo-row-hold">' +
           ladderCell("Trade No", esc(t.trade_no == null ? "—" : t.trade_no), "mlo-ladder-no") +
-          ladderCell("Trade date", esc(dateText), "mlo-ladder-date") +
         "</span>" +
         ladderCell("Instrument", esc((t.instrument || "—") + " · " + typeLabel(t.trade_type)), "mlo-row-identity") +
         '<span class="mlo-row-meta">' +
+          ladderCell("Entry date", esc(dateText), "mlo-ladder-date") +
           ladderCell("Expiry", esc(t.expiry_date || "—"), "mlo-ladder-expiry") +
           ladderCell("DTE", esc(t.dte == null ? "—" : t.dte), "mlo-ladder-dte") +
         "</span>" +
@@ -2107,7 +2132,7 @@
   }
 
   function ladderListHead() {
-    var cols = ["Trade No", "Trade date", "Instrument", "Expiry", "DTE", "Strike", "CE/PE", "P&L", ""];
+    var cols = ["Trade No", "Instrument", "Entry date", "Expiry", "DTE", "Strike", "CE/PE", "P&L", ""];
     return '<div class="mlo-ladder-head">' + cols.map(function (col) {
       return "<span>" + esc(col) + "</span>";
     }).join("") + "</div>";
