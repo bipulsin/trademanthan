@@ -286,30 +286,30 @@ def test_slot_replenishment_resubscribes_incrementally_without_restart():
 def _bear_bars() -> List[Dict[str, Any]]:
     return [
         {"timestamp": "2026-12-16T09:15:00+05:30", "open": 100.0, "high": 100.5, "low": 99.0, "close": 99.2, "volume": 5000, "candle_source": "rest_v3"},
-        {"timestamp": "2026-12-16T09:16:00+05:30", "open": 99.1, "high": 99.3, "low": 98.2, "close": 98.5, "volume": 4000, "candle_source": "rest_v3"},
+        {"timestamp": "2026-12-16T09:20:00+05:30", "open": 99.1, "high": 99.3, "low": 98.2, "close": 98.5, "volume": 4000, "candle_source": "rest_v3"},
     ]
 
 
 def test_late_c4_is_confirmed_but_late_and_not_tradable_and_preserved():
     res = evaluate_stage2(
-        BIAS_BEARISH, _bear_bars(), session_date=TD, now_ist=_ist(9, 23, 29), evaluated_at=_ist(9, 23, 29)
+        BIAS_BEARISH, _bear_bars(), session_date=TD, now_ist=_ist(9, 31, 29), evaluated_at=_ist(9, 31, 29)
     )
     assert res["stage2_state"] == S2_CONFIRMED_SELL  # rule outcome unchanged
-    assert res["signal_at"] == _ist(9, 17)
-    assert res["c4_candle_close_at"] == _ist(9, 17)
-    assert res["detected_at"] == _ist(9, 23, 29)
+    assert res["signal_at"] == _ist(9, 25)
+    assert res["c4_candle_close_at"] == _ist(9, 25)
+    assert res["detected_at"] == _ist(9, 31, 29)
     assert res["detection_lag_ms"] == 389_000
     assert res["signal_late"] is True and res["tradable"] is False
-    assert all(e["detected_at"] == _ist(9, 23, 29) for e in res["events"])
+    assert all(e["detected_at"] == _ist(9, 31, 29) for e in res["events"])
 
     prev = dict(res)
     prev.pop("events")
     again = evaluate_stage2(
-        BIAS_BEARISH, _bear_bars(), session_date=TD, now_ist=_ist(9, 24, 3), existing_state=prev, evaluated_at=_ist(9, 24, 3)
+        BIAS_BEARISH, _bear_bars(), session_date=TD, now_ist=_ist(9, 32, 3), existing_state=prev, evaluated_at=_ist(9, 32, 3)
     )
     assert again["evaluation_status"] == "TERMINAL"
     assert again["signal_late"] is True and again["tradable"] is False
-    assert again["detected_at"] == _ist(9, 23, 29) and again["detection_lag_ms"] == 389_000
+    assert again["detected_at"] == _ist(9, 31, 29) and again["detection_lag_ms"] == 389_000
 
     frozen = evaluate_stage2(
         BIAS_BEARISH, _bear_bars(), session_date=TD, now_ist=_ist(9, 46), existing_state=prev, frozen=True
@@ -319,7 +319,7 @@ def test_late_c4_is_confirmed_but_late_and_not_tradable_and_preserved():
 
 def test_on_time_c4_is_tradable_and_window_unchanged():
     res = evaluate_stage2(
-        BIAS_BEARISH, _bear_bars(), session_date=TD, now_ist=_ist(9, 17, 3), evaluated_at=_ist(9, 17, 3)
+        BIAS_BEARISH, _bear_bars(), session_date=TD, now_ist=_ist(9, 25, 3), evaluated_at=_ist(9, 25, 3)
     )
     assert res["stage2_state"] == S2_CONFIRMED_SELL
     assert res["detection_lag_ms"] == 3_000
@@ -587,23 +587,23 @@ def test_cycle_deadline_and_per_symbol_persistence_and_clock():
     clock = lambda: base + timedelta(seconds=time.monotonic() - t0)  # noqa: E731
     persisted: List[Dict[str, Any]] = []
 
-    def _mem(ik, td):
+    def _slow_5m(ux, ik, td, now_ist):
         if ik == "NSE_FO|1":
             time.sleep(0.3)
         return []
 
     with ExitStack() as st:
         st.enter_context(mock.patch.object(svc, "_now_ist", side_effect=clock))
-        st.enter_context(mock.patch.object(svc, "_fetch_ws_1m_from_db", return_value={}))
         st.enter_context(mock.patch.object(svc, "sector_badges_for_symbols", return_value={}))
         st.enter_context(mock.patch.object(svc, "record_stage2_events", return_value=0))
         st.enter_context(
             mock.patch.object(svc, "update_stock_live_states", side_effect=lambda td, ups: persisted.extend(ups))
         )
-        st.enter_context(mock.patch.object(umf, "get_ws_1m_candles_in_memory", side_effect=_mem))
+        st.enter_context(mock.patch.object(svc, "_upstox_service", return_value=object()))
+        st.enter_context(mock.patch.object(svc, "_fetch_rest_5m_bars", side_effect=_slow_5m))
         st.enter_context(mock.patch.object(umf, "get_ws_live_snapshot", return_value=None))
         res = svc._evaluate_and_persist_selected(
-            TD, selected, now_ist=_ist(9, 17, 3), allow_rest_fallback=False,
+            TD, selected, now_ist=_ist(9, 25, 3), allow_rest_fallback=True,
             evaluated_at=base, deadline_mono=time.monotonic() + 0.15,
         )
     assert res["deadline_hit"] is True

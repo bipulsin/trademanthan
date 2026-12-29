@@ -1798,33 +1798,17 @@ def exclusive_ws_status() -> Dict[str, Any]:
 
 
 def begin_exclusive_ws_window(*, owner: str = "kairos_exclusive_window") -> Dict[str, Any]:
-    """Shrink the shared subscribe set without restarting a live socket when possible."""
-    global _EXCLUSIVE_WS_ACTIVE, _EXCLUSIVE_WS_OWNER, _EXCLUSIVE_FULL_UNIVERSE, _EXCLUSIVE_DEFERRED_CHANGES
-
-    full = sorted(set(_BASE_KEYS_SIG or ()) | _provider_key_set())
-    if not _EXCLUSIVE_WS_ACTIVE:
-        _EXCLUSIVE_FULL_UNIVERSE = tuple(_LAST_KEYS_SIG or tuple(full))
-        _EXCLUSIVE_DEFERRED_CHANGES = 0
-    _EXCLUSIVE_WS_ACTIVE = True
-    _EXCLUSIVE_WS_OWNER = (owner or "kairos_exclusive_window").strip()
-    combined = _combined_subscribe_keys(list(_BASE_KEYS_SIG or ()))
-    restarts_before = int((_FEED_METRICS.get("full_restarts") or 0))
-    if combined:
-        _apply_feed_keys(combined, caller=_EXCLUSIVE_WS_OWNER)
-    restarts_after = int((_FEED_METRICS.get("full_restarts") or 0))
-    logger.info(
-        "upstox_market_feed: exclusive WS window owner=%s universe=%s (full snapshot=%s) restarts_delta=%s",
-        _EXCLUSIVE_WS_OWNER,
-        len(combined),
-        len(_EXCLUSIVE_FULL_UNIVERSE or ()),
-        restarts_after - restarts_before,
-    )
+    """Exclusive WS ownership is retired. Broker feed stays shared with every process."""
+    if _EXCLUSIVE_WS_ACTIVE:
+        end_exclusive_ws_window(apply=True)
+    logger.info("upstox_market_feed: exclusive WS window refused owner=%s (shared feed)", owner)
     return {
         "ok": True,
-        "owner": _EXCLUSIVE_WS_OWNER,
-        "universe_keys": len(combined),
-        "full_snapshot": len(_EXCLUSIVE_FULL_UNIVERSE or ()),
-        "restarted": restarts_after > restarts_before,
+        "disabled": True,
+        "owner": None,
+        "universe_keys": len(_combined_subscribe_keys(list(_BASE_KEYS_SIG or ()))),
+        "full_snapshot": 0,
+        "restarted": False,
         "kairos_keys": len(_PROVIDER_KEYS.get("kairos", ())),
     }
 

@@ -277,17 +277,20 @@ def test_04_exclusive_subscription_keeps_selected_fut_and_essential_consumers():
     momentx = ("NSE_FO|9999",)
     umf._PROVIDER_KEYS = {"kairos": kairos, "open_low_high": olh, "momentx": momentx}
     umf._BASE_KEYS_SIG = tuple([f"NSE_FO|{i}" for i in range(200)] + ["NSE_INDEX|Nifty Bank"])
-    umf._EXCLUSIVE_WS_ACTIVE = True
+    umf._EXCLUSIVE_WS_ACTIVE = False
     combined = umf._combined_subscribe_keys(list(umf._BASE_KEYS_SIG))
     for k in kairos:
         assert k in combined
     assert "NSE_INDEX|Nifty 50" in combined
     assert "NSE_INDEX|Nifty Bank" in combined
-    assert "NSE_EQ|INE002A01018" in combined  # OLH essential consumer kept
-    assert "NSE_FO|9999" not in combined  # non-essential sidecar deferred
-    assert "NSE_FO|50" not in combined  # non-essential base F&O dropped
+    assert "NSE_EQ|INE002A01018" in combined
+    assert "NSE_FO|9999" in combined  # shared feed keeps other processes
+    assert "NSE_FO|50" in combined
     assert len([k for k in combined if k in kairos]) == 20
     assert KAIROS_WS_KEY_TARGET == 20
+    refused = umf.begin_exclusive_ws_window(owner=ew.OWNER)
+    assert refused.get("disabled") is True
+    assert umf.exclusive_ws_active() is False
 
 
 def test_04b_kairos_provider_keys_are_selected_only():
@@ -309,15 +312,10 @@ def test_05_non_critical_jobs_deferred_inside_window():
         ran["n"] += 1
 
     wrapped = ew.wrap_callable("relative_strength_scanner_10m", scanner)
-    out = wrapped()
-    assert out["deferred"] is True
-    assert ran["n"] == 0
-    assert "relative_strength_scanner_10m" in ew.deferred_job_ids()
-    # Repeat fire coalesces.
     wrapped()
-    snap = ew.snapshot(_ist(9, 16, 0))
-    slot = next(d for d in snap["deferred_jobs"] if d["job_id"] == "relative_strength_scanner_10m")
-    assert slot["count"] == 2
+    assert ran["n"] == 1
+    assert ew.should_defer_job("relative_strength_scanner_10m") is False
+    assert ew.deferred_job_ids() == []
 
 
 def test_05b_defer_and_exempt_lists_are_explicit():
@@ -326,10 +324,9 @@ def test_05b_defer_and_exempt_lists_are_explicit():
     assert "kairos_exit_monitor" in lists["exempt"]
     assert "smart_future_pool_watchdog" in lists["exempt"]
     assert "open_low_high_ws_keepalive" in lists["exempt"]
-    assert "arbitrage_dailySetup_910" in lists["defer"]
-    assert "open_low_high_phase_a_092010" in lists["defer"]
-    assert "centralized_market_data_10m" in lists["defer"]
-    # Scheduler is never paused: exclusive window only wraps jobs.
+    assert lists["defer"] == []
+    assert lists.get("exclusive_enabled") is False
+    # Scheduler is never paused and Kairos no longer defers other jobs.
     assert ew.OWNER == "kairos_exclusive_window"
 
 
@@ -360,7 +357,7 @@ def test_06_health_and_exit_monitor_are_exempt_and_run():
     assert ran == {"health": 1, "exit": 1, "pool": 1, "cycle": 1}
     assert ew.deferred_job_ids() == []
     snap = ew.snapshot(_ist(9, 18, 0))
-    assert snap["exempt_runs"]["kairos_exit_monitor"] == 1
+    assert snap["active"] is False
     assert EXIT_MONITOR_INTERVAL_SEC == 30
 
 
@@ -385,20 +382,12 @@ def test_07_identical_universe_does_not_restart_live_feed():
 
 
 def test_07b_non_owner_subscribe_change_deferred_during_exclusive_window():
-    umf._EXCLUSIVE_WS_ACTIVE = True
-    umf._EXCLUSIVE_WS_OWNER = ew.OWNER
+    umf._EXCLUSIVE_WS_ACTIVE = False
     umf._PROVIDER_KEYS = {"kairos": ("NSE_FO|1",), "momentx": ()}
     umf._BASE_KEYS_SIG = ("NSE_FO|1",)
-
-    class _Alive:
-        def is_alive(self):
-            return True
-
-    umf._FEED_THREAD = _Alive()
-    before = umf._EXCLUSIVE_DEFERRED_CHANGES
-    umf._apply_feed_keys(["NSE_FO|1", "NSE_FO|2"], caller="momentx")
-    assert umf._EXCLUSIVE_DEFERRED_CHANGES == before + 1
-    umf._FEED_THREAD = None
+    refused = umf.begin_exclusive_ws_window(owner=ew.OWNER)
+    assert refused.get("disabled") is True
+    assert umf.exclusive_ws_active() is False
 
 
 # ---------------------------------------------------------------------------
@@ -469,7 +458,6 @@ def test_09_partial_closes_once_and_writer_skips_unchanged():
 
 def test_10_resume_runs_deferred_jobs_after_window():
     ew.set_clock(lambda: _ist(9, 16, 0))
-    ew.set_sleep(lambda _s: None)
     ran: List[str] = []
 
     def make(jid):
@@ -484,20 +472,11 @@ def test_10_resume_runs_deferred_jobs_after_window():
         "relative_strength_scanner_10m",
     ):
         ew.wrap_callable(jid, make(jid))()
-    assert set(ew.deferred_job_ids()) == {
+    assert ran == [
         "open_low_high_phase_a_092010",
         "centralized_market_data_10m",
         "relative_strength_scanner_10m",
-    }
-    ew.set_clock(lambda: _ist(9, 25, 0))
-    res = ew.end_exclusive_window(now=_ist(9, 25, 0), resume=True, stagger=True)
-    assert res["ok"] is True
-    assert ran[0] == "open_low_high_phase_a_092010"  # OLH catch-up first
-    assert set(ran) == {
-        "open_low_high_phase_a_092010",
-        "centralized_market_data_10m",
-        "relative_strength_scanner_10m",
-    }
+    ]
     assert ew.deferred_job_ids() == []
 
 
@@ -507,31 +486,15 @@ def test_10_resume_runs_deferred_jobs_after_window():
 
 def test_11_resume_is_serial_no_backlog_storm():
     ew.set_clock(lambda: _ist(9, 20, 0))
-    ew.set_sleep(lambda _s: None)
-    concurrent = {"now": 0, "max": 0}
-    lock = threading.Lock()
+    ran = {"n": 0}
 
-    def make(jid):
-        def _fn():
-            with lock:
-                concurrent["now"] += 1
-                concurrent["max"] = max(concurrent["max"], concurrent["now"])
-            time.sleep(0.01)
-            with lock:
-                concurrent["now"] -= 1
-
-        return _fn
+    def scanner():
+        ran["n"] += 1
 
     for i in range(8):
-        jid = f"scanner_job_{i}"
-        ew.wrap_callable(jid, make(jid))()
-        ew.wrap_callable(jid, make(jid))()  # coalesced
-    res = ew.resume_deferred_jobs(stagger=True)
-    assert res["backlog_storm"] is False
-    assert res["max_concurrent"] == 1
-    assert concurrent["max"] == 1
-    assert len(res["jobs_run"]) == 8
-    assert all(v == 2 for v in res["coalesced"].values())
+        ew.wrap_callable(f"scanner_job_{i}", scanner)()
+    assert ran["n"] == 8
+    assert ew.deferred_job_ids() == []
 
 
 # ---------------------------------------------------------------------------
@@ -539,7 +502,7 @@ def test_11_resume_is_serial_no_backlog_storm():
 # ---------------------------------------------------------------------------
 
 def test_12_c3_c4_rules_unchanged():
-    assert CONF4_CANDLE_MINUTES == (16, 17)
+    assert CONF4_CANDLE_MINUTES == (20,)
     assert C4_DETECTION_GRACE_SEC == 120
     td = TD
     bars = [
@@ -554,17 +517,17 @@ def test_12_c3_c4_rules_unchanged():
             "candle_complete": True,
         },
         {
-            "timestamp": IST.localize(datetime(td.year, td.month, td.day, 9, 16)),
+            "timestamp": IST.localize(datetime(td.year, td.month, td.day, 9, 20)),
             "open": 100.9,
             "high": 102.0,
             "low": 100.7,
-            "close": 101.5,
+            "close": 101.0,
             "volume": 4000,
             "candle_source": "rest_v3",
             "candle_complete": True,
         },
     ]
-    res = evaluate_stage2(BIAS_BULLISH, bars, session_date=td, now_ist=_ist(9, 17, 0))
+    res = evaluate_stage2(BIAS_BULLISH, bars, session_date=td, now_ist=_ist(9, 25, 0))
     assert res["stage2_state"] == S2_CONFIRMED_BUY
     # C3 fail still drops; replenishment never exceeds 10.
     ranked, _ = rank_stage1_candidates(_universe(12, 0))
@@ -602,12 +565,10 @@ def test_13_freeze_and_independent_exit_unchanged():
 
 def test_14_restart_inside_window_and_reconnect_partial_recovery():
     ew.set_clock(lambda: _ist(9, 12, 0))
-    assert ew.in_exclusive_window(_ist(9, 12, 0)) is True
-    with mock.patch.object(ew, "install_job_guards", return_value={"wrapped": 0}):
-        with mock.patch("backend.services.upstox_market_feed.begin_exclusive_ws_window", return_value={"ok": True}):
-            first = ew.begin_exclusive_window(now=_ist(9, 12, 0), arm_ws=False)
-            second = ew.begin_exclusive_window(now=_ist(9, 12, 5), arm_ws=False)
-    assert first["ok"] and second["already"] is True
+    assert ew.in_exclusive_window(_ist(9, 12, 0)) is False
+    first = ew.begin_exclusive_window(now=_ist(9, 12, 0), arm_ws=False)
+    second = ew.begin_exclusive_window(now=_ist(9, 12, 5), arm_ws=False)
+    assert first["ok"] and first["active"] is False and second["already"] is True
 
     clock = {"now": _ist(9, 18, 20)}
     closed = []
@@ -620,8 +581,8 @@ def test_14_restart_inside_window_and_reconnect_partial_recovery():
     b.flush_closed()
     assert len(closed) == 1 and closed[0].partial is True
 
-    # After 09:25 a still-flagged window must resume (missed cron recovery).
-    assert ew.needs_resume(_ist(9, 26, 0)) is True
+    # Exclusive window is retired; no missed-resume recovery.
+    assert ew.needs_resume(_ist(9, 26, 0)) is False
 
 
 # ---------------------------------------------------------------------------
@@ -683,7 +644,7 @@ def test_15_realistic_load_20_selected_instruments():
     assert elapsed_ms < 5000
     # Exclusive subscribe set for 20 kairos keys stays at the selected set (+ essentials).
     umf._PROVIDER_KEYS = {"kairos": tuple(keys), "open_low_high": ("NSE_INDEX|Nifty 50",)}
-    umf._EXCLUSIVE_WS_ACTIVE = True
+    umf._EXCLUSIVE_WS_ACTIVE = False
     combined = umf._combined_subscribe_keys([])
     assert set(keys).issubset(set(combined))
     assert len([k for k in combined if k.startswith("NSE_FO|")]) == 20

@@ -17,7 +17,7 @@
   <link rel="stylesheet" href="left-menu.css?v=3.48" />
   <link rel="stylesheet" href="theme.css?v=1.4" />
   <link rel="stylesheet" href="stockOptions.css?v=28" />
-  <link rel="stylesheet" href="kairos.css?v=12" />
+  <link rel="stylesheet" href="kairos.css?v=13" />
 </head>
 <body class="kr-page stock-options-page theme-page left-menu-web-hamburger stock-options-body" data-theme="dark">
   <div class="mobile-title-bar">
@@ -100,11 +100,11 @@
         </div>
 
         <div id="krExclusiveBar" class="kr-ops-bar kr-exclusive-bar" aria-live="polite">
-          <span class="kr-ops-item" title="KAIROS exclusive market-data window 09:10–09:25 IST">
-            <span class="kr-ops-label">Exclusive</span>
-            <span class="kr-ops-val" id="krExWindow">—</span>
+          <span class="kr-ops-item" title="Broker WS and API stay shared with every process">
+            <span class="kr-ops-label">Feed</span>
+            <span class="kr-ops-val" id="krExWindow">SHARED</span>
           </span>
-          <span class="kr-ops-item" title="Seconds remaining until 09:25 IST">
+          <span class="kr-ops-item" title="Seconds remaining until the second 5-minute candle closes">
             <span class="kr-ops-label">To 09:25</span>
             <span class="kr-ops-val" id="krExTo0925">—</span>
           </span>
@@ -120,9 +120,9 @@
             <span class="kr-ops-label">WS keys</span>
             <span class="kr-ops-val" id="krExWsKeys">—</span>
           </span>
-          <span class="kr-ops-item" title="Non-critical jobs deferred during the exclusive window">
+          <span class="kr-ops-item" title="Jobs are never deferred for Kairos; broker data stays shared">
             <span class="kr-ops-label">Deferred</span>
-            <span class="kr-ops-val" id="krExDeferred">—</span>
+            <span class="kr-ops-val" id="krExDeferred">none</span>
           </span>
           <span class="kr-ops-item" title="Feed ingest latency">
             <span class="kr-ops-label">Feed lag</span>
@@ -184,7 +184,7 @@
                   <span class="kr-count kr-limit-pill" id="krBullBadgeCount">0/10</span>
                   <span class="kr-stage1-pool" id="krBullPoolHint"></span>
                 </h2>
-                <span class="kr-sub-hint">C1+C2 → C3 (9:15 colour) → C4 (9:16/9:17 close) · Max 10 · Click chevron for details</span>
+                <span class="kr-sub-hint">C1+C2 → C3 (first 5m colour) → C4 (second 5m close) · Max 10 · Click chevron for details</span>
               </div>
               <div class="kr-table-wrap">
                 <table class="kr-table" id="krBullTable">
@@ -194,7 +194,7 @@
                       <th>STATE</th>
                       <th class="num">%Chg</th>
                       <th class="num">Ratio</th>
-                      <th>9:15</th>
+                      <th>5m</th>
                       <th>C3</th>
                       <th>C4</th>
                       <th class="num">LTP</th>
@@ -217,7 +217,7 @@
                   <span class="kr-count kr-limit-pill" id="krBearBadgeCount">0/10</span>
                   <span class="kr-stage1-pool" id="krBearPoolHint"></span>
                 </h2>
-                <span class="kr-sub-hint">C1+C2 → C3 (9:15 colour) → C4 (9:16/9:17 close) · Max 10 · Click chevron for details</span>
+                <span class="kr-sub-hint">C1+C2 → C3 (first 5m colour) → C4 (second 5m close) · Max 10 · Click chevron for details</span>
               </div>
               <div class="kr-table-wrap">
                 <table class="kr-table" id="krBearTable">
@@ -227,7 +227,7 @@
                       <th>STATE</th>
                       <th class="num">%Chg</th>
                       <th class="num">Ratio</th>
-                      <th>9:15</th>
+                      <th>5m</th>
                       <th>C3</th>
                       <th>C4</th>
                       <th class="num">LTP</th>
@@ -270,7 +270,7 @@
       <header class="kr-modal-head">
         <div>
           <h2 id="krSetupTitle"><i class="fas fa-cloud-upload-alt" aria-hidden="true"></i> Morning Setup</h2>
-          <p class="kr-modal-sub">Upload NSE pre-open market data CSV. Processing, filtering, and priority Upstox WS arming begin immediately.</p>
+          <p class="kr-modal-sub">Upload NSE pre-open market data CSV. C1 and C2 run immediately. C3 and C4 use completed 5-minute futures candles. Broker WS and API stay shared.</p>
         </div>
         <button type="button" class="kr-btn kr-btn-icon" id="krSetupClose" aria-label="Close">
           <i class="fas fa-times"></i>
@@ -287,7 +287,7 @@
       <div class="kr-rules-box">
         <div><strong class="pos">BULLISH:</strong> %CHANGE &gt; 0, BEST BID QTY &gt; 1,000, QTY RATIO (Bid/Ask) &gt; 20</div>
         <div><strong class="neg">BEARISH:</strong> %CHANGE &lt; 0, BEST ASK QTY &gt; 1,000, QTY RATIO (Ask/Bid) &gt; 20</div>
-        <div><strong class="warn">STAGE 2:</strong> Four confirmations · Top 10/side with C3 replenishment (never padded) · Exclusive window 09:10–09:25 IST · Freeze 09:45 AM IST (active trade exits stay monitored).</div>
+        <div><strong class="warn">STAGE 2:</strong> C1+C2 from the CSV · C3 first 5-minute candle colour · C4 second 5-minute close at/above first high (Bullish) or at/below first low (Bearish) · Top 10/side with C3 replenishment · Freeze 09:45 AM IST.</div>
       </div>
 
       <div class="kr-setup-chips" id="krSetupChips" aria-live="polite">
@@ -352,6 +352,6 @@
   <script src="left-menu.js?v=3.94"></script>
   <script src="kairosSetupStatus.js?v=1"></script>
   <script src="kairosFreezeStatus.js?v=1"></script>
-  <script src="kairos.js?v=12"></script>
+  <script src="kairos.js?v=13"></script>
 </body>
 </html>

@@ -1,13 +1,8 @@
-"""KAIROS exclusive market-data window (09:10–09:25 IST).
+"""Retired KAIROS exclusive market-data window.
 
-During this window KAIROS has priority on the shared Upstox feed and on CPU/DB
-so C3/C4 evaluation is not starved. Non-critical scheduled jobs are deferred
-(the scheduler itself is never paused). Health, feed supervision, scheduler
-health, lock/deadlock monitoring, safety monitoring, and independent exit
-monitoring keep running.
-
-At 09:25 deferred jobs resume in staggered serial batches so the backlog
-cannot storm the process.
+C3/C4 now use REST 5-minute candles. Broker WS/API stay available to every
+process. These helpers remain so dashboards and leftover callers cannot
+re-enable exclusivity.
 """
 
 from __future__ import annotations
@@ -23,6 +18,7 @@ import pytz
 from backend.services.kairos.config import (
     EXCLUSIVE_WINDOW_END_HHMM,
     EXCLUSIVE_WINDOW_START_HHMM,
+    KAIROS_EXCLUSIVE_WINDOW_ENABLED,
     MAX_STAGE2_CANDIDATES_PER_SIDE,
     RESUME_BATCH_GAP_SEC,
     RESUME_MAX_CONCURRENT,
@@ -240,28 +236,17 @@ def window_bounds(d: date) -> Tuple[datetime, datetime]:
 
 
 def in_exclusive_window(now: Optional[datetime] = None) -> bool:
-    """True for 09:10:00 <= t < 09:25:00 IST. Does not consult holiday calendar."""
-    now = now or _now()
-    if now.tzinfo is None:
-        now = IST.localize(now)
-    else:
-        now = now.astimezone(IST)
-    start, end = window_bounds(now.date())
-    return start <= now < end
+    """Exclusive window is retired; broker WS/API stay shared."""
+    return False
 
 
 def is_active() -> bool:
-    with _lock:
-        if _state["active"]:
-            return True
-    return in_exclusive_window()
+    return False
 
 
 def needs_resume(now: Optional[datetime] = None) -> bool:
-    """True when the window flag is still set after 09:25 (missed resume job)."""
-    with _lock:
-        flagged = bool(_state["active"])
-    return flagged and not in_exclusive_window(now)
+    """Exclusive window is retired; leftover flags are released, never resumed as exclusive."""
+    return False
 
 
 def seconds_until_window_end(now: Optional[datetime] = None) -> Optional[float]:
@@ -296,11 +281,7 @@ def is_defer_job(job_id: str) -> bool:
 
 
 def should_defer_job(job_id: str, now: Optional[datetime] = None) -> bool:
-    if is_exempt_job(job_id):
-        return False
-    if not (is_active() or in_exclusive_window(now)):
-        return False
-    return is_defer_job(job_id)
+    return False
 
 
 def record_exempt_run(job_id: str) -> None:
@@ -355,11 +336,9 @@ def wrap_callable(job_id: str, fn: Callable[..., Any]) -> Callable[..., Any]:
 
 
 def install_job_guards(schedulers: Optional[Sequence[Any]] = None) -> Dict[str, Any]:
-    """Wrap APScheduler job callables so non-critical jobs defer in-window.
-
-    Does not pause, shutdown, or remove any scheduler.
-    """
-    wrapped = 0
+    """Exclusive job deferral is retired. Jobs run on the shared scheduler."""
+    return {"wrapped": 0, "errors": [], "schedulers": 0, "disabled": True}
+    wrapped = 0  # unreachable leftover kept out of the live path
     errors: List[str] = []
     scheds = list(schedulers) if schedulers is not None else _collect_app_schedulers()
     for sched in scheds:
@@ -431,7 +410,18 @@ def _collect_app_schedulers() -> List[Any]:
 
 
 def begin_exclusive_window(*, now: Optional[datetime] = None, arm_ws: bool = True) -> Dict[str, Any]:
-    """Enter the 09:10 exclusive window. Idempotent. Does not pause schedulers."""
+    """Exclusive window is retired. Never lock broker WS/API or defer other jobs."""
+    release_shared_market_data()
+    return {
+        "ok": True,
+        "already": True,
+        "active": False,
+        "disabled": True,
+        "started_at": None,
+        "ws": {"ok": True, "exclusive": False},
+        "arm": {},
+        "deferred_jobs": [],
+    }
     now = now or _now()
     if now.tzinfo is None:
         now = IST.localize(now)
@@ -484,7 +474,9 @@ def end_exclusive_window(
     resume: bool = True,
     stagger: bool = True,
 ) -> Dict[str, Any]:
-    """Leave the exclusive window, restore the shared universe, resume deferred jobs."""
+    """Release any leftover exclusive WS flag. Jobs already ran on the shared scheduler."""
+    release_shared_market_data()
+    return {"ok": True, "active": False, "disabled": True, "ended_at": _now().isoformat(), "ws": {"ok": True}, "resume": {"skipped": True}}
     now = now or _now()
     if now.tzinfo is None:
         now = IST.localize(now)
@@ -596,7 +588,7 @@ def snapshot(now: Optional[datetime] = None) -> Dict[str, Any]:
         now = IST.localize(now)
     else:
         now = now.astimezone(IST)
-    active = bool(_state.get("active")) or in_exclusive_window(now)
+    active = False
     deferred = []
     with _lock:
         for jid, slot in sorted((_state.get("deferred") or {}).items()):
@@ -673,8 +665,35 @@ def snapshot(now: Optional[datetime] = None) -> Dict[str, Any]:
     }
 
 
+def release_shared_market_data() -> Dict[str, Any]:
+    """Clear leftover exclusive WS ownership and Kairos priority lock, if any."""
+    out: Dict[str, Any] = {"ok": True}
+    try:
+        from backend.services.upstox_market_feed import (
+            end_exclusive_ws_window,
+            exclusive_ws_active,
+            release_priority_ws_lock,
+        )
+        from backend.services.kairos.config import PRIORITY_PROVIDER_NAME
+
+        if exclusive_ws_active():
+            out["ws"] = end_exclusive_ws_window(apply=True)
+        else:
+            out["ws"] = {"ok": True, "was_active": False}
+        release_priority_ws_lock(PRIORITY_PROVIDER_NAME)
+        out["priority_lock_released"] = True
+    except Exception as exc:
+        out["ok"] = False
+        out["error"] = str(exc)
+        logger.exception("kairos release_shared_market_data failed")
+    with _lock:
+        _state["active"] = False
+    return out
+
+
 def job_lists() -> Dict[str, List[str]]:
     return {
         "exempt": list(EXEMPT_JOB_IDS),
-        "defer": list(DEFER_JOB_IDS),
+        "defer": [],
+        "exclusive_enabled": bool(KAIROS_EXCLUSIVE_WINDOW_ENABLED),
     }

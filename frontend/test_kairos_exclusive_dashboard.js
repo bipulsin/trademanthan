@@ -257,20 +257,20 @@ test("uploaded zero-qualify dashboard empty state is exactly NO QUALIFIED CANDID
 
 test("exclusive-window dashboard renders ON telemetry fields", async () => {
   const els = await loadDashboard(windowOnPayload());
-  assert.equal(els.krExWindow.textContent, "ON 09:10–09:25");
+  assert.equal(els.krExWindow.textContent, "SHARED");
   assert.equal(els.krExTo0925.textContent, "480s");
   assert.equal(els.krExCounts.textContent, "8+7");
   assert.match(els.krExList.textContent, /BULL1/);
   assert.match(els.krExList.textContent, /BEAR1/);
   assert.equal(els.krExWsKeys.textContent, "15");
-  assert.match(els.krExDeferred.textContent, /relative_strength_scanner_10m/);
+  assert.equal(els.krExDeferred.textContent, "none");
   assert.equal(els.krExLatency.textContent, "12 ms");
   assert.equal(els.krExWrites.textContent, "1.5 / 0.2 c/s");
   assert.equal(els.krExSched.textContent, "RUNNING");
   assert.equal(els.krExC3C4.textContent, "C3−1 C4−0 BUY 0 SELL 0");
   assert.match(els.krExContention.textContent, /feed=1/);
   assert.match(els.krExContention.textContent, /writer=1/);
-  assert.equal(els.krExclusiveBar.classList.contains("is-active"), true);
+  assert.equal(els.krExclusiveBar.classList.contains("is-active"), false);
 });
 
 test("exclusive-window dashboard renders OFF after restoration", async () => {
@@ -279,7 +279,7 @@ test("exclusive-window dashboard renders OFF after restoration", async () => {
   payload.exclusive_window.seconds_to_0925 = 0;
   payload.exclusive_window.deferred_jobs = [];
   const els = await loadDashboard(payload);
-  assert.equal(els.krExWindow.textContent, "OFF");
+  assert.equal(els.krExWindow.textContent, "SHARED");
   assert.equal(els.krExTo0925.textContent, "0s");
   assert.equal(els.krExDeferred.textContent, "none");
   assert.equal(els.krExclusiveBar.classList.contains("is-active"), false);

@@ -42,6 +42,7 @@ from backend.services.kairos.config import (
     TRAIL_FAVOURABLE_CANDLE,
 )
 from backend.services.kairos.engine import (
+    aggregate_1m_to_5m_bars,
     compute_monotonic_stop,
     evaluate_stage2,
     evaluate_trade_intrabar_tick,
@@ -78,43 +79,40 @@ def _bar(d: date, hh: int, mm: int, o: float, h: float, l: float, c: float, v: O
     }
 
 
-def _bull_bars_pass_c4_at_0916(d: date) -> List[Dict[str, Any]]:
-    """Green 09:15 + 09:16 close above 09:15 high."""
+def _bull_bars_pass_c4(d: date) -> List[Dict[str, Any]]:
+    """Green first 5m + second 5m close at/above first high."""
     return [
         _bar(d, 9, 15, 100.0, 101.0, 99.5, 100.8, 5000),  # green, high=101
-        _bar(d, 9, 16, 100.9, 102.0, 100.7, 101.5, 4000),  # close > 101
+        _bar(d, 9, 20, 100.9, 102.0, 100.7, 101.5, 4000),  # close > 101
     ]
 
 
-def _bull_bars_pass_c4_at_0917(d: date) -> List[Dict[str, Any]]:
+def _bull_bars_pass_c4_equal_high(d: date) -> List[Dict[str, Any]]:
     return [
         _bar(d, 9, 15, 100.0, 101.0, 99.5, 100.8, 5000),
-        _bar(d, 9, 16, 100.9, 101.2, 100.5, 100.7, 3000),  # fails C4
-        _bar(d, 9, 17, 100.8, 102.5, 100.6, 101.8, 3500),  # close > 101
+        _bar(d, 9, 20, 100.9, 101.2, 100.5, 101.0, 3000),  # close == 101
     ]
 
 
 def _bull_bars_fail_c4(d: date) -> List[Dict[str, Any]]:
     return [
         _bar(d, 9, 15, 100.0, 101.0, 99.5, 100.8, 5000),
-        _bar(d, 9, 16, 100.9, 101.2, 100.5, 100.7, 3000),
-        _bar(d, 9, 17, 100.6, 100.9, 100.2, 100.5, 2800),
-        _bar(d, 9, 18, 100.5, 103.0, 100.4, 102.5, 4000),  # too late for C4
+        _bar(d, 9, 20, 100.6, 100.9, 100.2, 100.5, 2800),  # close < 101
+        _bar(d, 9, 25, 100.5, 103.0, 100.4, 102.5, 4000),  # too late for C4
     ]
 
 
-def _bear_bars_pass_c4_at_0916(d: date) -> List[Dict[str, Any]]:
+def _bear_bars_pass_c4(d: date) -> List[Dict[str, Any]]:
     return [
         _bar(d, 9, 15, 100.0, 100.5, 98.5, 99.0, 5000),  # red, low=98.5
-        _bar(d, 9, 16, 98.8, 99.0, 97.5, 98.0, 4000),  # close < 98.5
+        _bar(d, 9, 20, 98.8, 99.0, 97.5, 98.0, 4000),  # close < 98.5
     ]
 
 
-def _bear_bars_pass_c4_at_0917(d: date) -> List[Dict[str, Any]]:
+def _bear_bars_pass_c4_equal_low(d: date) -> List[Dict[str, Any]]:
     return [
         _bar(d, 9, 15, 100.0, 100.5, 98.5, 99.0, 5000),
-        _bar(d, 9, 16, 98.9, 99.2, 98.6, 98.8, 3000),  # fails
-        _bar(d, 9, 17, 98.7, 98.9, 97.0, 97.5, 3500),  # close < 98.5
+        _bar(d, 9, 20, 98.9, 99.2, 98.4, 98.5, 3000),  # close == 98.5
     ]
 
 
@@ -122,78 +120,78 @@ def _bear_bars_pass_c4_at_0917(d: date) -> List[Dict[str, Any]]:
 # Tests A–E: Four confirmations
 # ---------------------------------------------------------------------------
 
-def test_a_bullish_qualification_c4_at_0916():
+def test_a_bullish_qualification_c4_on_second_5m():
     td = date(2026, 12, 11)
     res = evaluate_stage2(
         BIAS_BULLISH,
-        _bull_bars_pass_c4_at_0916(td),
+        _bull_bars_pass_c4(td),
         session_date=td,
-        now_ist=_ist(td, 9, 17, 0),
+        now_ist=_ist(td, 9, 25, 0),
     )
     assert res["confirmation_3"] == "PASS"
     assert res["confirmation_4"] == "PASS"
     assert res["stage2_state"] == S2_CONFIRMED_BUY
     assert res["first_1m_color"] == "GREEN"
-    assert res["signal_at"] == _ist(td, 9, 17, 0)
+    assert res["signal_at"] == _ist(td, 9, 25, 0)
 
 
-def test_b_delayed_bullish_qualification_c4_at_0917():
+def test_b_bullish_waits_until_second_5m_closes():
     td = date(2026, 12, 11)
     mid = evaluate_stage2(
         BIAS_BULLISH,
-        _bull_bars_pass_c4_at_0917(td)[:2],
+        _bull_bars_pass_c4(td)[:1],
         session_date=td,
-        now_ist=_ist(td, 9, 17, 0),
+        now_ist=_ist(td, 9, 20, 0),
     )
     assert mid["stage2_state"] == S2_WAITING_FOR_CONFIRMATION_4
     assert mid["confirmation_4"] == "WAITING"
 
     res = evaluate_stage2(
         BIAS_BULLISH,
-        _bull_bars_pass_c4_at_0917(td),
+        _bull_bars_pass_c4_equal_high(td),
         session_date=td,
-        now_ist=_ist(td, 9, 18, 0),
+        now_ist=_ist(td, 9, 25, 0),
     )
     assert res["stage2_state"] == S2_CONFIRMED_BUY
     assert res["confirmation_4"] == "PASS"
-    assert res["signal_at"] == _ist(td, 9, 18, 0)
+    assert res["signal_at"] == _ist(td, 9, 25, 0)
 
 
-def test_c_bullish_rejection_neither_0916_nor_0917():
+def test_c_bullish_rejection_second_5m_close_below_first_high():
     td = date(2026, 12, 11)
     res = evaluate_stage2(
         BIAS_BULLISH,
         _bull_bars_fail_c4(td),
         session_date=td,
-        now_ist=_ist(td, 9, 19, 0),
+        now_ist=_ist(td, 9, 26, 0),
     )
     assert res["confirmation_3"] == "PASS"
     assert res["confirmation_4"] == "FAIL"
     assert res["stage2_state"] == S2_DROPPED_CONFIRMATION_4
-    assert "failed to close above opening high" in (res["stage2_reason"] or "").lower()
+    assert "failed to close equal or above first high" in (res["stage2_reason"] or "").lower()
     assert occupies_stage2_display_slot(res) is True
 
 
-def test_d_bearish_qualification_c4_at_0916():
+def test_d_bearish_qualification_c4_on_second_5m():
     td = date(2026, 12, 11)
     res = evaluate_stage2(
         BIAS_BEARISH,
-        _bear_bars_pass_c4_at_0916(td),
+        _bear_bars_pass_c4(td),
         session_date=td,
-        now_ist=_ist(td, 9, 17, 0),
+        now_ist=_ist(td, 9, 25, 0),
     )
     assert res["confirmation_3"] == "PASS"
     assert res["stage2_state"] == S2_CONFIRMED_SELL
     assert res["first_1m_color"] == "RED"
 
 
-def test_e_delayed_bearish_qualification_c4_at_0917():
+def test_e_bearish_equal_low_qualifies():
     td = date(2026, 12, 11)
     res = evaluate_stage2(
         BIAS_BEARISH,
-        _bear_bars_pass_c4_at_0917(td),
+        _bear_bars_pass_c4_equal_low(td),
         session_date=td,
-        now_ist=_ist(td, 9, 18, 0),
+        now_ist=_ist(td, 9, 25, 0),
     )
     assert res["stage2_state"] == S2_CONFIRMED_SELL
     assert res["confirmation_4"] == "PASS"
@@ -201,9 +199,9 @@ def test_e_delayed_bearish_qualification_c4_at_0917():
 
 def test_confirmation_3_rejects_wrong_colour():
     td = date(2026, 12, 11)
-    # Bullish with red 09:15
+    # Bullish with red first 5-minute candle
     red = [_bar(td, 9, 15, 100.0, 100.5, 98.0, 98.5, 2000)]
-    res = evaluate_stage2(BIAS_BULLISH, red, session_date=td, now_ist=_ist(td, 9, 16, 0))
+    res = evaluate_stage2(BIAS_BULLISH, red, session_date=td, now_ist=_ist(td, 9, 20, 0))
     assert res["stage2_state"] == S2_DROPPED_CONFIRMATION_3
     assert res["confirmation_3"] == "FAIL"
     assert "not green" in (res["stage2_reason"] or "").lower()
@@ -281,16 +279,16 @@ def test_g_opening_candle_strength_bullish_and_bearish():
     # Open=Low still qualifies without being mandatory — green + C4 pass.
     bars = [
         _bar(td, 9, 15, 100.0, 101.0, 100.0, 100.8, 5000),  # open=low
-        _bar(td, 9, 16, 100.9, 102.0, 100.7, 101.5, 4000),
+        _bar(td, 9, 20, 100.9, 102.0, 100.7, 101.5, 4000),
     ]
-    res = evaluate_stage2(BIAS_BULLISH, bars, session_date=td, now_ist=_ist(td, 9, 17, 0))
+    res = evaluate_stage2(BIAS_BULLISH, bars, session_date=td, now_ist=_ist(td, 9, 25, 0))
     assert res["opening_strength"] == OPEN_STRENGTH_OPEN_EQ_LOW
     assert "OPEN = LOW" in (res["opening_strength_label"] or "")
     assert res["stage2_state"] == S2_CONFIRMED_BUY
 
     # Open != Low still qualifies.
-    bars2 = _bull_bars_pass_c4_at_0916(td)
-    res2 = evaluate_stage2(BIAS_BULLISH, bars2, session_date=td, now_ist=_ist(td, 9, 17, 0))
+    bars2 = _bull_bars_pass_c4(td)
+    res2 = evaluate_stage2(BIAS_BULLISH, bars2, session_date=td, now_ist=_ist(td, 9, 25, 0))
     assert res2["opening_strength"] == OPEN_STRENGTH_NONE
     assert res2["stage2_state"] == S2_CONFIRMED_BUY
 
@@ -400,7 +398,7 @@ def test_h_trailing_stop_favourable_candle_and_ema():
 
 def test_i_daily_freeze_and_trade_monitoring_continues():
     td = date(2026, 12, 11)
-    bars = _bull_bars_pass_c4_at_0916(td) + [_bar(td, 9, 44, 102.0, 103.0, 101.5, 102.5, 2000)]
+    bars = _bull_bars_pass_c4(td) + [_bar(td, 9, 40, 102.0, 103.0, 101.5, 102.5, 2000)]
 
     # Before freeze: confirmation allowed.
     pre = evaluate_stage2(BIAS_BULLISH, bars, session_date=td, now_ist=_ist(td, 9, 44, 30))
@@ -423,7 +421,7 @@ def test_i_daily_freeze_and_trade_monitoring_continues():
         BIAS_BULLISH,
         [_bar(td, 9, 15, 100.0, 101.0, 99.5, 100.8, 5000)],
         session_date=td,
-        now_ist=_ist(td, 9, 16, 0),
+        now_ist=_ist(td, 9, 20, 0),
     )
     assert waiting["stage2_state"] == S2_WAITING_FOR_CONFIRMATION_4
     frozen_wait = evaluate_stage2(
@@ -465,7 +463,7 @@ def test_i_daily_freeze_and_trade_monitoring_continues():
 
 def test_initial_state_is_preopen_qualified_before_0915():
     td = date(2026, 12, 11)
-    res = evaluate_stage2(BIAS_BULLISH, [], session_date=td, now_ist=_ist(td, 9, 15, 30))
+    res = evaluate_stage2(BIAS_BULLISH, [], session_date=td, now_ist=_ist(td, 9, 19, 30))
     assert res["stage2_state"] == S2_PREOPEN_QUALIFIED
     assert res["confirmation_3"] == "WAITING"
     assert res["confirmation_4"] == "WAITING"
@@ -510,7 +508,7 @@ def test_replay_2026_12_10_reports_four_confirmation_outcomes():
     for sym, bias in (("MOTHERSON", BIAS_BULLISH), ("BIOCON", BIAS_BEARISH), ("NHPC", BIAS_BULLISH)):
         res = evaluate_stage2(
             bias,
-            _tag_fixture_bars(data[sym]["bars"]),
+            aggregate_1m_to_5m_bars(_tag_fixture_bars(data[sym]["bars"]), session_date=td),
             session_date=td,
             now_ist=_ist(td, 9, 45, 0),
         )
@@ -560,7 +558,7 @@ def test_replay_2026_12_11_hindpetro_techm_wipro_kalyankjil():
     )
     print("\n=== 11 Dec 2026 four-confirmation replay ===")
     for sym, bias in cases:
-        bars = _tag_fixture_bars(data[sym]["bars"])
+        bars = aggregate_1m_to_5m_bars(_tag_fixture_bars(data[sym]["bars"]), session_date=td)
         res = evaluate_stage2(bias, bars, session_date=td, now_ist=_ist(td, 9, 45, 0))
         print(
             f"{sym}: state={res['stage2_state']} c3={res.get('confirmation_3')} "

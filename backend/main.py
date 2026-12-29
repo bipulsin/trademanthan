@@ -401,19 +401,12 @@ async def lifespan(app: FastAPI):
                 pass
 
         try:
-            from backend.services.kairos.exclusive_window import (
-                begin_exclusive_window,
-                in_exclusive_window,
-                install_job_guards,
-            )
+            from backend.services.kairos.exclusive_window import release_shared_market_data
 
-            guards = install_job_guards()
-            logger.info("✅ KAIROS exclusive-window job guards: wrapped=%s", guards.get("wrapped"))
-            if in_exclusive_window():
-                logger.warning("Process started inside 09:10–09:25 IST — entering KAIROS exclusive window")
-                begin_exclusive_window()
+            released = release_shared_market_data()
+            logger.info("✅ KAIROS broker WS/API left shared: %s", released.get("ok"))
         except Exception as e:
-            logger.error("❌ KAIROS exclusive-window guards failed: %s", e, exc_info=True)
+            logger.error("❌ KAIROS shared market-data release failed: %s", e, exc_info=True)
 
         # Iron Condor: run DDL + instrument-key warm once per worker before traffic (avoids ~minute first picker load)
         try:

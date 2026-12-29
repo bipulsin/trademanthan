@@ -8,8 +8,8 @@ from typing import Any
 STRATEGY_KEY = "kairos"
 PRIORITY_PROVIDER_NAME = "kairos"
 
-# Immutable strategy identity for ops / rollback (C1–C4 rules unchanged by remediation).
-KAIROS_STRATEGY_VERSION = "stage2-c4-v1.1-official-candles"
+# Immutable strategy identity for ops / rollback.
+KAIROS_STRATEGY_VERSION = "stage2-c4-v2-5m-candles"
 
 # Observation-only rollout: evaluate + audit + exit-monitor; never auto-place broker orders.
 # Manual chart orders and manual trade tracking remain available (operator-initiated).
@@ -48,13 +48,14 @@ STAGE_READY_SELL = "READY_SELL"
 STAGE_INVALID = "INVALID"
 
 # Stage 2 candidate limit & daily freeze.
-# Cap raised 6 → 10 per side. Ranking, Stage 1 thresholds, C1–C4, and FUT matching are unchanged.
+# Cap raised 6 → 10 per side. Ranking, Stage 1 thresholds, C1–C2, and FUT matching are unchanged.
 # Never pad to 10; never replenish beyond 10/side.
 MAX_STAGE2_CANDIDATES_PER_SIDE = 10
 STAGE2_FREEZE_HHMM = (9, 45)
-# Exclusive market-data window: KAIROS priority; non-critical jobs deferred (scheduler stays up).
+# Exclusive market-data window is retired. Broker WS/API stay shared with every process.
 EXCLUSIVE_WINDOW_START_HHMM = (9, 10)
 EXCLUSIVE_WINDOW_END_HHMM = (9, 25)
+KAIROS_EXCLUSIVE_WINDOW_ENABLED = False
 RESUME_BATCH_GAP_SEC = 8.0
 RESUME_MAX_CONCURRENT = 1
 # Target WS keys for selected Stage 2 FUT contracts (10 bull + 10 bear).
@@ -176,9 +177,15 @@ OPEN_STRENGTH_OPEN_EQ_HIGH = "OPEN_EQ_HIGH"
 # Default NSE F&O tick used for OPEN=LOW / OPEN=HIGH equality (avoids float noise).
 DEFAULT_FUT_TICK = 0.05
 
-# Confirmation 4 candle windows (minute_start HHMM).
-# 09:16 candle completes at 09:17; 09:17 candle completes at 09:18.
-CONF4_CANDLE_MINUTES = (16, 17)
+# C3/C4 use completed 5-minute futures candles.
+# First candle starts 09:15 and completes 09:20. Second starts 09:20 and completes 09:25.
+CANDLE_INTERVAL_MINUTES = 5
+C3_CANDLE_MINUTE = 15
+CONF4_CANDLE_MINUTES = (20,)
+C3_READY_HHMM = (9, 20)
+C4_READY_HHMM = (9, 25)
+# After this time a missing official first/second 5m candle is DATA_INCOMPLETE.
+C4_INCOMPLETE_HHMM = (9, 26)
 
 # Volume confirmation quality states (display / diagnostics; not a hard gate).
 VOL_PENDING = "PENDING"

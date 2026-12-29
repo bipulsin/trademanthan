@@ -297,16 +297,7 @@ def sector_badges_for_symbols(symbols: Iterable[str]) -> Dict[str, Dict[str, Opt
 
 
 def _priority_lock_seconds(now: datetime) -> float:
-    """Compute remaining seconds until 09:30 IST during the 09:14–09:30 priority window."""
-    tt = now.time()
-    if dt_time(9, 14, 0) <= tt < dt_time(*PRIORITY_LOCK_END_HHMM, 0):
-        end_dt = now.replace(
-            hour=PRIORITY_LOCK_END_HHMM[0],
-            minute=PRIORITY_LOCK_END_HHMM[1],
-            second=0,
-            microsecond=0,
-        )
-        return max(30.0, (end_dt - now).total_seconds())
+    """Kairos never takes an exclusive WS/API lock. Broker data stays shared."""
     return 0.0
 
 
@@ -587,11 +578,7 @@ def _arm_kairos_ws_impl(td: date, *, force_lock_sec: Optional[float] = None) -> 
             if ik and ik not in keys:
                 keys.append(ik)
 
-    lock_sec = (
-        0.0
-        if is_frozen
-        else (float(force_lock_sec) if force_lock_sec is not None else _priority_lock_seconds(now))
-    )
+    lock_sec = 0.0
 
     from backend.services.upstox_market_feed import set_priority_feed_provider_keys
 
@@ -909,6 +896,32 @@ def _has_official_0915(ws_bars: List[Dict[str, Any]], session_date: date) -> boo
         if ts.hour == 9 and ts.minute == 15 and is_official_complete_candle(b):
             return True
     return False
+
+
+def _has_official_first_5m(bars: List[Dict[str, Any]], session_date: date) -> bool:
+    return _has_official_0915(bars, session_date)
+
+
+def _fetch_rest_5m_bars(ux: Any, instrument_key: str, trade_date: date, now_ist: datetime) -> List[Dict[str, Any]]:
+    """Official 5-minute futures candles for C3/C4. Prefer live V3 intraday, then historical."""
+    fetched: List[Dict[str, Any]] = []
+    if trade_date == now_ist.date():
+        try:
+            raw = ux._fetch_intraday_candles_v3(instrument_key, "minutes/5")
+            if raw:
+                fetched = list(raw)
+        except Exception:
+            logger.debug("kairos REST 5m intraday failed %s", instrument_key, exc_info=True)
+    if not fetched:
+        try:
+            raw = ux.get_historical_candles_by_instrument_key(
+                instrument_key, interval="minutes/5", days_back=1, range_end_date=trade_date
+            )
+            if raw:
+                fetched = list(raw)
+        except Exception:
+            logger.debug("kairos REST 5m historical failed %s", instrument_key, exc_info=True)
+    return _tag_rest_bars(fetched)
 
 
 def _needs_rest_1m_fallback(
@@ -1613,10 +1626,7 @@ def _evaluate_and_persist_selected(
     the loop between symbols; ``persist_gate`` lets a freeze guarantee no write lands after
     its snapshot.
     """
-    from backend.services.upstox_market_feed import (
-        get_ws_1m_candles_in_memory,
-        get_ws_live_snapshot,
-    )
+    from backend.services.upstox_market_feed import get_ws_live_snapshot
 
     missing_syms = [r["symbol"] for r in selected if not r.get("fut_instrument_key")]
     fut_map = resolve_futures_contracts(missing_syms) if missing_syms else {}
@@ -1655,7 +1665,6 @@ def _evaluate_and_persist_selected(
         if ik and ik not in iks:
             iks.append(ik)
 
-    db_1m_by_ik = _fetch_ws_1m_from_db(iks, td)
     badges = sector_badges_for_symbols(r["symbol"] for r in selected)
 
     ux = None
@@ -1703,26 +1712,19 @@ def _evaluate_and_persist_selected(
                 break
             continue
 
-        ws_mem = get_ws_1m_candles_in_memory(ik, td)
-        ws_db = db_1m_by_ik.get(ik, [])
-        ws_combined = _merge_1m_candles(ws_mem, ws_db, [])
-
         rest_bars: List[Dict[str, Any]] = []
-        if allow_rest_fallback and _needs_rest_1m_fallback(ws_combined, session_date=td, now_ist=now_ist):
+        if allow_rest_fallback:
             try:
                 if ux is None:
                     ux = _upstox_service()
-                fetched = ux.get_historical_candles_by_instrument_key(
-                    ik, interval="minutes/1", days_back=1, range_end_date=td
-                )
-                if fetched:
-                    rest_bars = _tag_rest_bars(fetched)
+                rest_bars = _fetch_rest_5m_bars(ux, ik, td, now_ist)
+                if rest_bars:
                     rest_fetches += 1
             except Exception:
-                logger.debug("kairos REST 1m fallback failed %s (%s)", sym, ik, exc_info=True)
+                logger.debug("kairos REST 5m fetch failed %s (%s)", sym, ik, exc_info=True)
 
-        all_bars = _merge_1m_candles(ws_mem, ws_db, rest_bars)
-        if not _has_official_0915(all_bars, td):
+        all_bars = rest_bars
+        if not _has_official_first_5m(all_bars, td):
             missing_official_0915 += 1
         snap = get_ws_live_snapshot(ik)
 

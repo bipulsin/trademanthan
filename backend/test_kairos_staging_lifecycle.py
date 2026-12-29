@@ -70,18 +70,16 @@ def test_lifecycle_c3_c4_freeze_milestones_with_clock():
     d = TD
     bull = [
         _bar(d, 9, 15, 100, 101, 99.5, 100.8, "i1"),
-        _bar(d, 9, 16, 100.9, 102, 100.7, 101.5, "i1"),
+        _bar(d, 9, 20, 100.9, 102, 100.7, 101.5, "i1"),
     ]
     bear = [
         _bar(d, 9, 15, 100, 100.5, 98.5, 99.0, "rest_v3"),
-        _bar(d, 9, 16, 98.9, 99.2, 98.6, 98.8, "rest_v3"),
-        _bar(d, 9, 17, 98.7, 98.9, 97.0, 97.5, "rest_v3"),
+        _bar(d, 9, 20, 98.7, 98.9, 97.0, 97.5, "rest_v3"),
     ]
     drop_c3 = [_bar(d, 9, 15, 100, 100.5, 99.0, 99.2, "rest_v3")]  # red → fail bullish C3
     drop_c4 = [
         _bar(d, 9, 15, 100, 101, 99.5, 100.8, "rest_v3"),
-        _bar(d, 9, 16, 100.9, 101.2, 100.5, 100.7, "rest_v3"),
-        _bar(d, 9, 17, 100.6, 100.9, 100.2, 100.5, "rest_v3"),
+        _bar(d, 9, 20, 100.6, 100.9, 100.2, 100.5, "rest_v3"),
     ]
 
     with freeze_time("2026-12-15 09:14:00+05:30", tz_offset=0):
@@ -92,23 +90,23 @@ def test_lifecycle_c3_c4_freeze_milestones_with_clock():
         forming = evaluate_stage2(BIAS_BULLISH, bull[:1], session_date=d, now_ist=_ist(d, 9, 15, 30))
         assert forming["confirmation_3"] == "WAITING"
 
-    with freeze_time("2026-12-15 09:16:03+05:30"):
-        c3 = evaluate_stage2(BIAS_BULLISH, bull[:1], session_date=d, now_ist=_ist(d, 9, 16, 3))
+    with freeze_time("2026-12-15 09:20:03+05:30"):
+        c3 = evaluate_stage2(BIAS_BULLISH, bull[:1], session_date=d, now_ist=_ist(d, 9, 20, 3))
         assert c3["confirmation_3"] == "PASS"
         assert c3["stage2_state"] == S2_WAITING_FOR_CONFIRMATION_4
 
-    with freeze_time("2026-12-15 09:17:03+05:30"):
-        c4 = evaluate_stage2(BIAS_BULLISH, bull, session_date=d, now_ist=_ist(d, 9, 17, 3))
+    with freeze_time("2026-12-15 09:25:03+05:30"):
+        c4 = evaluate_stage2(BIAS_BULLISH, bull, session_date=d, now_ist=_ist(d, 9, 25, 3))
         assert c4["stage2_state"] == S2_CONFIRMED_BUY
 
-    with freeze_time("2026-12-15 09:18:03+05:30"):
-        bear_ok = evaluate_stage2(BIAS_BEARISH, bear, session_date=d, now_ist=_ist(d, 9, 18, 3))
+    with freeze_time("2026-12-15 09:26:03+05:30"):
+        bear_ok = evaluate_stage2(BIAS_BEARISH, bear, session_date=d, now_ist=_ist(d, 9, 26, 3))
         assert bear_ok["stage2_state"] == S2_CONFIRMED_SELL
-        c3_fail = evaluate_stage2(BIAS_BULLISH, drop_c3, session_date=d, now_ist=_ist(d, 9, 18, 3))
+        c3_fail = evaluate_stage2(BIAS_BULLISH, drop_c3, session_date=d, now_ist=_ist(d, 9, 26, 3))
         assert c3_fail["stage2_state"] == S2_DROPPED_CONFIRMATION_3
-        c4_fail = evaluate_stage2(BIAS_BULLISH, drop_c4, session_date=d, now_ist=_ist(d, 9, 18, 3))
+        c4_fail = evaluate_stage2(BIAS_BULLISH, drop_c4, session_date=d, now_ist=_ist(d, 9, 26, 3))
         assert c4_fail["stage2_state"] == S2_DROPPED_CONFIRMATION_4
-        incomplete = evaluate_stage2(BIAS_BULLISH, [], session_date=d, now_ist=_ist(d, 9, 18, 3))
+        incomplete = evaluate_stage2(BIAS_BULLISH, [], session_date=d, now_ist=_ist(d, 9, 26, 3))
         assert incomplete["stage2_state"] == S2_DATA_INCOMPLETE
 
     # Late freeze recovery after 09:45 — no retrospective confirm

@@ -166,7 +166,7 @@
           instrumentType: "FUT",
           instrumentKey: String(row.fut_instrument_key || row.instrument_key || "").trim(),
           exchange: "NSE",
-          timeframe: "1m",
+          timeframe: "5m",
         });
       })
       .catch(function (err) {
@@ -338,9 +338,9 @@
       '<div class="kr-detail-kv"><span>Contract</span><strong>' + esc(r.fut_symbol || r.symbol) + (r.lot_size ? " · Lot " + intNum(r.lot_size) : "") + "</strong></div>" +
       '<div class="kr-detail-kv"><span>Display / Stage 1 Rank</span><strong>#' + esc(r.displayed_rank || "—") + " / S1 #" + esc(r.stage1_rank || "—") + (r.promoted ? " · PROMOTED" : "") + "</strong></div>" +
       '<div class="kr-detail-kv"><span>Pre-open % &amp; Bid/Ask</span><strong>' + (Number(r.pct_change || 0) >= 0 ? "+" : "") + num(r.pct_change, 2) + "% · Bid " + intNum(r.best_bid_qty) + " / Ask " + intNum(r.best_ask_qty) + " (" + (r.qty_ratio_infinite ? "&infin;" : num(r.qty_ratio, 2)) + "x)</strong></div>" +
-      '<div class="kr-detail-kv"><span>9:15 OHLC</span><strong>O ' + num(r.first_1m_open, 2) + " · H " + num(r.first_1m_high, 2) + " · L " + num(r.first_1m_low, 2) + " · C " + num(r.first_1m_close, 2) + "</strong></div>" +
-      '<div class="kr-detail-kv"><span>9:15 Colour / Strength</span><strong>' + candleColorHtml(r.first_1m_color) + " " + openStrengthHtml(r) + "</strong></div>" +
-      '<div class="kr-detail-kv"><span>9:15 Volume (1m)</span><strong>' + intNum(r.first_1m_volume) + "</strong></div>" +
+      '<div class="kr-detail-kv"><span>First 5m OHLC</span><strong>O ' + num(r.first_1m_open, 2) + " · H " + num(r.first_1m_high, 2) + " · L " + num(r.first_1m_low, 2) + " · C " + num(r.first_1m_close, 2) + "</strong></div>" +
+      '<div class="kr-detail-kv"><span>First 5m Colour / Strength</span><strong>' + candleColorHtml(r.first_1m_color) + " " + openStrengthHtml(r) + "</strong></div>" +
+      '<div class="kr-detail-kv"><span>First 5m Volume</span><strong>' + intNum(r.first_1m_volume) + "</strong></div>" +
       '<div class="kr-detail-kv"><span>LTP / VWAP</span><strong>' + num(r.ltp, 2) + " / " + num(r.vwap, 2) + "</strong></div>" +
       '<div class="kr-detail-kv"><span>EMA5 / EMA9</span><strong>' + num(r.ema_5, 2) + " / " + num(r.ema_9, 2) + "</strong></div>" +
       '<div class="kr-detail-kv"><span>Confirmation 3 / 4</span><strong>' + confChipHtml(r.confirmation_3, "Confirmation 3") + " " + confChipHtml(r.confirmation_4, "Confirmation 4") + "</strong></div>" +
@@ -396,7 +396,7 @@
           '<td><div class="kr-sym-cell">' +
           '<button type="button" class="kr-expand-btn' + (isOpen ? " is-open" : "") + '" data-kr-expand="' + esc(r.symbol) + '" title="Toggle Stage 2 details"><i class="fas fa-chevron-right"></i></button>' +
           '<span class="kr-rank-tag" title="Display rank / Stage 1 rank">#' + esc(r.displayed_rank || idx + 1) + "<small>S1#" + esc(r.stage1_rank || "—") + "</small></span>" +
-          '<button type="button" class="kr-sym-btn" data-kr-side="' + esc(r.bias) + '" data-kr-idx="' + idx + '" title="Open 1m FUT chart">' +
+          '<button type="button" class="kr-sym-btn" data-kr-side="' + esc(r.bias) + '" data-kr-idx="' + idx + '" title="Open FUT chart">' +
           esc(r.symbol) +
           "</button>" +
           (r.is_strongest || r.is_strong_open ? '<i class="fas fa-star kr-star" title="' + esc(r.opening_strength_label || "Opening candle strength") + '"></i>' : "") +
@@ -498,7 +498,7 @@
       var el = document.getElementById(id);
       if (el) el.textContent = text;
     };
-    set("krExWindow", ex.active ? "ON 09:10–09:25" : "OFF");
+    set("krExWindow", "SHARED");
     var tte = ex.seconds_to_0925;
     set("krExTo0925", tte == null ? "—" : Math.max(0, Math.round(Number(tte))) + "s");
     set(
@@ -511,7 +511,7 @@
     set("krExList", names.length ? names.join(", ") : "—");
     set("krExWsKeys", ex.ws_kairos_keys != null ? String(ex.ws_kairos_keys) : "—");
     var def = ex.deferred_jobs || [];
-    set("krExDeferred", def.length ? def.map(function (d) { return d.job_id || d; }).join(", ") : "none");
+    set("krExDeferred", "none");
     var lat = ex.feed_latency || {};
     var lag = lat.last_frame_ingest_ms != null ? lat.last_frame_ingest_ms : lat.frame_ingest_ms_p50;
     set("krExLatency", lag != null ? String(lag) + " ms" : "—");
@@ -538,7 +538,7 @@
         " restarts=" + (ct.full_restarts != null ? ct.full_restarts : "—")
     );
     var bar = document.getElementById("krExclusiveBar");
-    if (bar) bar.classList.toggle("is-active", !!ex.active);
+    if (bar) bar.classList.toggle("is-active", false);
     if (data && data.qualified_banner) {
       var warnEl = document.getElementById("krOpsWarn");
       if (warnEl) {
