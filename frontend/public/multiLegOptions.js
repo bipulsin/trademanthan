@@ -12,6 +12,7 @@
   var orphanLegs = [];
   var assignableTrades = [];
   var reportRows = [];
+  var calendarRows = [];
   var reportSort = { key: "exit_date", dir: -1 };
   var tab = "active";
   var expandedTrades = {};
@@ -1925,17 +1926,10 @@
       " · " + esc(groupMoney(rows)) + "</span></td></tr>";
   }
 
-  function renderReport() {
-    var rows = reportRows.filter(function (t) {
+  function groupedExitRows(source) {
+    var rows = (source || []).filter(function (t) {
       return !!(t && t.exit_date);
-    }).slice().sort(function (a, b) {
-      return cmp(a, b, reportSort.key) * reportSort.dir;
     });
-    var body = $("mloReportBody");
-    if (!rows.length) {
-      body.innerHTML = '<tr><td colspan="5" class="mlo-empty">No exited trades for these filters.</td></tr>';
-      return;
-    }
     var months = [];
     var monthIndex = {};
     rows.forEach(function (t) {
@@ -1954,15 +1948,21 @@
       bucket.dayIndex[day].rows.push(t);
     });
     months.sort(function (a, b) { return a.key < b.key ? 1 : a.key > b.key ? -1 : 0; });
-    var ordered = [];
     months.forEach(function (month) {
       month.days.sort(function (a, b) { return a.key < b.key ? 1 : a.key > b.key ? -1 : 0; });
       month.days.forEach(function (day) {
         day.rows = liveThenPaper(day.rows);
-        day.rows.forEach(function (t) { ordered.push(t); });
       });
     });
-    rows = ordered;
+    return months;
+  }
+
+  function paintGroupedLog(body, months, emptyText) {
+    if (!body) return;
+    if (!months.length) {
+      body.innerHTML = '<tr><td colspan="5" class="mlo-empty">' + emptyText + "</td></tr>";
+      return;
+    }
     var html = [];
     var idx = 0;
     months.forEach(function (month) {
@@ -1976,6 +1976,22 @@
       });
     });
     body.innerHTML = html.join("");
+  }
+
+  function renderReport() {
+    var rows = reportRows.filter(function (t) {
+      return !!(t && t.exit_date);
+    }).slice().sort(function (a, b) {
+      return cmp(a, b, reportSort.key) * reportSort.dir;
+    });
+    paintGroupedLog($("mloReportBody"), groupedExitRows(rows), "No exited trades for these filters.");
+  }
+
+  function renderCalendarLog() {
+    var rows = calendarRows.filter(function (t) {
+      return isSafeCalendar(t) && !!(t && t.exit_date);
+    });
+    paintGroupedLog($("mloCalendarBody"), groupedExitRows(rows), "No exited Safe Calendar trades yet.");
   }
 
   function reportTradeRows(t, idx) {
@@ -2038,6 +2054,17 @@
       }
     } finally {
       activeLoadInFlight = false;
+    }
+  }
+
+  async function loadCalendarLog() {
+    try {
+      var data = await api("/trades/calendar-log");
+      calendarRows = data.trades || [];
+      renderCalendarLog();
+    } catch (e) {
+      var body = $("mloCalendarBody");
+      if (body) body.innerHTML = '<tr><td colspan="5" class="mlo-empty">' + esc(e.message || "Could not load Calendar Log") + "</td></tr>";
     }
   }
 
@@ -2180,9 +2207,12 @@
     });
     $("mloActive").hidden = name !== "active";
     $("mloReport").hidden = name !== "report";
+    var calendar = $("mloCalendar");
+    if (calendar) calendar.hidden = name !== "calendar";
     var ladder = $("mloLadder");
     if (ladder) ladder.hidden = name !== "ladder";
     if (name === "report") loadReport();
+    else if (name === "calendar") loadCalendarLog();
     else if (name === "ladder") loadLadder(true);
     else loadActive(true);
   }
@@ -2230,6 +2260,7 @@
   async function reloadCurrent() {
     if (tab === "ladder") await loadLadder(true);
     else if (tab === "report") await loadReport();
+    else if (tab === "calendar") await loadCalendarLog();
     else await loadActive(true);
   }
 
@@ -2779,7 +2810,8 @@
   });
   function toggleReportRow(row) {
     if (!row) return;
-    var detail = $("mloReportBody").querySelector('[data-detail="' + row.getAttribute("data-idx") + '"]');
+    var host = row.parentNode;
+    var detail = host ? host.querySelector('[data-detail="' + row.getAttribute("data-idx") + '"]') : null;
     if (!detail) return;
     detail.hidden = !detail.hidden;
     var open = !detail.hidden;
@@ -2791,19 +2823,26 @@
     if (expandBtn) expandBtn.setAttribute("aria-expanded", open ? "true" : "false");
   }
 
-  $("mloReportBody").addEventListener("click", function (ev) {
-    var row = ev.target.closest(".mlo-report-row");
-    if (!row) return;
-    if (ev.target.closest("a, input, select, textarea")) return;
-    toggleReportRow(row);
-  });
-  $("mloReportBody").addEventListener("keydown", function (ev) {
-    if (ev.key !== "Enter" && ev.key !== " ") return;
-    var row = ev.target.closest(".mlo-report-row");
-    if (!row || ev.target !== row) return;
-    ev.preventDefault();
-    toggleReportRow(row);
-  });
+  function bindLogBody(id) {
+    var body = $(id);
+    if (!body) return;
+    body.addEventListener("click", function (ev) {
+      var row = ev.target.closest(".mlo-report-row");
+      if (!row) return;
+      if (ev.target.closest("a, input, select, textarea")) return;
+      toggleReportRow(row);
+    });
+    body.addEventListener("keydown", function (ev) {
+      if (ev.key !== "Enter" && ev.key !== " ") return;
+      var row = ev.target.closest(".mlo-report-row");
+      if (!row || ev.target !== row) return;
+      ev.preventDefault();
+      toggleReportRow(row);
+    });
+  }
+
+  bindLogBody("mloReportBody");
+  bindLogBody("mloCalendarBody");
 
   function playAlert(file) {
     try {
@@ -3337,6 +3376,7 @@
   pollTimer = setInterval(function () {
     if ($("mloModal").hidden && tab === "active") loadActive(true);
     else if ($("mloModal").hidden && tab === "ladder") loadLadder(true);
+    else if ($("mloModal").hidden && tab === "calendar") loadCalendarLog();
     else pollAlertsOnly();
   }, 8000);
   payoffTimer = setInterval(refreshPayoffClock, PAYOFF_REFRESH_MS);

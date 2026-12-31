@@ -885,6 +885,7 @@ def test_router_exposes_preview_and_create():
     paths = {(route.path, tuple(sorted(route.methods))) for route in router.routes}
     assert ("/multi-leg-options/safe-calendar/preview", ("GET",)) in paths
     assert ("/multi-leg-options/safe-calendar", ("POST",)) in paths
+    assert ("/multi-leg-options/trades/calendar-log", ("GET",)) in paths
 
 
 def test_schema_adds_strategy_tag_column():
@@ -1056,3 +1057,165 @@ def test_assign_orphan_rejects_a_paper_trade(monkeypatch):
             "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa",
             "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb",
         )
+
+
+# ---------------------------------------------------------- auto exit / log
+
+def _quote_key(instrument, strike, right, exp, stored=None):
+    return f"{int(float(strike))}:{right}:{str(exp)[:10]}"
+
+
+def test_weekly_square_off_starts_at_315_on_the_day_before_expiry(monkeypatch):
+    trade = _safe_trade(monkeypatch)
+    assert safe.weekly_exit_day(trade) == date(2026, 12, 21)
+    assert safe.weekly_square_off_due(trade, IST.localize(datetime(2026, 12, 21, 15, 14))) is False
+    assert safe.weekly_square_off_due(trade, IST.localize(datetime(2026, 12, 21, 15, 15))) is True
+    assert safe.weekly_square_off_due(trade, IST.localize(datetime(2026, 12, 18, 15, 15))) is False
+    assert safe.weekly_square_off_due(trade, IST.localize(datetime(2026, 12, 22, 10, 0))) is True
+    closed = _safe_trade(monkeypatch, status="CLOSED")
+    assert safe.weekly_square_off_due(closed, IST.localize(datetime(2026, 12, 21, 15, 15))) is False
+
+
+def test_pnl_square_off_requires_more_than_10000():
+    assert safe.pnl_square_off_due(10000) is False
+    assert safe.pnl_square_off_due(10000.01) is True
+    assert safe.pnl_square_off_due(9999) is False
+    assert safe.pnl_square_off_due(None) is False
+
+
+def test_square_off_writes_broker_ltp_as_each_exit_price(monkeypatch):
+    trade = _safe_trade(monkeypatch)
+    trade["is_paper"] = True
+    closed_body = {}
+
+    def fake_close(trade_id, body):
+        closed_body["id"] = trade_id
+        closed_body["legs"] = body["legs"]
+        out = dict(trade)
+        out["status"] = "CLOSED"
+        out["legs"] = body["legs"]
+        return out
+
+    monkeypatch.setattr(mlo, "get_trade", lambda trade_id: trade)
+    monkeypatch.setattr(mlo, "quote_instrument_key", _quote_key)
+    monkeypatch.setattr(mlo, "_fetch_ltps", lambda keys: {k: 88.5 for k in keys})
+    monkeypatch.setattr(mlo, "close_trade", fake_close)
+    out = safe.square_off_safe_calendar(TRADE_ID, reason="3:15 PM before weekly expiry", now=MON_21_DEC)
+    assert out["closed"] is True
+    assert closed_body["id"] == TRADE_ID
+    assert len(closed_body["legs"]) == 5
+    assert all(leg["exit_price"] == 88.5 for leg in closed_body["legs"])
+    assert all(leg["exit_time"] for leg in closed_body["legs"])
+
+
+def test_square_off_waits_when_a_broker_ltp_is_missing(monkeypatch):
+    trade = _safe_trade(monkeypatch)
+    monkeypatch.setattr(mlo, "get_trade", lambda trade_id: trade)
+    monkeypatch.setattr(mlo, "quote_instrument_key", _quote_key)
+    monkeypatch.setattr(mlo, "_fetch_ltps", lambda keys: {k: (None if i == 0 else 90.0) for i, k in enumerate(keys)})
+    monkeypatch.setattr(mlo, "close_trade", lambda *a, **k: (_ for _ in ()).throw(AssertionError("must not close")))
+    out = safe.square_off_safe_calendar(TRADE_ID, reason="P&L above 10,000", now=MON_21_DEC)
+    assert out["closed"] is False
+    assert "No LTP" in out["message"]
+
+
+def test_monitor_squares_off_when_marked_pnl_exceeds_10000(monkeypatch):
+    trade = _safe_trade(monkeypatch, is_paper=True)
+    closed = []
+
+    def fake_ltps(keys):
+        out = {}
+        for key in keys:
+            out[key] = 150.0 if key.startswith("26000:PE:") else 100.0
+        return out
+
+    monkeypatch.setattr(mlo, "list_active", lambda: [trade])
+    monkeypatch.setattr(mlo, "get_trade", lambda trade_id: trade)
+    monkeypatch.setattr(mlo, "quote_instrument_key", _quote_key)
+    monkeypatch.setattr(mlo, "_fetch_ltps", fake_ltps)
+    monkeypatch.setattr(mlo, "close_trade", lambda trade_id, body: closed.append(body) or {**trade, "status": "CLOSED", "trade_no": 123, "is_paper": True})
+    # Long PE 4 lots: (150-100) × 260 = 13,000.
+    assert safe.marked_trade_pnl(trade, fake_ltps([_quote_key("NIFTY", leg["strike_price"], leg["option_type"], leg["leg_expiry_date"]) for leg in trade["legs"]])) == 13000
+    out = safe.monitor_safe_calendar_exits(MON_21_DEC)
+    assert out["closed"] == 1
+    assert closed and all(leg["exit_price"] is not None for leg in closed[0]["legs"])
+
+
+def test_monitor_does_not_exit_on_pnl_of_exactly_10000(monkeypatch):
+    trade = _safe_trade(monkeypatch)
+    monkeypatch.setattr(mlo, "list_active", lambda: [trade])
+    monkeypatch.setattr(mlo, "quote_instrument_key", _quote_key)
+
+    def fake_ltps(keys):
+        # (138.4615... - 100) × 260 ≈ 10,000. Use a mark that lands on 10,000.
+        return {k: (100 + 10000 / 260) if k.startswith("26000:PE:") else 100.0 for k in keys}
+
+    monkeypatch.setattr(mlo, "_fetch_ltps", fake_ltps)
+    monkeypatch.setattr(mlo, "get_trade", lambda trade_id: (_ for _ in ()).throw(AssertionError("no square-off")))
+    out = safe.monitor_safe_calendar_exits(IST.localize(datetime(2026, 12, 18, 11, 0)))
+    assert out["closed"] == 0
+
+
+def test_scheduled_entry_picks_the_premium_closer_to_1000(monkeypatch):
+    _market(monkeypatch)
+    decision = safe.pick_scheduled_month_choice(WED_23_DEC)
+    assert decision["ok"] is True
+    # Next month 870, late month 1010. Late month is closer to 1,000.
+    assert decision["month_choice"] == safe.MONTH_CHOICE_LATE
+    assert decision["plan"]["premium"]["value"] == 1010
+
+
+def test_scheduled_entry_uses_the_month_inside_the_premium_band(monkeypatch):
+    _market(monkeypatch, prices={
+        (26000, "PE", date(2027, 2, 23)): 700.0,
+        (26000, "CE", date(2027, 2, 23)): 584.0,
+    })
+    decision = safe.pick_scheduled_month_choice(WED_23_DEC)
+    assert decision["ok"] is True
+    assert decision["month_choice"] == safe.MONTH_CHOICE_NEXT
+    assert decision["plan"]["premium"]["value"] == 870
+
+
+def test_scheduled_entry_skips_when_neither_month_is_in_band(monkeypatch):
+    _market(monkeypatch, prices={
+        (26000, "PE", date(2027, 1, 25)): 300.0,
+        (26000, "CE", date(2027, 1, 25)): 250.0,
+        (26000, "PE", date(2027, 2, 23)): 700.0,
+        (26000, "CE", date(2027, 2, 23)): 584.0,
+    })
+    decision = safe.pick_scheduled_month_choice(WED_23_DEC)
+    assert decision["ok"] is False
+    assert decision["retry"] is False
+
+
+def test_scheduled_paper_entry_creates_once_per_day(monkeypatch):
+    _market(monkeypatch)
+    safe._ENTRY_DECIDED["day"] = None
+    created = []
+    monkeypatch.setattr(safe, "paper_safe_calendar_created_on", lambda day: bool(created))
+
+    def fake_create(signature, now, cfg=None, month_choice=None):
+        created.append(month_choice)
+        return {"ok": True, "created": True, "message": "created", "preview": {}}
+
+    monkeypatch.setattr(safe, "create_safe_calendar", fake_create)
+    first = safe.run_scheduled_paper_entry(IST.localize(datetime(2026, 12, 18, 10, 10)))
+    second = safe.run_scheduled_paper_entry(IST.localize(datetime(2026, 12, 18, 10, 12)))
+    assert first["created"] is True
+    assert created == [safe.MONTH_CHOICE_NEXT]
+    assert second["created"] is False
+    assert "already recorded" in second["message"]
+
+
+def test_calendar_log_query_keeps_closed_safe_calendars(monkeypatch):
+    seen = {}
+
+    def capture(where, params=None):
+        seen["where"] = where
+        seen["params"] = params
+        return []
+
+    monkeypatch.setattr(mlo, "_query_trades", capture)
+    assert safe.list_safe_calendar_log() == []
+    assert "CLOSED" in seen["where"]
+    assert seen["params"]["tag"] == "SAFE_CALENDAR"

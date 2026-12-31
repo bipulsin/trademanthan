@@ -17,7 +17,7 @@
     <link rel="stylesheet" href="left-menu.css?v=3.48" />
     <link rel="stylesheet" href="theme.css?v=1.4" />
     <link rel="stylesheet" href="stockOptions.css?v=28" />
-    <link rel="stylesheet" href="multiLegOptions.css?v=27" />
+    <link rel="stylesheet" href="multiLegOptions.css?v=28" />
 </head>
 <body class="stock-options-page theme-page left-menu-web-hamburger stock-options-body mlo-page" data-theme="dark">
     <div class="mobile-title-bar">
@@ -53,6 +53,10 @@
                 <p class="mlo-sync-banner" id="mloSyncBanner" hidden></p>
                 <nav class="bf-tabs" aria-label="Multi-leg views">
                     <button type="button" class="bf-tab active" data-tab="active">Active</button>
+                    <button type="button" class="bf-tab" data-tab="calendar">
+                        <span class="bf-tab-full">Calendar Log</span>
+                        <span class="bf-tab-short">Calendar</span>
+                    </button>
                     <button type="button" class="bf-tab" data-tab="report">
                         <span class="bf-tab-full">Trade Report</span>
                         <span class="bf-tab-short">Report</span>
@@ -63,6 +67,22 @@
                     </button>
                 </nav>
                 <section id="mloActive" class="mlo-panel"></section>
+                <section id="mloCalendar" class="mlo-panel so-card" hidden>
+                    <div class="mlo-table-wrap so-table-wrap">
+                        <table class="mlo-table so-table mlo-log-table" id="mloCalendarTable">
+                            <thead>
+                                <tr>
+                                    <th>Instrument</th>
+                                    <th>Contract expiry</th>
+                                    <th>Entry date</th>
+                                    <th>Exit date</th>
+                                    <th>Total P&amp;L</th>
+                                </tr>
+                            </thead>
+                            <tbody id="mloCalendarBody"></tbody>
+                        </table>
+                    </div>
+                </section>
                 <section id="mloLadder" class="mlo-panel" hidden></section>
                 <section id="mloReport" class="mlo-panel so-card" hidden>
                     <div class="mlo-filters">
@@ -97,7 +117,7 @@
                         <button type="button" class="mlo-btn so-modal-btn secondary" id="mloApplyFilters">Apply</button>
                     </div>
                     <div class="mlo-table-wrap so-table-wrap">
-                        <table class="mlo-table so-table" id="mloReportTable">
+                        <table class="mlo-table so-table mlo-log-table" id="mloReportTable">
                             <thead>
                                 <tr>
                                     <th data-sort="instrument">Instrument</th>
@@ -229,6 +249,6 @@
     <script src="left-menu.js?v=3.94"></script>
     <script src="multiLegPayoff.js?v=6"></script>
     <script src="ladderReportGroups.js?v=1"></script>
-    <script src="multiLegOptions.js?v=39"></script>
+    <script src="multiLegOptions.js?v=40"></script>
 </body>
 </html>

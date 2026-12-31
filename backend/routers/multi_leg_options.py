@@ -33,7 +33,11 @@ from backend.services.multi_leg_options import (
     update_trade,
 )
 from backend.services.multi_leg_broker_sync import sync_multi_leg_from_broker
-from backend.services.multi_leg_safe_calendar import compute_plan, create_safe_calendar
+from backend.services.multi_leg_safe_calendar import (
+    compute_plan,
+    create_safe_calendar,
+    list_safe_calendar_log,
+)
 from backend.services.multi_leg_upstox_sync import (
     assign_orphan,
     dismiss_orphan,
@@ -290,6 +294,13 @@ def report(
 def ladder_report(_user: User = Depends(_auth_user)) -> Dict[str, Any]:
     """Active and historical Ladder trades. Other types stay on Active and Trade Report."""
     trades = _call(list_ladder_report)
+    return {"ok": True, "count": len(trades), "trades": trades}
+
+
+@router.get("/trades/calendar-log")
+def calendar_log(_user: User = Depends(_auth_user)) -> Dict[str, Any]:
+    """Closed Safe Calendar trades, newest exit first on the Calendar Log tab."""
+    trades = _call(list_safe_calendar_log)
     return {"ok": True, "count": len(trades), "trades": trades}
 
 

@@ -143,6 +143,10 @@ from backend.services.active_futures.scheduler import (
     start_active_futures_scheduler,
     stop_active_futures_scheduler,
 )
+from backend.services.multi_leg_safe_calendar_scheduler import (
+    start_safe_calendar_scheduler,
+    stop_safe_calendar_scheduler,
+)
 # Configure logging with file handler - MUST be done before any loggers are created
 log_dir = os.path.join(os.path.dirname(os.path.dirname(__file__)), 'logs')
 os.makedirs(log_dir, exist_ok=True)
@@ -372,6 +376,14 @@ async def lifespan(app: FastAPI):
             logger.warning("⚠️ Continuing without Active Futures scheduler")
 
         try:
+            logger.info("Starting Safe Calendar scheduler (10:10 paper entry, 15:15 / P&L exits)...")
+            start_safe_calendar_scheduler()
+            logger.info("✅ Safe Calendar scheduler: STARTED")
+        except Exception as e:
+            logger.error(f"❌ Safe Calendar scheduler: FAILED - {e}", exc_info=True)
+            logger.warning("⚠️ Continuing without Safe Calendar scheduler")
+
+        try:
             logger.info("Starting TWCTO Kairos scheduler (09:14 priority WS arm, 1m momentum ticks)...")
             start_kairos_scheduler()
             logger.info("✅ TWCTO Kairos scheduler: STARTED")
@@ -576,6 +588,12 @@ async def lifespan(app: FastAPI):
         logger.info("✅ Active Futures scheduler stopped")
     except Exception as e:
         logger.error(f"⚠️ Error stopping Active Futures scheduler: {e}", exc_info=True)
+
+    try:
+        stop_safe_calendar_scheduler()
+        logger.info("✅ Safe Calendar scheduler stopped")
+    except Exception as e:
+        logger.error(f"⚠️ Error stopping Safe Calendar scheduler: {e}", exc_info=True)
 
     logger.info("✅ Shutdown complete")
 

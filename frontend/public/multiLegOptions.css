@@ -774,10 +774,10 @@ body.mlo-page .right-panel {
 .mlo-legs-detail td { background: rgba(0, 0, 0, 0.2); }
 .mlo-empty { color: var(--muted); padding: 20px 4px; }
 
-#mloReportTable tr.mlo-report-row {
+.mlo-log-table tr.mlo-report-row {
     cursor: pointer;
 }
-#mloReportTable .mlo-expand {
+.mlo-log-table .mlo-expand {
     display: inline;
     background: none;
     border: 0;
@@ -788,13 +788,13 @@ body.mlo-page .right-panel {
     font-weight: 600;
     cursor: pointer;
 }
-#mloReportTable .mlo-report-chevron {
+.mlo-log-table .mlo-report-chevron {
     display: inline-block;
     margin-right: 6px;
     color: var(--muted);
     font-size: 0.8rem;
 }
-#mloReportTable tr.mlo-report-row.is-open .mlo-report-chevron {
+.mlo-log-table tr.mlo-report-row.is-open .mlo-report-chevron {
     color: var(--text, #e8efe9);
 }
 
@@ -1036,7 +1036,7 @@ body.stock-options-page[data-theme="light"] .mlo-ladder-day-title {
     .mlo-trade .mlo-row-summary,
     .mlo-ladder-trade .mlo-ladder-row,
     .mlo-orphan-summary,
-    #mloReportTable tr.mlo-report-row {
+    .mlo-log-table tr.mlo-report-row {
         cursor: pointer;
     }
 
@@ -1303,15 +1303,16 @@ body.stock-options-page[data-theme="light"] .mlo-ladder-day-title {
 
     .mlo-orphan:not(.is-open) .mlo-orphan-details { display: none; }
 
-    #mloReport .mlo-table-wrap { overflow: visible; }
+    #mloReport .mlo-table-wrap,
+    #mloCalendar .mlo-table-wrap { overflow: visible; }
 
-    #mloReportTable { display: block; width: 100%; }
+    .mlo-log-table { display: block; width: 100%; }
 
-    #mloReportTable > tbody { display: block; width: 100%; }
+    .mlo-log-table > tbody { display: block; width: 100%; }
 
-    #mloReportTable > thead { display: none; }
+    .mlo-log-table > thead { display: none; }
 
-    #mloReportTable tr.mlo-report-row {
+    .mlo-log-table tr.mlo-report-row {
         display: grid;
         grid-template-columns: minmax(0, 1fr) auto;
         align-items: start;
@@ -1322,13 +1323,13 @@ body.stock-options-page[data-theme="light"] .mlo-ladder-day-title {
         border-bottom: 1px solid var(--line);
     }
 
-    #mloReportTable tr.mlo-report-row td {
+    .mlo-log-table tr.mlo-report-row td {
         display: none;
         border: 0;
         padding: 0;
     }
 
-    #mloReportTable tr.mlo-report-row td:first-child {
+    .mlo-log-table tr.mlo-report-row td:first-child {
         display: block;
         grid-column: 1;
         grid-row: 1;
@@ -1360,9 +1361,9 @@ body.stock-options-page[data-theme="light"] .mlo-ladder-day-title {
 
     .mlo-report-when { display: none; }
 
-    #mloReportTable tr.mlo-report-row.is-open .mlo-report-when { display: inline; }
+    .mlo-log-table tr.mlo-report-row.is-open .mlo-report-when { display: inline; }
 
-    #mloReportTable tr.mlo-report-row td.mlo-row-pnl {
+    .mlo-log-table tr.mlo-report-row td.mlo-row-pnl {
         display: block;
         grid-column: 2;
         grid-row: 1;
@@ -1372,11 +1373,11 @@ body.stock-options-page[data-theme="light"] .mlo-ladder-day-title {
         text-align: right;
     }
 
-    #mloReportTable tr.mlo-report-row.is-open td[data-label] { display: none; }
+    .mlo-log-table tr.mlo-report-row.is-open td[data-label] { display: none; }
 
-    #mloReportTable tr.mlo-report-row .mlo-meta::before { content: " · "; }
+    .mlo-log-table tr.mlo-report-row .mlo-meta::before { content: " · "; }
 
-    #mloReportTable .mlo-expand {
+    .mlo-log-table .mlo-expand {
         display: inline;
         background: none;
         border: 0;
@@ -1388,26 +1389,26 @@ body.stock-options-page[data-theme="light"] .mlo-ladder-day-title {
         cursor: pointer;
     }
 
-    #mloReportTable .mlo-report-chevron {
+    .mlo-log-table .mlo-report-chevron {
         display: inline-block;
         margin-right: 6px;
         color: var(--muted);
         font-size: 0.8rem;
     }
 
-    #mloReportTable tr.mlo-legs-detail { display: block; }
+    .mlo-log-table tr.mlo-legs-detail { display: block; }
 
-    #mloReportTable tr.mlo-legs-detail[hidden] { display: none !important; }
+    .mlo-log-table tr.mlo-legs-detail[hidden] { display: none !important; }
 
-    #mloReportTable tr.mlo-legs-detail > td {
+    .mlo-log-table tr.mlo-legs-detail > td {
         display: block;
         overflow-x: auto;
         border: 0;
         padding: 8px 0 12px;
     }
 
-    #mloReportTable > tbody > tr:not(.mlo-report-row):not(.mlo-legs-detail),
-    #mloReportTable > tbody > tr:not(.mlo-report-row):not(.mlo-legs-detail) > td {
+    .mlo-log-table > tbody > tr:not(.mlo-report-row):not(.mlo-legs-detail),
+    .mlo-log-table > tbody > tr:not(.mlo-report-row):not(.mlo-legs-detail) > td {
         display: block;
         border: 0;
     }

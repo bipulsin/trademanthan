@@ -61,6 +61,13 @@ SAFE_CALENDAR_CONFIG: Dict[str, Any] = {
     # Sell legs use the listed expiry this many steps after the nearest upcoming one.
     # 1 = the second listed expiry after today (about 15 days out).
     "weekly_expiry_skip": 1,
+    # Auto square-off: marked P&L above this rupee amount, or 15:15 on the
+    # last trading day before the sell-leg weekly expiry.
+    "exit_pnl": 10000.0,
+    "square_off": (15, 15),
+    "paper_entry": (10, 10),
+    "paper_entry_retry_until": (10, 20),
+    "premium_mid": 1000.0,
 }
 
 MONTH_CHOICE_NEXT = "NEXT_MONTH"
@@ -920,3 +927,317 @@ def create_safe_calendar(
         "trade": trade,
         "preview": plan,
     }
+
+
+# ------------------------------------------------------ auto exit / scheduler
+
+_EXIT_LOCK = threading.Lock()
+_ENTRY_LOCK = threading.Lock()
+_ENTRY_DECIDED: Dict[str, Any] = {"day": None}
+
+
+def weekly_exit_day(trade: Dict[str, Any]) -> Optional[date]:
+    """Last trading day before the sell-leg weekly expiry stored on the trade."""
+    weekly = mlo._parse_date((trade.get("safe_calendar") or {}).get("weekly_expiry"))
+    if weekly is None:
+        view = trade_expiries(trade.get("legs") or [])
+        weekly = mlo._parse_date(view.get("weekly_expiry"))
+    if weekly is None:
+        return None
+    return previous_trading_day(weekly)
+
+
+def weekly_square_off_due(trade: Dict[str, Any], now: datetime) -> bool:
+    """True at or after 15:15 IST on the day before weekly expiry, and after that day."""
+    if str(trade.get("status") or "ACTIVE").strip().upper() != "ACTIVE":
+        return False
+    clock = mlo.ist_now(now)
+    exit_day = weekly_exit_day(trade)
+    if exit_day is None:
+        return False
+    today = clock.date()
+    if today > exit_day:
+        return True
+    if today < exit_day:
+        return False
+    hour, minute = SAFE_CALENDAR_CONFIG["square_off"]
+    return clock.time().replace(tzinfo=None) >= dtime(int(hour), int(minute))
+
+
+def pnl_square_off_due(pnl: Optional[float], cfg: Dict[str, Any] = SAFE_CALENDAR_CONFIG) -> bool:
+    """True when marked trade P&L is more than the configured rupee threshold."""
+    if pnl is None:
+        return False
+    return float(pnl) > float(cfg["exit_pnl"])
+
+
+def _leg_quote_key(trade: Dict[str, Any], leg: Dict[str, Any]) -> Optional[str]:
+    return mlo.quote_instrument_key(
+        trade.get("instrument"),
+        leg.get("strike_price"),
+        leg.get("option_type"),
+        leg.get("leg_expiry_date"),
+        leg.get("instrument_key"),
+    )
+
+
+def fetch_open_leg_ltps(trade: Dict[str, Any]) -> Dict[str, Optional[float]]:
+    keys: List[str] = []
+    for leg in trade.get("legs") or []:
+        if mlo.leg_is_exited(leg):
+            continue
+        key = _leg_quote_key(trade, leg)
+        if key and key not in keys:
+            keys.append(key)
+    if not keys:
+        return {}
+    try:
+        return mlo._fetch_ltps(keys)
+    except Exception as exc:
+        logger.info("safe calendar exit quotes failed: %s", exc)
+        return {k: None for k in keys}
+
+
+def marked_trade_pnl(
+    trade: Dict[str, Any],
+    ltps: Optional[Dict[str, Optional[float]]] = None,
+) -> Optional[float]:
+    """Marked P&L using broker LTPs on every still-open leg. None if any LTP is missing."""
+    quotes = ltps if ltps is not None else fetch_open_leg_ltps(trade)
+    pnls: List[Optional[float]] = []
+    for leg in trade.get("legs") or []:
+        if mlo.leg_is_exited(leg):
+            pnls.append(mlo.leg_pnl_from_row(leg, instrument=trade.get("instrument")))
+            continue
+        key = _leg_quote_key(trade, leg)
+        px = quotes.get(key) if key else None
+        if px is None:
+            return None
+        marked = dict(leg)
+        marked["ltp"] = px
+        pnls.append(mlo.leg_pnl_from_row(marked, instrument=trade.get("instrument")))
+    return mlo.trade_pnl(pnls)
+
+
+def _exit_leg_payload(
+    trade: Dict[str, Any],
+    ltps: Dict[str, Optional[float]],
+    stamp: str,
+) -> Tuple[Optional[List[Dict[str, Any]]], Optional[str]]:
+    legs: List[Dict[str, Any]] = []
+    for leg in trade.get("legs") or []:
+        row = {
+            "id": leg.get("id"),
+            "qualifier": leg.get("qualifier") or "MAIN",
+            "side": leg.get("side"),
+            "option_type": leg.get("option_type"),
+            "strike_price": leg.get("strike_price"),
+            "leg_expiry_date": leg.get("leg_expiry_date"),
+            "entry_price": leg.get("entry_price"),
+            "entry_time": leg.get("entry_time"),
+            "exit_price": leg.get("exit_price"),
+            "exit_time": leg.get("exit_time"),
+            "ltp": leg.get("ltp"),
+            "lot_size": leg.get("lot_size"),
+            "instrument_key": leg.get("instrument_key"),
+        }
+        if mlo.leg_is_exited(leg):
+            legs.append(row)
+            continue
+        key = _leg_quote_key(trade, leg)
+        px = ltps.get(key) if key else None
+        if px is None:
+            label = f"{leg.get('side')} {leg.get('option_type')} {leg.get('strike_price')}"
+            return None, f"No LTP for {label}"
+        row["exit_price"] = px
+        row["exit_time"] = stamp
+        row["ltp"] = px
+        if key:
+            row["instrument_key"] = key
+        legs.append(row)
+    if not legs:
+        return None, "trade has no legs"
+    return legs, None
+
+
+def square_off_safe_calendar(
+    trade_id: str,
+    *,
+    reason: str,
+    now: Optional[datetime] = None,
+) -> Dict[str, Any]:
+    """Fetch broker LTPs, write them as exit prices, and close the Safe Calendar trade."""
+    clock = mlo.ist_now(now)
+    stamp = clock.isoformat()
+    with _EXIT_LOCK:
+        current = mlo.get_trade(trade_id)
+        if not current:
+            return {"ok": False, "closed": False, "message": "trade not found"}
+        if not mlo.is_safe_calendar(current):
+            return {"ok": False, "closed": False, "message": "not a Safe Calendar trade"}
+        if str(current.get("status") or "").strip().upper() != "ACTIVE":
+            return {"ok": False, "closed": False, "message": "trade is already closed"}
+        ltps = fetch_open_leg_ltps(current)
+        legs, problem = _exit_leg_payload(current, ltps, stamp)
+        if problem or legs is None:
+            return {"ok": False, "closed": False, "message": problem or "exit prices unavailable"}
+        closed = mlo.close_trade(trade_id, {"legs": legs})
+        no = closed.get("trade_no")
+        paper = "PAPER " if mlo.is_paper_trade(closed) else ""
+        return {
+            "ok": True,
+            "closed": True,
+            "reason": reason,
+            "message": (
+                f"Squared off {paper}Safe Calendar-NIFTY #{no if no is not None else ''} "
+                f"({reason})."
+            ),
+            "trade": closed,
+        }
+
+
+def monitor_safe_calendar_exits(now: Optional[datetime] = None) -> Dict[str, Any]:
+    """Square off active Safe Calendar trades on P&L > 10,000 or the 15:15 weekly exit."""
+    clock = mlo.ist_now(now)
+    closed: List[Dict[str, Any]] = []
+    skipped: List[Dict[str, Any]] = []
+    for trade in mlo.list_active():
+        if not mlo.is_safe_calendar(trade):
+            continue
+        if str(trade.get("status") or "ACTIVE").strip().upper() != "ACTIVE":
+            continue
+        due_weekly = weekly_square_off_due(trade, clock)
+        due_pnl = False
+        pnl = None
+        if session_open(clock) or due_weekly:
+            ltps = fetch_open_leg_ltps(trade)
+            pnl = marked_trade_pnl(trade, ltps)
+            due_pnl = session_open(clock) and pnl_square_off_due(pnl)
+        if not due_weekly and not due_pnl:
+            continue
+        reason = "P&L above 10,000" if due_pnl and not due_weekly else (
+            "P&L above 10,000" if due_pnl else "3:15 PM before weekly expiry"
+        )
+        if due_pnl and due_weekly:
+            reason = "P&L above 10,000 and 3:15 PM before weekly expiry"
+        result = square_off_safe_calendar(str(trade.get("id")), reason=reason, now=clock)
+        if result.get("closed"):
+            closed.append(result)
+            logger.info("safe calendar exit: %s", result.get("message"))
+        else:
+            skipped.append({"id": trade.get("id"), "reason": reason, "message": result.get("message")})
+            logger.info("safe calendar exit skipped #%s: %s", trade.get("trade_no"), result.get("message"))
+    return {"ok": True, "closed": len(closed), "skipped": len(skipped), "results": closed, "pending": skipped}
+
+
+def list_safe_calendar_log() -> List[Dict[str, Any]]:
+    """Closed Safe Calendar trades for the Calendar Log tab."""
+    return mlo._query_trades(
+        "t.status = 'CLOSED' AND UPPER(COALESCE(t.strategy_tag, '')) = :tag AND t.trade_type = 'CALENDAR'",
+        {"tag": SAFE_CALENDAR_TAG},
+    )
+
+
+def paper_safe_calendar_created_on(day: date) -> bool:
+    rows = mlo._query_trades(
+        "UPPER(COALESCE(t.strategy_tag, '')) = :tag AND COALESCE(t.is_paper, FALSE) = TRUE "
+        "AND t.entry_date = :entry_date",
+        {"tag": SAFE_CALENDAR_TAG, "entry_date": day},
+    )
+    return bool(rows)
+
+
+def _missing_market_data(plan: Dict[str, Any]) -> bool:
+    text = " ".join(str(p) for p in (plan.get("problems") or [])).lower()
+    tokens = ("unavailable", "no ltp", "not loaded", "no quote", "contract not found")
+    return any(tok in text for tok in tokens)
+
+
+def pick_scheduled_month_choice(
+    now: Optional[datetime] = None,
+    cfg: Dict[str, Any] = SAFE_CALENDAR_CONFIG,
+) -> Dict[str, Any]:
+    """Pick the far-month buy expiry whose CE+PE premium is in 800–1200.
+
+    When both next month and late month pass, keep the premium closer to 1,000.
+    A tie keeps the usual recommended month.
+    """
+    clock = mlo.ist_now(now)
+    today = clock.date()
+    choices = [MONTH_CHOICE_NEXT]
+    if late_month_available(today, cfg):
+        choices.append(MONTH_CHOICE_LATE)
+    plans = {choice: compute_plan(clock, cfg, month_choice=choice) for choice in choices}
+    mid = float(cfg.get("premium_mid") or 1000.0)
+    ready: List[Tuple[float, int, str, Dict[str, Any]]] = []
+    for choice, plan in plans.items():
+        premium = plan.get("premium") or {}
+        value = premium.get("value")
+        if plan.get("can_create") and value is not None and premium.get("ok"):
+            recommended = 0 if choice == plan.get("recommended_month_choice") else 1
+            ready.append((abs(float(value) - mid), recommended, choice, plan))
+    if ready:
+        ready.sort()
+        chosen = ready[0]
+        return {
+            "ok": True,
+            "retry": False,
+            "month_choice": chosen[2],
+            "plan": chosen[3],
+            "message": f"Selected {chosen[2]} with premium {fmt_num(chosen[3]['premium']['value'])}.",
+        }
+    retry = any(_missing_market_data(plan) for plan in plans.values())
+    messages = [str(plan.get("message") or "") for plan in plans.values()]
+    return {
+        "ok": False,
+        "retry": retry,
+        "month_choice": None,
+        "plan": next(iter(plans.values()), None),
+        "message": " ".join(m for m in messages if m) or "No far-month expiry passed the premium check.",
+    }
+
+
+def run_scheduled_paper_entry(
+    now: Optional[datetime] = None,
+    cfg: Dict[str, Any] = SAFE_CALENDAR_CONFIG,
+) -> Dict[str, Any]:
+    """Create today's paper Safe Calendar when the far-month premium gate passes."""
+    clock = mlo.ist_now(now)
+    today = clock.date()
+    if not is_trading_day(today):
+        return {"ok": True, "created": False, "retry": False, "message": "Not a trading day."}
+    with _ENTRY_LOCK:
+        if paper_safe_calendar_created_on(today):
+            _ENTRY_DECIDED["day"] = today
+            return {
+                "ok": True,
+                "created": False,
+                "retry": False,
+                "message": "Paper Safe Calendar already recorded for today.",
+            }
+        if _ENTRY_DECIDED.get("day") == today:
+            return {
+                "ok": True,
+                "created": False,
+                "retry": False,
+                "message": "Today's Safe Calendar paper entry was already decided.",
+            }
+        decision = pick_scheduled_month_choice(clock, cfg)
+        if not decision.get("ok"):
+            if not decision.get("retry"):
+                _ENTRY_DECIDED["day"] = today
+            return {
+                "ok": True,
+                "created": False,
+                "retry": bool(decision.get("retry")),
+                "message": decision.get("message"),
+                "preview": decision.get("plan"),
+            }
+        created = create_safe_calendar(None, clock, cfg, month_choice=decision["month_choice"])
+        if created.get("created"):
+            _ENTRY_DECIDED["day"] = today
+        elif not _missing_market_data(created.get("preview") or {}):
+            _ENTRY_DECIDED["day"] = today
+        created["retry"] = (not created.get("created")) and _missing_market_data(created.get("preview") or {})
+        created["month_choice"] = decision["month_choice"]
+        return created
