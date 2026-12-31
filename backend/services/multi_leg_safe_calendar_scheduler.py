@@ -95,7 +95,7 @@ def start_safe_calendar_scheduler() -> None:
     sch.add_job(
         _startup_tick,
         "date",
-        run_date=datetime.now() + timedelta(seconds=25),
+        run_date=mlo.ist_now() + timedelta(seconds=25),
         id="safe_calendar_startup",
         replace_existing=True,
     )
