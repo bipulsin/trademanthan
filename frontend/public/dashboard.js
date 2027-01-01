@@ -612,6 +612,9 @@ function logout() {
     // Clear user data and token
     localStorage.removeItem('trademanthan_user');
     localStorage.removeItem('trademanthan_token');
+    try {
+        fetch('/gochart/api/session', { method: 'DELETE', credentials: 'include', keepalive: true });
+    } catch (e) {}
 
     // Redirect to main page
     window.location.href = 'index.html';
