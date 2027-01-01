@@ -13,7 +13,7 @@ let isAuthenticating = false;
 let hasRedirected = false;
 let isAuthenticated = false;
 
-const MENU_HTML_PATH = 'left-menu.html?v=3.60';
+const MENU_HTML_PATH = 'left-menu.html?v=3.61';
 const DISCLAIMER_SCRIPT_PATH = 'disclaimer.js?v=1.1';
 const NOTIFY_TRADE_CHANNEL_SCRIPT = 'notify-trade-channel.js?v=3';
 const SITE_FOOTER_SCRIPT_PATH = 'site-footer.js?v=1';
@@ -44,6 +44,7 @@ class LeftMenu {
         const path = window.location.pathname;
         if (path.includes('desktop')) return 'desktop';
         if (path.includes('dashboard')) return 'dashboard';
+        if (path.includes('gochart')) return 'gochart';
         if (path.includes('strategy')) return 'strategy';
         if (path.includes('broker')) return 'broker';
         if (path.includes('algo')) return 'algo';
@@ -300,12 +301,30 @@ class LeftMenu {
             const key = el.getAttribute('data-page');
             if (key) byKey[key] = el;
         });
+        const originalKeys = Object.keys(byKey);
         order.forEach((key) => {
             if (byKey[key]) list.appendChild(byKey[key]);
         });
-        // Any unknown / new items not in order remain at their relative end position.
-        Object.keys(byKey).forEach((key) => {
-            if (order.indexOf(key) === -1) list.appendChild(byKey[key]);
+        // New items missing from a saved order stay after their authored predecessor
+        // (Trading Chart remains immediately after Dashboard until admin reorders).
+        originalKeys.forEach((key, idx) => {
+            if (order.indexOf(key) !== -1) return;
+            const el = byKey[key];
+            if (!el) return;
+            let inserted = false;
+            for (let i = idx - 1; i >= 0; i--) {
+                const prev = byKey[originalKeys[i]];
+                if (prev && prev.parentNode === list) {
+                    prev.after(el);
+                    inserted = true;
+                    break;
+                }
+            }
+            if (!inserted) {
+                const first = list.querySelector('.nav-item[data-page]');
+                if (first) list.insertBefore(el, first);
+                else list.appendChild(el);
+            }
         });
     }
 
@@ -486,6 +505,10 @@ class LeftMenu {
                 <li class="nav-item" data-page="desktop.html">
                     <a class="nav-item-link" href="desktop.html"><i class="fas fa-chart-line"></i>
                     <span>Dashboard</span></a>
+                </li>
+                <li class="nav-item" data-page="gochart">
+                    <a class="nav-item-link" href="/gochart/" target="_blank" rel="noopener"><i class="fas fa-chart-line" style="color:#22d3ee;"></i>
+                    <span>Trading Chart</span></a>
                 </li>
                 <li class="nav-item" data-page="intraoption.html">
                     <a class="nav-item-link" href="intraoption.html"><img src="icons/intraday-option.png?v=1" alt="" class="nav-item-icon-img" width="33" height="33" />
@@ -1217,7 +1240,8 @@ class LeftMenu {
             } else {
                 const existing = (link.getAttribute('href') || '').trim();
                 // Keep authored absolute URLs (e.g. TWCTO Kavach → tradewithcto.com)
-                if (!/^https?:\/\//i.test(existing) && existing !== page) {
+                // and root-relative URLs (e.g. Trading Chart → /gochart/).
+                if (!/^https?:\/\//i.test(existing) && existing.charAt(0) !== '/' && existing !== page) {
                     link.setAttribute('href', page);
                 }
             }
@@ -1225,12 +1249,19 @@ class LeftMenu {
             item.addEventListener('click', (e) => {
                 // Allow modified clicks (new tab) via native anchor
                 if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button === 1) return;
-                e.preventDefault();
                 const href = (link.getAttribute('href') || page).trim();
-                // Track in background; navigate immediately (do not wait on API)
+                const openInNewTab = (link.getAttribute('target') || '') === '_blank';
                 try {
                     this.trackPageVisit(page, document.title);
                 } catch (_) { /* ignore */ }
+                // Authored target=_blank links (Trading Chart) must always open a new tab,
+                // even though other menu items use in-app navigation.
+                if (openInNewTab) {
+                    e.preventDefault();
+                    window.open(href, '_blank', 'noopener');
+                    return;
+                }
+                e.preventDefault();
                 window.location.assign(href);
             });
         });
@@ -1250,6 +1281,7 @@ class LeftMenu {
         switch (this.currentPage) {
             case 'desktop': return 'desktop.html';
             case 'dashboard': return 'desktop.html';
+            case 'gochart': return 'gochart';
             case 'cargpt': return 'cargpt.html';
             case 'broker': return 'broker.html';
             case 'strategy': return 'strategy.html';
@@ -1292,6 +1324,9 @@ class LeftMenu {
     static logout() {
         localStorage.removeItem('trademanthan_user');
         localStorage.removeItem('trademanthan_token');
+        try {
+            fetch('/gochart/api/session', { method: 'DELETE', credentials: 'include', keepalive: true });
+        } catch (e) {}
         window.location.href = 'index.html';
     }
 
