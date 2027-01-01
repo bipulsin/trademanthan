@@ -248,12 +248,49 @@ NSE_KNOWN_HOLIDAYS = {
         "2026-04-03", "2026-04-14", "2026-05-01", "2026-05-28", "2026-06-26",
         "2026-09-14", "2026-10-02", "2026-10-20", "2026-11-10", "2026-11-24", "2026-12-25",
     ],
-    # Official 2027 circular was unpublished as of 2026-12-19. Republic Day is a
-    # fixed NSE holiday; 26 Jan 2027 is a Tuesday, so monthly F&O expiry is 25 Jan.
+    # NSE equity weekday closures for 2027. New Year Day (1 Jan) and Diwali
+    # Laxmi Pujan (29 Oct) are SPECIAL_TIMING sessions: NSE/NFO stay open.
+    # 26 Jan 2027 is a Tuesday, so monthly F&O expiry is 25 Jan.
     2027: [
-        "2027-01-26",
+        "2027-01-26", "2027-03-10", "2027-03-22", "2027-03-26",
+        "2027-04-14", "2027-04-15", "2027-04-19", "2027-05-17", "2027-06-16",
     ],
 }
+
+
+_NSE_TRADING_EXCHANGES = frozenset({"NSE", "NFO"})
+
+
+def _holiday_exchange_codes(items: Any) -> set:
+    codes = set()
+    for item in items or []:
+        if isinstance(item, dict):
+            code = str(item.get("exchange") or "").strip().upper()
+        else:
+            code = str(item or "").strip().upper()
+        if code:
+            codes.add(code)
+    return codes
+
+
+def nse_trading_closed_on_holiday(holiday: Any) -> bool:
+    """True only when NSE cash or F&O is closed for the whole session.
+
+    Upstox also returns SPECIAL_TIMING days (New Year, muhurat) and
+    SETTLEMENT_HOLIDAY rows where NSE stays open. Those dates are not
+    equity trading holidays.
+    """
+    if not isinstance(holiday, dict):
+        return _normalize_holiday_date(holiday) is not None
+    closed = holiday.get("closed_exchanges")
+    if isinstance(closed, (list, tuple, set)):
+        return bool(_holiday_exchange_codes(closed) & _NSE_TRADING_EXCHANGES)
+    if _holiday_exchange_codes(holiday.get("open_exchanges")) & _NSE_TRADING_EXCHANGES:
+        return False
+    holiday_type = str(holiday.get("holiday_type") or "").strip().upper()
+    if holiday_type in {"SPECIAL_TIMING", "SETTLEMENT_HOLIDAY"}:
+        return False
+    return True
 
 
 def _normalize_holiday_date(value: Any) -> Optional[str]:
@@ -1209,44 +1246,44 @@ class UpstoxService:
     
     def get_market_holidays(self, year: int = None) -> List[str]:
         """
-        Get list of market holidays from Upstox API, with fallback to known NSE holidays.
-        Dates are always returned in 'YYYY-MM-DD' format so is_trading_day and
-        get_monthly_expiry correctly treat days like 31-Mar-2026 (Mahavir Jayanti) as holiday.
-        
-        Args:
-            year: Year for which to fetch holidays (default: current year)
-            
-        Returns:
-            List of holiday dates in 'YYYY-MM-DD' format
+        NSE/NFO trading holidays for ``year`` as YYYY-MM-DD.
+
+        Upstox ``GET /v2/market/holidays`` returns the current-year calendar.
+        ``GET /v2/market/holidays/{date}`` is a single-date lookup, so querying
+        ``{year}-01-01`` only ever saw New Year Day. SPECIAL_TIMING and
+        SETTLEMENT_HOLIDAY rows where NSE stays open are not trading holidays.
         """
         try:
+            ist = pytz.timezone('Asia/Kolkata')
+            now = datetime.now(ist)
             if year is None:
-                ist = pytz.timezone('Asia/Kolkata')
-                year = datetime.now(ist).year
-            
+                year = now.year
+
             holiday_set = set()
             # 1) Known NSE holidays (fallback so expiry-day holidays like 2026-03-31 are never missed)
             for d in NSE_KNOWN_HOLIDAYS.get(year, []):
                 holiday_set.add(d)
-            
-            # 2) Upstox API (may use different date format or omit future years)
-            date_param = f"{year}-01-01"
-            url = f"https://api.upstox.com/v2/market/holidays/{date_param}"
-            response = requests.get(url, headers=self.get_headers(), timeout=10)
-            
-            if response.status_code == 200:
-                data = response.json()
-                if data.get('status') == 'success' and 'data' in data:
-                    for holiday in data['data']:
-                        raw = holiday.get('date') if isinstance(holiday, dict) else None
-                        normalized = _normalize_holiday_date(raw)
-                        if normalized:
-                            holiday_set.add(normalized)
-            
+
+            # 2) Current-year Upstox calendar. Other years rely on the known list.
+            if int(year) == int(now.year):
+                url = "https://api.upstox.com/v2/market/holidays"
+                response = requests.get(url, headers=self.get_headers(), timeout=10)
+
+                if response.status_code == 200:
+                    data = response.json()
+                    if data.get('status') == 'success' and 'data' in data:
+                        for holiday in data['data']:
+                            if not nse_trading_closed_on_holiday(holiday):
+                                continue
+                            raw = holiday.get('date') if isinstance(holiday, dict) else holiday
+                            normalized = _normalize_holiday_date(raw)
+                            if normalized and normalized.startswith(f"{int(year):04d}-"):
+                                holiday_set.add(normalized)
+
             holidays = sorted(holiday_set)
             logger.info(f"Market holidays for {year}: {len(holidays)} dates (API + known NSE fallback)")
             return holidays
-                
+
         except Exception as e:
             logger.error(f"Error fetching market holidays: {str(e)}")
             return list(NSE_KNOWN_HOLIDAYS.get(year, []))

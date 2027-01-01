@@ -1207,6 +1207,12 @@ def test_scheduled_paper_entry_creates_once_per_day(monkeypatch):
     assert "already recorded" in second["message"]
 
 
+def test_new_year_special_timing_is_a_trading_day(monkeypatch):
+    monkeypatch.setattr(safe, "nse_holidays", lambda year: frozenset({date(2027, 1, 26)}))
+    assert safe.is_trading_day(date(2027, 1, 1)) is True
+    assert safe.is_trading_day(date(2027, 1, 26)) is False
+
+
 def test_calendar_log_query_keeps_closed_safe_calendars(monkeypatch):
     seen = {}
 

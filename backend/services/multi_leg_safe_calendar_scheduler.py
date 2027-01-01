@@ -29,18 +29,25 @@ def _entry_window(now: datetime) -> bool:
     return dtime(int(start_h), int(start_m)) <= clock <= dtime(int(end_h), int(end_m))
 
 
+def _catch_up_window(now: datetime) -> bool:
+    """After a restart, still place today's paper trade from 10:10 until cash close."""
+    clock = now.time().replace(tzinfo=None)
+    start_h, start_m = SAFE_CALENDAR_CONFIG["paper_entry"]
+    end_h, end_m = SAFE_CALENDAR_CONFIG["session_close"]
+    return dtime(int(start_h), int(start_m)) <= clock <= dtime(int(end_h), int(end_m))
+
+
 def _entry_tick(*, catch_up: bool = False) -> None:
     now = mlo.ist_now()
-    if not is_trading_day(now.date()):
-        return
-    if not catch_up and not _entry_window(now):
-        return
-    if catch_up and not _entry_window(now):
-        # After a restart, still place the day's paper trade until 10:30 IST.
-        clock = now.time().replace(tzinfo=None)
-        if clock < dtime(10, 10) or clock > dtime(10, 30):
-            return
     try:
+        if not is_trading_day(now.date()):
+            logger.info("safe calendar paper entry skipped: %s is not an NSE trading day", now.date())
+            return
+        if catch_up:
+            if not _catch_up_window(now):
+                return
+        elif not _entry_window(now):
+            return
         out = run_scheduled_paper_entry(now)
         logger.info("safe calendar paper entry: %s", out.get("message"))
     except Exception:
@@ -66,7 +73,10 @@ def _startup_tick() -> None:
 
 
 def start_safe_calendar_scheduler() -> None:
-    """10:10 IST paper entry, with quote retries until 10:20, and a 30s exit monitor."""
+    """10:10 IST paper entry, with quote retries until 10:20, and a 30s exit monitor.
+
+    A restart after 10:10 still places today's paper trade until the cash close.
+    """
     global _scheduler
     if _scheduler is not None:
         return
