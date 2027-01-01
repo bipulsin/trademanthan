@@ -39,6 +39,7 @@ _LEGACY_PATH = Path(__file__).resolve().parents[2] / "data" / "left_menu_visibil
 # Keys are data-page values. Default: all enabled (only when no saved config).
 MENU_ITEMS: List[Dict[str, str]] = [
     {"key": "desktop.html", "label": "Dashboard"},
+    {"key": "gochart", "label": "Trading Chart"},
     {"key": "intraoption.html", "label": "Intraday Option"},
     {"key": "stockOptions.html", "label": "Stock Options"},
     {"key": "multiLegOptions.html", "label": "Multi-Leg Options"},
