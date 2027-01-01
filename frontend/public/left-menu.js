@@ -1292,6 +1292,9 @@ class LeftMenu {
     static logout() {
         localStorage.removeItem('trademanthan_user');
         localStorage.removeItem('trademanthan_token');
+        try {
+            fetch('/gochart/api/session', { method: 'DELETE', credentials: 'include', keepalive: true });
+        } catch (e) {}
         window.location.href = 'index.html';
     }
 

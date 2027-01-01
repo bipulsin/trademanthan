@@ -1,3 +1,18 @@
+function trademanthanAfterLoginRedirect(fallback) {
+    var target = fallback || '/dashboard.html';
+    if (window.trademanthanGochartSession && typeof window.trademanthanGochartSession.postLoginTarget === 'function') {
+        target = window.trademanthanGochartSession.postLoginTarget(fallback || '/dashboard.html');
+    }
+    var go = function () {
+        window.location.href = target;
+    };
+    if (window.trademanthanGochartSession && typeof window.trademanthanGochartSession.establish === 'function') {
+        window.trademanthanGochartSession.establish().finally(go);
+        return;
+    }
+    go();
+}
+
 /** Same backend as app.js — mirror domains must not use relative /api (nginx 502). */
 function trademanthanApiBase() {
     const h = window.location.hostname;
@@ -89,8 +104,7 @@ function handleCredentialResponse(response) {
             // Show success message
             alert('Login successful! Redirecting...');
             
-            // Redirect to dashboard
-            window.location.href = '/dashboard.html';
+            trademanthanAfterLoginRedirect('/dashboard.html');
         } else {
             console.error('Login failed:', data.detail);
             alert('Login failed: ' + (data.detail || 'Unknown error'));
@@ -258,7 +272,7 @@ function handleGoogleTokenResponse(response) {
                 localStorage.setItem('trademanthan_token', data.access_token);
                 localStorage.setItem('trademanthan_user', JSON.stringify(data.user));
                 alert('Login successful! Redirecting...');
-                window.location.href = '/dashboard.html';
+                trademanthanAfterLoginRedirect('/dashboard.html');
             } else {
                 console.error('Login failed:', data.detail);
                 alert('Login failed: ' + (data.detail || 'Unknown error'));
@@ -285,9 +299,9 @@ document.addEventListener('DOMContentLoaded', function() {
     // Check if user is already logged in
     const userToken = localStorage.getItem('trademanthan_token');
     if (userToken) {
-        console.log('User already logged in, redirecting to dashboard...');
+        console.log('User already logged in, redirecting...');
         setTimeout(() => {
-            window.location.href = 'dashboard.html';
+            trademanthanAfterLoginRedirect('dashboard.html');
         }, 1000);
     }
     
